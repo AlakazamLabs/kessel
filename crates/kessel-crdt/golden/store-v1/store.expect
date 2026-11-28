@@ -1,0 +1,14 @@
+records 6
+epoch 1
+header required 0x0 optional 0x8000000000000004
+header key check ffcd470bd779ca98e6257eb9d51bdf50fcaa7affb422069fc6c959b92413e5c0
+header secret check 4995a5bbbc5fff15c57090fbef26496cdec615f3c4bad6c1ae78b38a1fb15778
+header ext 7 [6c, 61, 74, 65, 72]
+header ext 4096 [00, ff, 80]
+applied 4
+frontier [(1, 7)]
+change agent 1 seqs 0..5 lamport 0 parents [] at 1 content erased
+change agent 2 seqs 0..2 lamport 5 parents [(1, 4)] at 2 content kept
+change agent 9007199254740991 seqs 0..1 lamport 5 parents [(1, 4)] at 2 content kept
+change agent 1 seqs 5..7 lamport 7 parents [(2, 1), (9007199254740991, 0)] at 3 content kept
+change agent 1 seqs 7..8 lamport 9 parents [(1, 6)] at 4 content kept

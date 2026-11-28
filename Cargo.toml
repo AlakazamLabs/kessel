@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = ["crates/kessel-crdt", "crates/kessel-crdt-model", "crates/kessel-crdt-order", "crates/kessel-crdt-reg", "crates/count-alloc"]
+
+[profile.release]
+debug = false
+codegen-units = 16
+lto = false
+
+[profile.evidence]
+inherits = "release"
+lto = "thin"
+codegen-units = 1

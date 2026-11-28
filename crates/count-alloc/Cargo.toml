@@ -1,0 +1,12 @@
+[package]
+name = "count-alloc"
+license = "MIT OR Apache-2.0"
+description = "Test support only: a counting global allocator (per-thread byte counts) for allocation-bound tests. It holds the one `unsafe impl GlobalAlloc`, which forwards to `System`."
+edition = "2021"
+publish = false
+version = "0.0.0"
+
+[dependencies]
+
+[features]
+bench-alloc-sites = []

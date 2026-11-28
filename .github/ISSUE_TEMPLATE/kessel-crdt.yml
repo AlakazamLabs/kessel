@@ -1,0 +1,36 @@
+name: kessel-crdt
+description: Report a bug or ask a question about the kessel-crdt crate.
+labels: ["kessel-crdt"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security problems:** please don't open an issue. Report them privately, as described in [SECURITY.md](https://github.com/AlakazamLabs/kessel/blob/main/SECURITY.md).
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The kessel-crdt version, and your Rust version (`rustc --version`).
+      placeholder: "kessel-crdt 0.0.1, rustc 1.94.0"
+    validations:
+      required: true
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: A minimal reproduction
+      description: The smallest code that shows the problem, if you can share it. Paste the refusal code (MPCE-E...) if there was one. Before you paste any code or output, remove keys, tokens and any document content you don't want public.
+      render: rust
+    validations:
+      required: false

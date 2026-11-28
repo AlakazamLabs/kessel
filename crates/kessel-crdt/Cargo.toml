@@ -1,0 +1,28 @@
+[package]
+name = "kessel-crdt"
+edition = "2021"
+version = "0.0.1"
+description = "A Rust text CRDT built for untrusted input. Text documents with one replica per document in this release; you bring storage and transport."
+license = "MIT OR Apache-2.0"
+keywords = ["crdt", "collaboration", "text-editing"]
+categories = ["data-structures", "algorithms"]
+readme = "README.md"
+homepage = "https://github.com/AlakazamLabs/kessel/tree/main/crates/kessel-crdt"
+documentation = "https://docs.rs/kessel-crdt"
+repository = "https://github.com/AlakazamLabs/kessel"
+rust-version = "1.94"
+exclude = [
+    "golden/",
+]
+
+[lints.rust]
+unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(fuzzing)"] }
+
+[dependencies]
+hmac = "0.12.1"
+sha2 = "0.10"
+zeroize = { version = "1.9.1", default-features = false }
+
+[features]
+unstable-multi-writer = []

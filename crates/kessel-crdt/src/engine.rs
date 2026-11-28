@@ -1,0 +1,10215 @@
+//! The native document: [`Doc`] implements [`Engine`], [`ReadText`] and
+//! [`ReadStructured`] for **text roots**, over the core pieces: the event graph
+//! (`graph`), the strict decoder (the `codec` module), the store (`store`) and the text layer
+//! (`rope`).
+//!
+//! **One door, one path.** A local edit becomes a codec body and is appended through the
+//! store, whose admission is the graph's (the same checks as a relayed update); a remote
+//! update goes `Untrusted` → `Codec::decode_update` → the graph's check → the text check →
+//! a `Checked` token → `Engine::apply` (the multi-writer admission surface: feature
+//! `unstable-multi-writer`). A loaded record goes through the same door and the same text
+//! check. There is no trusted path.
+//!
+//! **Order.** The text layer is the reference model's Fugue tree (`rope`), with right siblings
+//! ordered by their right origins, the later first, then by the lower ID; so FugueMax is exactly
+//! the model's.
+//!
+//! **Atomicity.** Every check runs before anything changes; a local edit is made
+//! on the text layer's copy-on-write state and rolled back if the store refuses its record.
+//!
+//! **Hunks.** `Change.applied` is computed from the elements the change itself
+//! inserted and hid, at their positions in the text: never by diffing texts. Replaying the
+//! hunks over the text before gives the text after; inserted and deleted runs carry their
+//! element IDs and provenance roots.
+//!
+//! **Structured roots** (not opened in this release: `MPCE-E1003`). Movable-list and map roots
+//! run on the same core (`lists`, `engine_struct`): their ops are structured segments of the same
+//! runs, admitted
+//! through the same door with the structured check, integrated in the same apply, and reported
+//! in the same `Change.applied`.
+//! Not yet: `fork` at an older version
+//! for a document whose structured roots hold anything (`MPCE-E192`), purge of structured
+//! values. The op log the encoders need (`encode_state`, `encode_diff`,
+//! `encode_since`) is resident.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
+use std::sync::Arc;
+
+use crate::codec::engine_internal::ckpt::GraphVersion;
+use crate::codec::engine_internal::ckpt_stream::{
+    CheckpointCursor, CheckpointHead, CursorEnd, Entry as StreamEntry, RunView,
+};
+use crate::codec::format::{RecordIndex, StoreHeader};
+use crate::codec::id::{Lamport, Seq};
+use crate::codec::{
+    encode, Body, Checkpoint, CheckpointChange, CheckpointFloor, CheckpointFloorEntry,
+    CheckpointPrefix, CheckpointRoot, CheckpointRun, Codec, ContentPiece, DecodeRefusal, Door,
+    EventRun, LeftOrigin, Placement, ProvPiece, Record, RecordBody, RightOrigin, RunMeta, Segment,
+    Side as CSide, TextDelete, TextInsert,
+};
+
+use crate::admit::StoreNonce;
+#[cfg(feature = "unstable-multi-writer")]
+use crate::admit::{Admission, Checked};
+use crate::api::{Config, Engine, History, ReadStructured, ReadText};
+use crate::audit::AuditFinding;
+use crate::bridge::{event_id, raw, run_payload};
+use crate::change::{Applied, Change, ChangeId, Edit, EditOptions, Restores};
+use crate::cmap::ChunkMap;
+use crate::erase::{LoadFailure, LoadReport, PurgeSpan, Purged};
+use crate::graph::causal::{View, Walk};
+use crate::graph::{valid_agent, ContentDigest, Graph, RawId, SettledDigests, COUNTER_MAX};
+use crate::history::{ChangeShape, Cut, CutAdopted, RecordSource, Settled};
+use crate::lists::{Ops, Structs};
+use crate::meter::{AgentMeter, FastPathHits, LoadEstimate, Meter};
+use crate::refusal::Refusal;
+use crate::rope::{Forged, Hidden, Piece, RootText, Seg, Side, COL, COL_LEFT, COL_RIGHT};
+use crate::schema::{CausalPast, OpOrigin, OpView, RootKind, Schema};
+use crate::store::{self, OwnStore, Store};
+use crate::structured::{
+    ElemState, Existence, Facet, Key, LeftChain, ListApplied, MapApplied, Value,
+};
+use crate::text::{AppliedHunk, Assoc, Attribution, BlameRun, ElemRun, Hunk, Ranges, RelPos};
+use crate::{
+    AgentId, ApplyPos, Canonical, EventId, IdRun, Limits, Untrusted, Version, VersionVector,
+};
+
+// what only the multi-writer admission surface uses
+#[cfg(feature = "unstable-multi-writer")]
+use crate::bridge::{body_runs_for, BodyFrom};
+#[cfg(feature = "unstable-multi-writer")]
+use crate::graph::{DecodedUpdate, Plan};
+#[cfg(feature = "unstable-multi-writer")]
+use crate::rope::PlannedInsert;
+#[cfg(feature = "unstable-multi-writer")]
+use crate::{LimitsHint, VvPart};
+
+#[path = "engine_causal_plan.rs"]
+pub(crate) mod causal_plan;
+
+/// The observable digest (test builds, and `fuzzing` for the twin fuzzers): what two replicas
+/// holding one state agree on, whatever path each took to it.
+#[cfg(fuzzing)]
+#[path = "engine_observable.rs"]
+pub(crate) mod observable;
+
+/// Not a test build: never (`Doc::assert_live` always fires on a poisoned document).
+#[inline(always)]
+const fn in_path_form() -> bool {
+    false
+}
+
+#[path = "engine_struct.rs"]
+mod structs;
+
+/// For the twin fuzzers only (their reload check; `cfg(fuzzing)`, which no normal build
+/// has): `d`'s observable digest (`engine_observable.rs`), what two replicas holding one state
+/// agree on whatever path each took to it.
+#[cfg(fuzzing)]
+pub fn observable_digest(d: &Doc) -> [u8; 32] {
+    observable::path_digest(d)
+}
+/// The replica digest (test builds, and `fuzzing` with `unstable-multi-writer` for the fuzz rig):
+/// what two replicas holding one state agree on whatever path each took to it (delivery order, S,
+/// load, replay, state transfer). Its fuzz caller, the twins' reload check, needs the feature, and
+/// the digest reads the version vector, which only the feature encodes.
+#[cfg(all(fuzzing, feature = "unstable-multi-writer"))]
+#[path = "engine_replica.rs"]
+pub(crate) mod replica;
+
+/// For the twin fuzzers only (`cfg(fuzzing)`, which no normal build sets): `d`'s whole-state
+/// digest ([`Doc::state_digest`], every field of the engine state but the test-only ones), for
+/// "a refused host call changes nothing". Compare it on one replica,
+/// before and after; never across replicas (it reads the replica number and the store's counters).
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub fn state_digest(d: &Doc) -> [u8; 32] {
+    d.state_digest()
+}
+
+/// For the fuzz rig only (`cfg(fuzzing)`, which no normal build sets): `d`'s replica digest
+/// (`engine_replica.rs`), what two replicas holding one state agree on whatever path each took.
+#[cfg(all(fuzzing, feature = "unstable-multi-writer"))]
+#[doc(hidden)]
+pub fn replica_digest(d: &Doc) -> [u8; 32] {
+    replica::replica_digest(d)
+}
+
+/// For the fuzz rig only (`cfg(fuzzing)`): the names of the replica digest's sections `a` and
+/// `b` differ in (names only: a crash report carries no document content).
+#[cfg(all(fuzzing, feature = "unstable-multi-writer"))]
+#[doc(hidden)]
+pub fn replica_sections_differ(a: &Doc, b: &Doc) -> Vec<String> {
+    replica::replica_sections_differ(a, b)
+}
+
+type R<T> = Result<T, Refusal>;
+
+/// A cut's records as a record source (the live document's load of them): each read copies one
+/// record.
+struct CutRecords<'a>(&'a [Canonical]);
+
+impl RecordSource for CutRecords<'_> {
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    fn byte_len(&self) -> u64 {
+        self.0.iter().map(|r| r.as_bytes().len() as u64).sum()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn read(&self, at: RecordIndex) -> Option<Vec<u8>> {
+        let i = usize::try_from(at.0).ok()?;
+        self.0.get(i).map(|r| r.as_bytes().to_vec())
+    }
+
+    /// The cut's records lent: the own load builds from record 1 with no
+    /// copy of it beside the `Cut`'s.
+    fn read_cow(&self, at: RecordIndex) -> Option<std::borrow::Cow<'_, [u8]>> {
+        let i = usize::try_from(at.0).ok()?;
+        self.0
+            .get(i)
+            .map(|r| std::borrow::Cow::Borrowed(r.as_bytes()))
+    }
+}
+
+struct GenRecords<'a>(&'a [Canonical], &'a [Canonical]);
+
+impl GenRecords<'_> {
+    fn get(&self, at: RecordIndex) -> Option<&Canonical> {
+        let i = usize::try_from(at.0).ok()?;
+        match i.checked_sub(self.0.len()) {
+            None => self.0.get(i),
+            Some(j) => self.1.get(j),
+        }
+    }
+}
+
+impl RecordSource for GenRecords<'_> {
+    fn len(&self) -> u64 {
+        (self.0.len() + self.1.len()) as u64
+    }
+
+    fn byte_len(&self) -> u64 {
+        self.0
+            .iter()
+            .chain(self.1)
+            .map(|r| r.as_bytes().len() as u64)
+            .sum()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty() && self.1.is_empty()
+    }
+
+    fn read(&self, at: RecordIndex) -> Option<Vec<u8>> {
+        self.get(at).map(|r| r.as_bytes().to_vec())
+    }
+
+    fn read_cow(&self, at: RecordIndex) -> Option<std::borrow::Cow<'_, [u8]>> {
+        self.get(at)
+            .map(|r| std::borrow::Cow::Borrowed(r.as_bytes()))
+    }
+}
+
+pub(crate) struct Retained {
+    graph: crate::graph::Graph,
+    texts: Texts,
+}
+
+impl std::fmt::Debug for Retained {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Retained")
+            .field("changes", &self.graph.changes)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A compacted working copy of a document and the work units its compaction spent
+/// (`Doc::sr_compacted`).
+type Scratch = (Doc, u64);
+
+/// The causal plan the graph check's update-only limits built, kept for the
+/// text and structured checks: `None` until they ran.
+#[cfg(feature = "unstable-multi-writer")]
+type PlanSlot = std::cell::RefCell<Option<Option<causal_plan::Plans>>>;
+
+/// The append test's ceiling for a record of `record_len` bytes (`Doc::append_walk_test` and the
+/// check's test of an empty record): the store's, [`store::record_walk_ceiling`], the one budget.
+/// Under a test-only plant the size-only one
+/// ([`store::load_walk_ceiling`]) instead, the store's own ceiling unchanged: the check refuses what
+/// the store would take, which only the consistency row's own assert (`WB-CONSIST`) can catch.
+#[cfg(feature = "unstable-multi-writer")]
+fn append_test_ceiling(record_len: u64, d_hat: u64, m: u64) -> u64 {
+    if false {
+        return store::load_walk_ceiling(record_len);
+    }
+    store::record_walk_ceiling(record_len, d_hat, m)
+}
+
+fn bug(name: &'static str) -> Refusal {
+    Refusal::Invariant { name }
+}
+
+fn add(id: RawId, k: u64) -> RawId {
+    RawId::new(id.agent, id.seq.saturating_add(k))
+}
+
+/// The most changes the causal-past check's walk visits for one reference before the update is
+/// refused as over budget (E960). With S set and the base holding it, honest references are
+/// settled by the cheap cases (own line, a parent on the element's agent, S, and
+/// `graph::causal::Head`'s runs built at the head or on top of the graph, which a catch-up's
+/// runs are, however many) without walking.
+const CAUSAL_WALK_CAP: u64 = 4096;
+
+/// What a causal-past query ([`Doc::ref_in_past`]) is asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RefQuery {
+    /// A reference the update names (E199's): the update's plan may answer it.
+    Named,
+    /// A query the update doesn't name (a hook's key, the structured rules): never the plan;
+    /// the capped walk (`MPCE-E960` past [`CAUSAL_WALK_CAP`]).
+    Unnamed,
+    /// Rule C's right-clause test at P.
+    /// Never the plan; the walk is EXACT, so its answer is the same on every replica
+    /// (an event the view can't name is a typed invariant, never a cost), and metered
+    /// (`CountRulecWalk`, work_spent's walk pops). Multi-writer admission is unstable; see the
+    /// unstable-multi-writer feature.
+    RuleC,
+}
+
+pub(crate) const PLACE_WALK_FLOOR: u64 = 65_536;
+
+// The product's split start fits by the floor alone:
+// 64 x place_seg_bound <= PLACE_WALK_FLOOR (16,704 <= 65,536), so `split_for_placement`'s first
+// piece of 64 segments is within its cap at any size. Not in the lib's test build: that build
+// runs at the test cap terms (floor 4,096, segment bound 199: 64 x 199 = 12,736 > 4,096), where the
+// relation doesn't hold, and that is what `split_start` covers (it starts at the floor's own
+// count there). Every non-test build of the lib (check, clippy's plain lib target, the release
+// rows) evaluates it.
+const _: () = assert!(64 * crate::rope::place_seg_bound() <= PLACE_WALK_FLOOR);
+
+/// Where `split_for_placement`'s search for a piece starts: the most segments the placement
+/// cap's floor alone pays for (`place_walk_cap(0)`, the terms in force), at most 64 and at least 1.
+/// At the product's terms it is 64, since
+/// `64 x place_seg_bound <= PLACE_WALK_FLOOR` (16,704 <= 65,536; asserted at compile time).
+pub(crate) fn split_start() -> usize {
+    let by_floor = place_walk_cap(0) / crate::rope::place_seg_bound();
+    usize::try_from(by_floor.clamp(1, 64)).unwrap_or(64)
+}
+
+/// "Held" for the door's P keys of one part, FRAME-ONLY:
+/// outside this part, whatever this replica holds. A test-only plant counts
+/// every parent held.
+#[cfg(feature = "unstable-multi-writer")]
+fn door_p_held(group: &[&EventRun]) -> impl Fn(RawId) -> bool {
+    let span = |r: &&EventRun| {
+        let s = r.seq.get();
+        ((r.agent.get(), s), s.saturating_add(r.len().unwrap_or(0)))
+    };
+    let part: BTreeMap<(u64, u64), u64> = group.iter().map(span).collect();
+    move |p: RawId| {
+        false
+            || !part
+                .range(..=(p.agent, p.seq))
+                .next_back()
+                .is_some_and(|((a, _), e)| *a == p.agent && p.seq < *e)
+    }
+}
+
+/// The premise that an applied body is, whole, the one its update decoded to (with its own
+/// root table, `store::AsDecoded::if_unchanged`): every run new and none trimmed.
+#[cfg(feature = "unstable-multi-writer")]
+fn as_decoded_premise(trimmed: bool, new_runs: usize, update_runs: usize) -> bool {
+    !trimmed && new_runs == update_runs
+}
+
+fn place_walk_cap(wire_bytes: u64) -> u64 {
+    PLACE_WALK_FLOOR.saturating_add(wire_bytes.saturating_mul(16))
+}
+
+/// A request part's placement cap (`place_walk_cap` of its own bytes), with the test builds' cap
+/// override as the frame's cap takes it.
+#[cfg(feature = "unstable-multi-writer")]
+fn part_walk_cap(bytes: u64) -> u64 {
+    place_walk_cap(bytes)
+}
+
+/// A write point of a commit (see [`commit_fault`]): `Ok` in a shipped build; under the fault
+/// hook, the armed point's `MPCE-E990`.
+#[inline(always)]
+pub(crate) fn commit_point() -> R<()> {
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
+// the text roots
+
+#[derive(Clone, Debug, Default)]
+struct Texts {
+    names: Arc<Vec<String>>,
+    kinds: Arc<Vec<RootKind>>,
+    roots: Vec<RootText>,
+}
+
+/// The per-agent changes of one S advance: `(agent, old_mark, new_mark)`, ascending by agent, each
+/// with `old_mark < new_mark` (seqs `0 .. mark` are in S; an agent new to S has `old_mark` 0). The
+/// S step reads what moved from its own marks; this diff is the debug builds' cross-check.
+#[cfg(debug_assertions)]
+pub(crate) fn stable_advance_of(
+    before: &[(u64, u64)],
+    after: &[(u64, u64)],
+) -> Vec<(u64, u64, u64)> {
+    after
+        .iter()
+        .filter_map(|&(a, new)| {
+            let old = before
+                .binary_search_by_key(&a, |x| x.0)
+                .ok()
+                .and_then(|i| before.get(i))
+                .map_or(0, |x| x.1);
+            (new > old).then_some((a, old, new))
+        })
+        .collect()
+}
+
+/// A load's replay frame moved by one S record's advance (`Doc::replay`: a load is floored at each
+/// record's stamped frame S). Each
+/// `(agent, old_mark, new_mark)` sets that agent's mark to `new_mark` in place (an agent new to S
+/// inserted in order), and the frame's S record becomes `s`. O(advance · log agents), never a copy.
+fn frame_advance(frame: &mut Vec<(u64, u64)>, at: &mut u64, s: u64, advanced: &[(u64, u64, u64)]) {
+    for &(a, _, new) in advanced {
+        match frame.binary_search_by_key(&a, |x| x.0) {
+            Ok(i) => {
+                if let Some(x) = frame.get_mut(i) {
+                    x.1 = new;
+                }
+            }
+            Err(i) => frame.insert(i, (a, new)),
+        }
+    }
+    // `frame_in_s` binary-searches by agent: the frame stays sorted by agent, each agent once
+    debug_assert!(
+        frame.windows(2).all(|w| w[0].0 < w[1].0),
+        "the load frame is not strictly ascending by agent after S record {s}: {frame:?}"
+    );
+    *at = s;
+    // counted in test builds: one S record applied to the frame; elements, the agents it moved
+    bench_count!(LoadFrameAdvances, advanced.len());
+}
+
+/// Whether `id` is in a replay frame's S: `seq < mark`, as [`Graph::in_stable`] reads the graph's.
+fn frame_in_s(frame: &[(u64, u64)], id: RawId) -> bool {
+    frame
+        .binary_search_by_key(&id.agent, |x| x.0)
+        .is_ok_and(|i| frame.get(i).is_some_and(|x| id.seq < x.1))
+}
+
+impl Texts {
+    fn index(&self, root: &str) -> Option<usize> {
+        self.names.binary_search_by(|n| n.as_str().cmp(root)).ok()
+    }
+
+    fn is_text(&self, i: usize) -> bool {
+        self.kinds.get(i) == Some(&RootKind::Text)
+    }
+
+    fn get(&self, root: &str) -> R<&RootText> {
+        let i = self.index(root).ok_or_else(|| Refusal::NoRoot {
+            root: root.to_owned(),
+        })?;
+        if !self.is_text(i) {
+            return Err(Refusal::WrongKind {
+                root: root.to_owned(),
+            });
+        }
+        self.roots.get(i).ok_or_else(|| Refusal::NoRoot {
+            root: root.to_owned(),
+        })
+    }
+
+    fn name(&self, i: usize) -> R<&str> {
+        self.names
+            .get(i)
+            .map(String::as_str)
+            .ok_or(bug("root index"))
+    }
+}
+
+// the hook's body (its call sites: live `set_stable`, and per S record at a load's replay)
+impl Texts {
+    /// The text layer's hook after S advanced (live: `Engine::set_stable`; at load: per record,
+    /// once the replay has set the record's S): `advanced` is [`stable_advance_of`]'s list, each
+    /// entry `(agent, old mark, new mark)`, ascending by agent, old < new (seqs below a mark are
+    /// in S). The call sites are the store's; in the body every text root's
+    /// in-S summaries follow ([`RootText::stable_advanced`]); the work is metered on each root
+    /// (`s_work`). Its walk counts against the load budget at a load's call site.
+    fn on_stable_advanced(&mut self, advanced: &[(u64, u64, u64)]) {
+        for rt in &mut self.roots {
+            let r = rt.stable_advanced(advanced);
+            debug_assert!(r.is_ok(), "the in-S summaries: {r:?}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// reads (shared by the document and its snapshots)
+
+struct Reads<'a> {
+    schema: &'a Schema,
+    texts: &'a Texts,
+    structs: &'a Structs,
+    graph: &'a Graph,
+}
+
+fn check_offset(rt: &RootText, at: usize) -> R<u64> {
+    let at64 = at as u64;
+    if !rt.is_boundary(at64) {
+        return Err(Refusal::BadOffset { offset: at });
+    }
+    Ok(at64)
+}
+
+fn check_range(rt: &RootText, range: &Range<usize>) -> R<(u64, u64)> {
+    let a = check_offset(rt, range.start)?;
+    let b = check_offset(rt, range.end)?;
+    if a > b {
+        return Err(Refusal::BadHunks);
+    }
+    Ok((a, b))
+}
+
+/// `ReadText::text_slice` on one root: both ends checked ([`check_range`]), then the bytes
+/// between ([`RootText::slice`]).
+fn text_slice_of(rt: &RootText, range: &Range<usize>) -> R<String> {
+    let (a, b) = check_range(rt, range)?;
+    rt.slice(a, b)
+}
+
+fn eid(id: RawId) -> R<EventId> {
+    event_id(id)
+}
+
+/// Merge consecutive ID runs.
+fn push_run(out: &mut Vec<IdRun>, id: EventId, len: u64) {
+    if let Some(last) = out.last_mut() {
+        if last.start.agent == id.agent && last.start.seq.checked_add(last.len) == Some(id.seq) {
+            last.len += len;
+            return;
+        }
+    }
+    out.push(IdRun { start: id, len });
+}
+
+fn push_elem_run(out: &mut Vec<ElemRun>, id: EventId, len: u64, prov: Option<EventId>) {
+    if let Some(last) = out.last_mut() {
+        let ids_go_on = last.run.start.agent == id.agent
+            && last.run.start.seq.checked_add(last.run.len) == Some(id.seq);
+        let prov_goes_on = match (last.restores_root, prov) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.agent == b.agent && a.seq.checked_add(last.run.len) == Some(b.seq)
+            }
+            _ => false,
+        };
+        if ids_go_on && prov_goes_on {
+            last.run.len += len;
+            return;
+        }
+    }
+    out.push(ElemRun {
+        run: IdRun { start: id, len },
+        restores_root: prov,
+    });
+}
+
+fn prov_id(p: Option<RawId>) -> R<Option<EventId>> {
+    p.map(eid).transpose()
+}
+
+impl Reads<'_> {
+    fn version(&self) -> Version {
+        self.graph.version().unwrap_or_default()
+    }
+
+    fn stable(&self) -> Version {
+        let ids: Vec<EventId> = self
+            .graph
+            .stable_frontier()
+            .into_iter()
+            .filter_map(|r| eid(r).ok())
+            .collect();
+        Version::from_sorted(ids).unwrap_or_default()
+    }
+
+    fn rel_pos(&self, root: &str, at: usize, assoc: Assoc) -> R<RelPos> {
+        let rt = self.texts.get(root)?;
+        let at = check_offset(rt, at)?;
+        let elem = match assoc {
+            Assoc::After => rt.live_at(at)?,
+            Assoc::Before => rt.live_before(at)?,
+        };
+        Ok(RelPos {
+            elem: elem.map(eid).transpose()?,
+            assoc,
+        })
+    }
+
+    fn resolve(&self, root: &str, pos: &RelPos) -> R<Option<usize>> {
+        let rt = self.texts.get(root)?;
+        match pos.elem {
+            None => Ok(Some(match pos.assoc {
+                Assoc::Before => 0,
+                Assoc::After => rt.len_bytes() as usize,
+            })),
+            Some(e) => Ok(rt
+                .resolve(raw(e), pos.assoc == Assoc::Before)?
+                .map(|x| x as usize)),
+        }
+    }
+
+    fn span_ids(&self, root: &str, range: Range<usize>) -> R<Vec<IdRun>> {
+        let rt = self.texts.get(root)?;
+        let (a, b) = check_range(rt, &range)?;
+        let mut out = Vec::new();
+        if a == b {
+            return Ok(out);
+        }
+        let first = rt
+            .live_at(a)?
+            .ok_or(bug("a live element at a span's start"))?;
+        let last = rt
+            .live_before(b)?
+            .ok_or(bug("a live element at a span's end"))?;
+        for (id, len) in rt.elems_between(first, last)? {
+            push_run(&mut out, eid(id)?, len);
+        }
+        Ok(out)
+    }
+
+    fn blame_in(&self, root: &str, range: Range<usize>) -> R<Vec<BlameRun>> {
+        let rt = self.texts.get(root)?;
+        let (a, b) = check_range(rt, &range)?;
+        let mut out: Vec<BlameRun> = Vec::new();
+        let mut last_len = 0u64;
+        for p in rt.live_pieces(a, b)? {
+            let id = eid(p.id)?;
+            let prov = prov_id(p.prov)?;
+            if let Some(l) = out.last_mut() {
+                let ids_go_on = l.inserted.agent == id.agent
+                    && l.inserted.seq.checked_add(last_len) == Some(id.seq);
+                let prov_goes_on = match (l.restores_root, prov) {
+                    (None, None) => true,
+                    (Some(x), Some(y)) => {
+                        x.agent == y.agent && x.seq.checked_add(last_len) == Some(y.seq)
+                    }
+                    _ => false,
+                };
+                if ids_go_on && prov_goes_on {
+                    l.bytes += p.bytes as usize;
+                    last_len += p.len;
+                    continue;
+                }
+            }
+            out.push(BlameRun {
+                bytes: p.bytes as usize,
+                inserted: id,
+                restores_root: prov,
+            });
+            last_len = p.len;
+        }
+        Ok(out)
+    }
+
+    fn inserted_by(
+        &self,
+        root: &str,
+        range: Range<usize>,
+        change: &ChangeId,
+        by: Attribution,
+    ) -> R<Ranges> {
+        let rt = self.texts.get(root)?;
+        let (a, b) = check_range(rt, &range)?;
+        let (ca, cs, cl) = (
+            change.run.start.agent.get(),
+            change.run.start.seq.get(),
+            change.run.len,
+        );
+        let mut out: Ranges = Vec::new();
+        for p in rt.live_pieces(a, b)? {
+            // the attributed ID of scalar k of the piece is base + k
+            let base = match by {
+                Attribution::Element => p.id,
+                Attribution::Root => p.prov.unwrap_or(p.id),
+            };
+            if base.agent != ca {
+                continue;
+            }
+            let lo = cs.max(base.seq);
+            let hi = cs.saturating_add(cl).min(base.seq.saturating_add(p.len));
+            if lo >= hi {
+                continue;
+            }
+            let (k0, k1) = (lo - base.seq, hi - base.seq);
+            let text = rt.slice(p.start, p.start + p.bytes)?;
+            let b0 = text
+                .char_indices()
+                .nth(k0 as usize)
+                .map_or(text.len(), |(i, _)| i);
+            let b1 = text
+                .char_indices()
+                .nth(k1 as usize)
+                .map_or(text.len(), |(i, _)| i);
+            let r = (p.start as usize + b0)..(p.start as usize + b1);
+            match out.last_mut() {
+                Some(l) if l.end == r.start => l.end = r.end,
+                _ => out.push(r),
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Test-only bug: `version()` reads the store's frontier. Outside the macro below, so its body
+/// holds no cfg.
+pub(crate) const PLANTED_POISONED_VERSION_READS_STORE: bool = false;
+
+/// The read traits, implemented alike for [`Doc`] and its views.
+macro_rules! read_impls {
+    ($t:ty) => {
+        impl crate::sealed::Sealed for $t {}
+
+        impl ReadText for $t {
+            fn schema(&self) -> &Schema {
+                self.assert_live("schema");
+                self.reads().schema
+            }
+            fn version(&self) -> Version {
+                self.assert_live("version");
+                // a poisoned document names the version before the failed call, the one a
+                // reload of the host's records reaches
+                let planted = crate::engine::PLANTED_POISONED_VERSION_READS_STORE;
+                if let Some(u) = self.pre_fault().filter(|_| !planted) {
+                    let before = u.frontier_before(&self.reads().graph.frontier);
+                    return crate::bridge::version_of(&before).unwrap_or_default();
+                }
+                self.reads().version()
+            }
+            fn version_vector(&self) -> VersionVector {
+                self.assert_live("version_vector");
+                let g = self.reads().graph;
+                if let Some(u) = self.pre_fault() {
+                    let before = u.vector_before(g.version_vector());
+                    return crate::bridge::vector_of(before).unwrap_or_default();
+                }
+                g.version_vector_public().unwrap_or_default()
+            }
+            fn applied_through(&self) -> ApplyPos {
+                self.assert_live("applied_through");
+                if let Some(u) = self.pre_fault() {
+                    return u.applied_before();
+                }
+                self.reads().graph.applied_through()
+            }
+            fn stable(&self) -> Version {
+                self.assert_live("stable");
+                self.reads().stable()
+            }
+            fn next_seq(&self, agent: AgentId) -> Seq {
+                self.assert_live("next_seq");
+                let post = self.reads().graph.next_seq_of(agent);
+                match self.pre_fault() {
+                    Some(u) => Seq::new(u.next_seq_before(agent.get(), post.get())),
+                    None => post,
+                }
+            }
+            fn text(&self, root: &str) -> Result<String, Refusal> {
+                self.read_gate()?;
+                Ok(self.reads().texts.get(root)?.text())
+            }
+            fn text_len(&self, root: &str) -> Result<usize, Refusal> {
+                self.read_gate()?;
+                Ok(self.reads().texts.get(root)?.len_bytes() as usize)
+            }
+            fn text_slice(&self, root: &str, range: Range<usize>) -> Result<String, Refusal> {
+                self.read_gate()?;
+                let rt = self.reads().texts.get(root)?;
+                text_slice_of(rt, &range)
+            }
+            fn rel_pos(&self, root: &str, at: usize, assoc: Assoc) -> Result<RelPos, Refusal> {
+                self.read_gate()?;
+                self.reads().rel_pos(root, at, assoc)
+            }
+            fn resolve(&self, root: &str, pos: &RelPos) -> Result<Option<usize>, Refusal> {
+                self.read_gate()?;
+                self.reads().resolve(root, pos)
+            }
+            fn elem_at(&self, root: &str, at: usize) -> Result<Option<EventId>, Refusal> {
+                self.read_gate()?;
+                let rt = self.reads().texts.get(root)?;
+                let at = check_offset(rt, at)?;
+                rt.live_at(at)?.map(eid).transpose()
+            }
+            fn offset_of(&self, root: &str, elem: EventId) -> Result<Option<usize>, Refusal> {
+                self.read_gate()?;
+                Ok(self
+                    .reads()
+                    .texts
+                    .get(root)?
+                    .offset_of(raw(elem))?
+                    .map(|x| x as usize))
+            }
+            fn span_ids(&self, root: &str, range: Range<usize>) -> Result<Vec<IdRun>, Refusal> {
+                self.read_gate()?;
+                self.reads().span_ids(root, range)
+            }
+            fn blame_runs(&self, root: &str) -> Result<Vec<BlameRun>, Refusal> {
+                self.read_gate()?;
+                let n = self.reads().texts.get(root)?.len_bytes() as usize;
+                self.reads().blame_in(root, 0..n)
+            }
+            fn blame_runs_in(
+                &self,
+                root: &str,
+                range: Range<usize>,
+            ) -> Result<Vec<BlameRun>, Refusal> {
+                self.read_gate()?;
+                self.reads().blame_in(root, range)
+            }
+            fn inserted_by(
+                &self,
+                root: &str,
+                range: Range<usize>,
+                change: &ChangeId,
+                by: Attribution,
+            ) -> Result<Ranges, Refusal> {
+                self.read_gate()?;
+                self.reads().inserted_by(root, range, change, by)
+            }
+            fn happened_before(&self, a: EventId, b: EventId) -> Result<bool, Refusal> {
+                self.read_gate()?;
+                self.reads().graph.happened_before(a, b)
+            }
+            fn in_past(&self, e: EventId, of: &Version) -> Result<bool, Refusal> {
+                self.read_gate()?;
+                self.reads().graph.in_past(e, of)
+            }
+        }
+
+        impl ReadStructured for $t {
+            fn list(&self, root: &str) -> Result<Vec<(Key, Value)>, Refusal> {
+                self.read_gate()?;
+                self.reads().s_list(root)
+            }
+            fn elem(&self, root: &str, key: &Key) -> Result<ElemState, Refusal> {
+                self.read_gate()?;
+                self.reads().s_elem(root, key)
+            }
+            fn elem_id(&self, root: &str, key: &Key) -> Result<Option<EventId>, Refusal> {
+                self.read_gate()?;
+                self.reads().s_elem_id(root, key)
+            }
+            fn elem_value(&self, root: &str, key: &Key) -> Result<Option<Value>, Refusal> {
+                self.read_gate()?;
+                self.reads().s_elem_value(root, key)
+            }
+            fn hidden(&self, root: &str) -> Result<Vec<(Key, Value)>, Refusal> {
+                self.read_gate()?;
+                self.reads().s_hidden(root)
+            }
+            fn places(&self, root: &str) -> Result<Vec<Key>, Refusal> {
+                self.read_gate()?;
+                self.reads().s_places(root)
+            }
+            fn left_chain(&self, root: &str, key: &Key) -> Result<LeftChain, Refusal> {
+                self.read_gate()?;
+                self.reads().s_left_chain(root, key)
+            }
+            fn map(&self, root: &str) -> Result<Vec<(String, Value)>, Refusal> {
+                self.read_gate()?;
+                self.reads().s_map(root)
+            }
+            fn shadowed(&self, root: &str) -> Result<Vec<(Key, EventId)>, Refusal> {
+                self.read_gate()?;
+                self.reads().s_shadowed(root)
+            }
+            fn map_get(&self, root: &str, key: &str) -> Result<Option<Value>, Refusal> {
+                self.read_gate()?;
+                self.reads().s_map_get(root, key)
+            }
+            fn map_roots(&self, root: &str) -> Result<Vec<(String, EventId)>, Refusal> {
+                self.read_gate()?;
+                self.reads().s_map_roots(root)
+            }
+            fn nested_map(
+                &self,
+                root: &str,
+                key: &str,
+            ) -> Result<Option<Vec<(String, Value)>>, Refusal> {
+                self.read_gate()?;
+                self.reads().s_nested_map(root, key)
+            }
+            fn winner(
+                &self,
+                root: &str,
+                key: &str,
+                facet: Facet,
+            ) -> Result<Option<EventId>, Refusal> {
+                self.read_gate()?;
+                self.reads().s_winner(root, key, facet, false)
+            }
+            fn winner_resolved(
+                &self,
+                root: &str,
+                key: &str,
+                facet: Facet,
+            ) -> Result<Option<EventId>, Refusal> {
+                self.read_gate()?;
+                self.reads().s_winner(root, key, facet, true)
+            }
+            fn covering_undels(&self, root: &str, key: &Key) -> Result<Vec<EventId>, Refusal> {
+                self.read_gate()?;
+                self.reads().s_covering_undels(root, key)
+            }
+            fn deletes_of(&self, root: &str, key: &Key) -> Result<Vec<EventId>, Refusal> {
+                self.read_gate()?;
+                self.reads().s_deletes_of(root, key)
+            }
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------------------
+// the document
+
+/// A native document. See the module docs.
+pub struct Doc {
+    schema: Schema,
+    config: Config,
+    texts: Texts,
+    /// The structured roots: list and map state, by root index.
+    structs: Structs,
+    store: Store,
+    /// Every change's ops in wire form (no provenance, no host metadata), by its first ID;
+    /// root indices are into `texts.names`. What the encoders send (resident; see the module
+    /// docs). Purged content is erased here too. Its ops' heap is kept exact as it
+    /// changes ([`OpLog`]), so `Engine::meter` reads it in O(1).
+    ops: OpLog,
+    resident: bool,
+    /// One clone per live snapshot (`Meter::snapshots`, the purge rule E964).
+    live: Arc<()>,
+    /// The list placement walk of the update being applied (its steps and cap; see
+    /// `lists::PlaceWalk`): reset by `apply`, uncapped elsewhere.
+    list_walk: crate::lists::PlaceWalk,
+    /// The document's refusals on compacted history at the door, by kind, and W's
+    /// (`Meter::refused_below_stable_*`, `Meter::refused_compacted_client`, `Meter::refused_by_walk_guard`). Counters, not state: on the
+    /// document beside its meter, outside the store and graph, so no state digest
+    /// (`Doc::state_digest`, `Doc::state_digest_of_state`) and no twin comparison reads them.
+    refusals: crate::graph::CompactedRefusals,
+    /// Set when a commit failed after the store's append (`Doc::committed`, MPCE-E990): the state in
+    /// memory is part-written, so every call but drop refuses E990 from then on, reads included
+    /// ([`Doc::alive`]).
+    poisoned: Option<&'static str>,
+}
+
+// A host shares a document across threads (a session lock, snapshot jobs off it):
+// `Doc` and `Snapshot` are `Send + Sync`, checked at compile time.
+// Nothing in the engine uses `Rc`, `Cell` or `RefCell`; shared parts are `Arc`, and the schema
+// hook is `SchemaHook: Send + Sync`.
+const _: () = {
+    const fn send_sync<T: Send + Sync>() {}
+    send_sync::<Doc>();
+    send_sync::<Snapshot>();
+    #[cfg(feature = "unstable-multi-writer")]
+    send_sync::<CheckedUpdate>();
+    send_sync::<Cut>();
+};
+
+impl std::fmt::Debug for Doc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Doc")
+            .field("roots", &self.texts.names)
+            .field("applied", &self.store.graph.applied)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A frozen read view of a [`Doc`]. Cheap to clone; never revoked.
+#[derive(Clone)]
+pub struct Snapshot {
+    inner: Arc<SnapState>,
+}
+
+struct SnapState {
+    schema: Schema,
+    texts: Texts,
+    structs: Structs,
+    graph: Graph,
+    _live: Arc<()>,
+}
+
+impl std::fmt::Debug for Snapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Snapshot")
+            .field("roots", &self.inner.texts.names)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Snapshot {
+    /// A snapshot's reads are never refused for poison: it holds the state from before any commit
+    /// that failed.
+    #[allow(clippy::unnecessary_wraps)]
+    fn read_gate(&self) -> Result<(), Refusal> {
+        Ok(())
+    }
+
+    /// A snapshot is never poisoned (see `Doc::assert_live`).
+    #[inline(always)]
+    fn assert_live(&self, _accessor: &'static str) {}
+
+    /// A snapshot is never poisoned (see `Doc::pre_fault`).
+    #[inline(always)]
+    fn pre_fault(&self) -> Option<&crate::graph::undo::FrontierUndo> {
+        None
+    }
+
+    fn reads(&self) -> Reads<'_> {
+        Reads {
+            schema: &self.inner.schema,
+            texts: &self.inner.texts,
+            structs: &self.inner.structs,
+            graph: &self.inner.graph,
+        }
+    }
+}
+
+impl Doc {
+    /// Every call but drop refuses MPCE-E990 once a commit failed after the store's append (see
+    /// `Doc::is_poisoned`).
+    fn alive(&self) -> R<()> {
+        match self.poisoned {
+            Some(name) => Err(Refusal::Invariant { name }),
+            None => Ok(()),
+        }
+    }
+
+    fn read_gate(&self) -> R<()> {
+        self.alive()
+    }
+
+    /// An infallible accessor on a poisoned document: the host reads nothing after MPCE-E990 (it
+    /// drops the document and reloads it), so debug builds fail loudly, naming the accessor (a caller
+    /// bug, not hostile input: no cost in a release build, where the history reads name the state
+    /// before the failed call; `Doc::pre_fault`).
+    /// In test builds only, it doesn't fire while the path digest reads (`observable::InPathForm`).
+    #[inline(always)]
+    fn assert_live(&self, accessor: &'static str) {
+        debug_assert!(self.poisoned.is_none() || in_path_form(), "{accessor} read on a poisoned document: read nothing after MPCE-E990; drop the document and reload it");
+        let _ = accessor;
+    }
+
+    /// On a poisoned document, the undo log of the
+    /// append whose commit failed, from which the history reads name the state before the call;
+    /// `None` on a live one (one test of the flag).
+    #[inline(always)]
+    fn pre_fault(&self) -> Option<&crate::graph::undo::FrontierUndo> {
+        match self.poisoned {
+            Some(_) => Some(&self.store.undo),
+            None => None,
+        }
+    }
+
+    fn reads(&self) -> Reads<'_> {
+        Reads {
+            schema: &self.schema,
+            texts: &self.texts,
+            structs: &self.structs,
+            graph: &self.store.graph,
+        }
+    }
+
+    fn live_snapshots(&self) -> u32 {
+        u32::try_from(Arc::strong_count(&self.live).saturating_sub(1)).unwrap_or(u32::MAX)
+    }
+}
+
+read_impls!(Doc);
+read_impls!(Snapshot);
+
+macro_rules! planted {
+    ($doc:expr, $m:ident) => {
+        false
+    };
+}
+
+macro_rules! planted_s {
+    ($doc:expr, $m:ident) => {
+        false
+    };
+}
+use planted_s;
+
+/// Validate a schema: names 1–64 bytes, unique, no NUL or `/`; text, movable-list and map
+/// roots (list and map roots are not opened in this release: `MPCE-E1003`). The names sorted
+/// by bytes (the codec's table order), with their kinds.
+fn text_roots(schema: &Schema) -> R<(Vec<String>, Vec<RootKind>)> {
+    let mut roots: Vec<(String, RootKind)> = Vec::new();
+    for r in &schema.roots {
+        let n = &r.name;
+        if n.is_empty()
+            || n.len() > 64
+            || n.contains('\0')
+            || n.contains('/')
+            || !matches!(
+                r.kind,
+                RootKind::Text | RootKind::MovableList | RootKind::Map
+            )
+        {
+            return Err(Refusal::BadSchema);
+        }
+        roots.push((n.clone(), r.kind));
+    }
+    // MPCE-E1003: no movable-list or map root opens in this release.
+    // Every open runs through here first: a new
+    // document, and a load from the log, a checkpoint or a stream.
+    if let Some(r) = schema
+        .roots
+        .iter()
+        .find(|r| !matches!(r.kind, RootKind::Text))
+    {
+        return Err(Refusal::RootKindNotNative {
+            root: r.name.clone(),
+        });
+    }
+    roots.sort_by(|a, b| a.0.cmp(&b.0));
+    if roots.windows(2).any(|w| matches!(w, [a, b] if a.0 == b.0)) {
+        return Err(Refusal::BadSchema);
+    }
+    Ok(roots.into_iter().unzip())
+}
+
+// ---------------------------------------------------------------------------------------
+// canonical segments
+
+/// Merge provenance pieces (`[]` = all own) of two adjacent inserts of lengths `la`, `lb`.
+fn merge_prov(a: &[ProvPiece], la: u64, b: &[ProvPiece], lb: u64) -> Vec<ProvPiece> {
+    if a.is_empty() && b.is_empty() {
+        return Vec::new();
+    }
+    let own = |l| vec![ProvPiece { root: None, len: l }];
+    let mut out: Vec<ProvPiece> = Vec::new();
+    let a = if a.is_empty() { own(la) } else { a.to_vec() };
+    let b = if b.is_empty() { own(lb) } else { b.to_vec() };
+    for p in a.into_iter().chain(b) {
+        if let Some(l) = out.last_mut() {
+            let goes_on = match (l.root, p.root) {
+                (None, None) => true,
+                (Some(x), Some(y)) => x.agent == y.agent && x.seq.checked_add(l.len) == Some(y.seq),
+                _ => false,
+            };
+            if goes_on {
+                l.len += p.len;
+                continue;
+            }
+        }
+        out.push(p);
+    }
+    if matches!(out.as_slice(), [ProvPiece { root: None, .. }]) {
+        out.clear();
+    }
+    out
+}
+
+fn push_piece(out: &mut Vec<ContentPiece>, p: ContentPiece) {
+    match (out.last_mut(), p) {
+        (Some(ContentPiece::Text(a)), ContentPiece::Text(b)) => a.push_str(&b),
+        (Some(ContentPiece::Purged(a)), ContentPiece::Purged(b)) => *a += b,
+        (_, p) => out.push(p),
+    }
+}
+
+/// Append segment `s` (taking seqs from `seq`) to a run's segments, merging it into the
+/// previous one where canonical form requires (the codec's merge rule).
+fn push_seg(segs: &mut Vec<(u64, Segment)>, agent: AgentId, seq: u64, s: Segment) {
+    if let Some((first, last)) = segs.last_mut() {
+        match (&mut *last, &s) {
+            (Segment::TextInsert(x), Segment::TextInsert(y)) => {
+                let end = first.saturating_add(x.len).saturating_sub(1);
+                if x.root == y.root
+                    && y.side == CSide::Right
+                    && y.right == x.right
+                    && y.left
+                        == LeftOrigin::Elem(EventId {
+                            agent,
+                            seq: Seq::new(end),
+                        })
+                {
+                    x.provenance = merge_prov(&x.provenance, x.len, &y.provenance, y.len);
+                    x.len += y.len;
+                    for p in y.content.clone() {
+                        push_piece(&mut x.content, p);
+                    }
+                    return;
+                }
+            }
+            (Segment::TextDelete(x), Segment::TextDelete(y))
+                if x.root == y.root
+                    && x.target.start.agent == y.target.start.agent
+                    && x.target.start.seq.checked_add(x.target.len) == Some(y.target.start.seq) =>
+            {
+                x.target.len += y.target.len;
+                return;
+            }
+            _ => {}
+        }
+    }
+    segs.push((seq, s));
+}
+
+/// A body of `runs` (segment roots are indices into `names`) with a root table of only the
+/// roots they use, runs in canonical order.
+fn body_of(names: &[String], runs: Vec<EventRun>) -> R<Body> {
+    let mut used: BTreeMap<u32, u32> = BTreeMap::new();
+    for r in &runs {
+        // (a merge names no root)
+        for s in r.segments.iter().filter(|s| !s.is_merge()) {
+            used.insert(seg_root(s)?, 0);
+        }
+    }
+    let mut roots = Vec::with_capacity(used.len());
+    for (i, (old, new)) in used.iter_mut().enumerate() {
+        *new = u32::try_from(i).map_err(|_| bug("root index"))?;
+        roots.push(names.get(*old as usize).ok_or(bug("root index"))?.clone());
+    }
+    let mut out = Vec::with_capacity(runs.len());
+    for mut r in runs {
+        for s in r.segments.iter_mut().filter(|s| !s.is_merge()) {
+            let new = *used.get(&seg_root(s)?).ok_or(bug("root map"))?;
+            set_root(s, new);
+        }
+        out.push(r);
+    }
+    out.sort_by_key(|r| (r.lamport, r.agent, r.seq));
+    Ok(Body { roots, runs: out })
+}
+
+fn seg_root(s: &Segment) -> R<u32> {
+    s.root().ok_or(bug("a merge names no root"))
+}
+
+fn set_root(s: &mut Segment, root: u32) {
+    s.set_root(root)
+}
+
+fn merge_runs(
+    plan: &crate::graph::fold::FoldPlan,
+    agent: AgentId,
+    meta: &RunMeta,
+) -> R<Vec<EventRun>> {
+    plan.merges
+        .iter()
+        .map(|(seq, lamport, parents)| {
+            Ok(EventRun {
+                agent,
+                seq: Seq::new(*seq),
+                lamport: Lamport::new(*lamport),
+                parents: parents.iter().map(|p| eid(*p)).collect::<R<Vec<_>>>()?,
+                segments: vec![Segment::merge()],
+                meta: meta.clone(),
+            })
+        })
+        .collect()
+}
+
+/// The bytes of `v` as a minimal LEB128 varint (the codec's `Writer::varint`).
+fn vlen(v: u64) -> usize {
+    let bits = 64 - (v | 1).leading_zeros() as usize;
+    bits.div_ceil(7)
+}
+
+fn id_len(e: &crate::codec::id::EventId) -> usize {
+    vlen(e.agent.get()) + vlen(e.seq.get())
+}
+
+/// A run's bytes in an update's structure and content sections, with each
+/// segment's root index taking `root_ix` bytes. With `root_ix` the varint length of the
+/// largest index the part can use, this is exact for a document of at most 128 roots and an
+/// upper bound otherwise.
+fn run_bytes(r: &EventRun, root_ix: usize) -> (usize, usize) {
+    let mut s = vlen(r.agent.get())
+        + vlen(r.seq.get())
+        + vlen(r.lamport.get())
+        + vlen(r.parents.len() as u64);
+    s += r.parents.iter().map(id_len).sum::<usize>();
+    s += vlen(r.segments.len() as u64);
+    let mut c = 0usize;
+    for seg in &r.segments {
+        s += 1 + root_ix;
+        match seg {
+            Segment::TextInsert(x) => {
+                s += vlen(x.len) + 1;
+                if let LeftOrigin::Elem(e) = &x.left {
+                    s += id_len(e);
+                }
+                if let RightOrigin::Elem(e) = &x.right {
+                    s += id_len(e);
+                }
+                if !x.provenance.is_empty() {
+                    s += vlen(x.provenance.len() as u64);
+                    for p in &x.provenance {
+                        s += 1 + p.root.as_ref().map_or(0, id_len) + vlen(p.len);
+                    }
+                }
+                c += vlen(x.content.len() as u64);
+                for p in &x.content {
+                    c += 1 + match p {
+                        ContentPiece::Text(t) => vlen(t.len() as u64) + t.len(),
+                        ContentPiece::Purged(n) => vlen(*n),
+                    };
+                }
+            }
+            Segment::TextDelete(x) => s += id_len(&x.target.start) + vlen(x.target.len),
+            Segment::TextPurge(x) => {
+                s += vlen(x.targets.len() as u64);
+                s += x
+                    .targets
+                    .iter()
+                    .map(|t| id_len(&t.start) + vlen(t.len))
+                    .sum::<usize>();
+            }
+            _ => s += 64,
+        }
+    }
+    (s, c)
+}
+
+/// One part being filled: what the decoder counts (body.rs `read_body`: the root table, the
+/// runs, and the segments in total, each at most `events_per_update`; distinct authors at
+/// most `agents_per_relay`) and its encoded size.
+struct PartFill {
+    roots: BTreeSet<u32>,
+    names_bytes: usize,
+    runs: u64,
+    segments: u64,
+    agents: BTreeSet<u64>,
+    structure: usize,
+    content: usize,
+    causal: causal_plan::PartCounter,
+    /// Text insert segments: a part holds no more than its
+    /// placement cap allows at the frame-only worst case per segment, on any receiver.
+    inserts: u64,
+}
+
+/// The text insert segments in `segs` (each placed once, at most `rope::place_seg_bound` steps).
+fn insert_segments(segs: &[Segment]) -> u64 {
+    segs.iter()
+        .filter(|s| matches!(s, Segment::TextInsert(_)))
+        .count() as u64
+}
+
+/// Whether a part of `inserts` text insert segments and `bytes` wire bytes is within its placement
+/// cap at the frame-only worst case: `inserts · place_seg_bound ≤
+/// place_walk_cap(bytes)`. So a part the encoder makes never reaches the door's placement cap on any
+/// receiver, whatever it holds; the door counts nothing new.
+fn place_fits(inserts: u64, bytes: u64) -> bool {
+    // test-only bug: one segment's charge past the cap passes
+    let slack = if false {
+        crate::rope::place_seg_bound()
+    } else {
+        0
+    };
+    false
+        || inserts.saturating_mul(crate::rope::place_seg_bound())
+            <= place_walk_cap(bytes).saturating_add(slack)
+}
+
+impl PartFill {
+    /// The whole frame's bytes (frame header, sections, root table, run count, runs) with
+    /// these counts.
+    fn frame_bytes(
+        roots: usize,
+        names_bytes: usize,
+        runs: u64,
+        structure: usize,
+        content: usize,
+    ) -> usize {
+        let st = vlen(roots as u64) + names_bytes + vlen(runs) + structure;
+        let payload = 1 + vlen(st as u64) + st + 1 + vlen(content as u64) + content;
+        4 + 1 + 1 + vlen(payload as u64) + payload
+    }
+
+    /// Add `r` (encoded size `cost`) if the part still fits `limits` with it; `false`, and
+    /// nothing changed, if it doesn't.
+    fn add(
+        &mut self,
+        names: &[String],
+        r: &EventRun,
+        cost: (usize, usize),
+        limits: &Limits,
+    ) -> R<bool> {
+        let e = u64::from(limits.events_per_update);
+        let mut new_roots: Vec<u32> = Vec::new();
+        let mut names_bytes = self.names_bytes;
+        for s in r.segments.iter().filter(|s| !s.is_merge()) {
+            let ix = seg_root(s)?;
+            if !self.roots.contains(&ix) && !new_roots.contains(&ix) {
+                let n = names.get(ix as usize).ok_or(bug("root index"))?.len();
+                names_bytes += vlen(n as u64) + n;
+                new_roots.push(ix);
+            }
+        }
+        let roots = self.roots.len() + new_roots.len();
+        let agents = self.agents.len() + usize::from(!self.agents.contains(&r.agent.get()));
+        let (runs, segments) = (self.runs + 1, self.segments + r.segments.len() as u64);
+        let (structure, content) = (self.structure + cost.0, self.content + cost.1);
+        let inserts = self.inserts + insert_segments(&r.segments);
+        let bytes = PartFill::frame_bytes(roots, names_bytes, runs, structure, content);
+        let fits = roots as u64 <= e
+            && runs <= e
+            && runs <= crate::history::PART_RUNS
+            && segments <= e
+            && agents as u64 <= u64::from(limits.agents_per_relay)
+            && bytes <= limits.frame_bytes
+            && place_fits(inserts, bytes as u64);
+        // test-only bug: parts cut by the decoder's bounds alone, without the causal limits
+        let fits = fits && (false || self.causal.add(r));
+        if fits {
+            self.roots.extend(new_roots);
+            self.agents.insert(r.agent.get());
+            (
+                self.names_bytes,
+                self.runs,
+                self.segments,
+                self.structure,
+                self.content,
+            ) = (names_bytes, runs, segments, structure, content);
+            self.inserts = inserts;
+        }
+        Ok(fits)
+    }
+}
+
+impl PartFill {
+    /// An empty part, its P sets keyed by `key` (the replica's set key, from its store secret).
+    fn new(key: &crate::graph::pset::PSetKey) -> PartFill {
+        PartFill {
+            roots: BTreeSet::new(),
+            names_bytes: 0,
+            runs: 0,
+            segments: 0,
+            agents: BTreeSet::new(),
+            structure: 0,
+            content: 0,
+            causal: causal_plan::PartCounter::new(key),
+            inserts: 0,
+        }
+    }
+}
+
+/// Wire frame kind 4, a version-vector part ("vv range"), at its frame's kind byte.
+#[cfg(feature = "unstable-multi-writer")]
+const VV_RANGE_KIND: u8 = 0x04;
+
+/// The floor a document's limits and a requester's hint are held to: `Limits::FLOOR` in every
+/// shipped build.
+const fn floor() -> Option<Limits> {
+    if false {
+        None
+    } else {
+        Some(Limits::FLOOR)
+    }
+}
+
+/// `MPCE-E985` for limits below the floor.
+fn check_floor(limits: &Limits) -> R<()> {
+    match floor() {
+        Some(_) => limits
+            .check()
+            .map_err(|field| Refusal::LimitsBelowFloor { field }),
+        None => Ok(()),
+    }
+}
+
+/// `MPCE-E987`: the part size a checkpoint is cut at
+/// under `limits` (as [`Doc::checkpoint_records_of`] takes it: `checkpoint_part_bytes`, at
+/// least [`min_part_bytes`], at most `record_bytes`) must hold the largest single entry they
+/// admit (`checkpoint_entry_part_bytes`), so every admitted document's checkpoint lays out.
+/// Checked where the floor is (every shipped build), and not while a test lowers the
+/// least part itself (`TEST_MIN_PART_BYTES`: tests that model parts below what limits admit).
+fn check_part_cap(limits: &Limits) -> R<()> {
+    if floor().is_none() {
+        return Ok(());
+    }
+    let part = limits
+        .checkpoint_part_bytes
+        .max(min_part_bytes())
+        .min(limits.record_bytes);
+    let entry = crate::codec::engine_internal::ckpt::checkpoint_entry_part_bytes(limits);
+    if part < entry {
+        return Err(Refusal::PartCapBelowEntry {
+            part_bytes: part as u64,
+            entry_bytes: entry as u64,
+        });
+    }
+    Ok(())
+}
+
+/// The door's causal-past limits at the SENDER of a single frame: a frame every receiver would
+/// refuse with `MPCE-E997` is refused
+/// here, typed and before encoding (`OutboundCause::Causal`, the limit named), so nothing is sent
+/// or changed; the parts forms (`encode_*_parts_from`) cut it instead. The same count as the door
+/// ([`causal_plan::CausalPlan::build`]). A frame of one run always fits every limit, so it isn't
+/// counted.
+///
+/// Every single frame is counted, a full state's included: the door has no notion of a state
+/// frame, and `check_decoded` builds the causal plan for every update it checks (the
+/// `self.causal_plan(&body.runs, &parts)` call), so a state's
+/// in-update named targets count toward L_T there as here.
+fn sender_causal_check(body: &Body, key: &crate::graph::pset::PSetKey) -> R<()> {
+    if body.runs.len() <= 1 || false {
+        return Ok(());
+    }
+    let over = causal_plan::CausalPlan::build(&body.runs)
+        .err()
+        .or_else(|| causal_plan::part_p(&body.runs, key).err());
+    match over {
+        None => Ok(()),
+        Some(o) => Err(Refusal::OutboundFrameTooLarge {
+            cause: crate::refusal::OutboundCause::Causal {
+                limit: o.kind(),
+                value: o.value,
+                max: o.max,
+            },
+        }),
+    }
+}
+
+fn sender_place_check(body: &Body, frame: &Canonical) -> R<()> {
+    let inserts = body
+        .runs
+        .iter()
+        .map(|r| insert_segments(&r.segments))
+        .fold(0u64, u64::saturating_add);
+    let bytes = frame.as_bytes().len() as u64;
+    if place_fits(inserts, bytes) {
+        return Ok(());
+    }
+    Err(Refusal::OutboundFrameTooLarge {
+        cause: crate::refusal::OutboundCause::Placement { inserts, bytes },
+    })
+}
+
+/// An outbound single-frame update the decode-back refused: over `frame_bytes` is
+/// `MPCE-E982` (use the parts form); anything else stays the decoder's refusal.
+fn outbound(e: crate::codec::DecodeRefusal) -> Refusal {
+    match e {
+        crate::codec::DecodeRefusal::FrameTooLarge => Refusal::OutboundFrameTooLarge {
+            cause: crate::refusal::OutboundCause::FrameBytes,
+        },
+        e => Refusal::Decode(e),
+    }
+}
+
+/// A received version-vector frame (index `part`) refused for its size (over
+/// `Limits::vv_part_limit`) or for a hint over its fixed three varints is `MPCE-E984`; a
+/// malformed one (a count over the bytes left among them) stays the decoder's refusal.
+#[cfg(feature = "unstable-multi-writer")]
+fn vv_refusal(e: crate::codec::DecodeRefusal, part: usize) -> Refusal {
+    match e {
+        crate::codec::DecodeRefusal::FrameTooLarge
+        | crate::codec::DecodeRefusal::CountOverBound { bound: "vv_hint" } => {
+            Refusal::VvRefused { part }
+        }
+        e => Refusal::Decode(e),
+    }
+}
+
+/// A size bound the decoder enforces: a part refused for one of these is cut in two.
+fn over_a_bound(e: &crate::codec::DecodeRefusal) -> bool {
+    matches!(
+        e,
+        crate::codec::DecodeRefusal::FrameTooLarge
+            | crate::codec::DecodeRefusal::CountOverBound { .. }
+            | crate::codec::DecodeRefusal::Amplification
+    )
+}
+
+/// One run of a request's part: `(agent, start, end)`.
+#[cfg(feature = "unstable-multi-writer")]
+type PartRange = (u64, u64, u64);
+
+/// A request's parts, each its runs (empty: one update).
+#[cfg(feature = "unstable-multi-writer")]
+type PartRanges = Vec<Vec<PartRange>>;
+
+/// `runs` grouped by the part of a request holding each one's first event, in the parts' order
+/// (`parts` empty or one: one group of every run). A run no part holds goes with the last.
+#[cfg(feature = "unstable-multi-writer")]
+fn causal_groups<'a>(runs: &'a [EventRun], parts: &[Vec<PartRange>]) -> Vec<Vec<&'a EventRun>> {
+    if parts.len() <= 1 {
+        return vec![runs.iter().collect()];
+    }
+    let at: BTreeMap<(u64, u64), (u64, usize)> = parts
+        .iter()
+        .enumerate()
+        .flat_map(|(i, p)| p.iter().map(move |&(a, s, e)| ((a, s), (e, i))))
+        .collect();
+    let mut groups: Vec<Vec<&EventRun>> = vec![Vec::new(); parts.len()];
+    for r in runs {
+        let (a, s) = (r.agent.get(), r.seq.get());
+        let i = at
+            .range(..=(a, s))
+            .next_back()
+            .filter(|((b, _), (e, _))| *b == a && s < *e)
+            .map_or(parts.len() - 1, |(_, (_, i))| *i);
+        if let Some(g) = groups.get_mut(i) {
+            g.push(r);
+        }
+    }
+    groups
+}
+
+/// [`cut_parts`]: `key` is the replica's (its set key, from its store secret), for the parts' P counts.
+fn cut_parts_keyed(
+    names: &[String],
+    runs: Vec<EventRun>,
+    limits: &Limits,
+    key: &crate::graph::pset::PSetKey,
+) -> R<Vec<Canonical>> {
+    let ok = cut_ok(&runs);
+    let ranges = cut_ranges_with(names, &runs, &ok, limits, key)?;
+    // encode each, in order; a part the decoder refuses for a bound is halved, at the place
+    // nearest its middle where a part may end
+    let mut out = Vec::with_capacity(ranges.len());
+    let mut todo: Vec<std::ops::Range<usize>> = ranges.into_iter().rev().collect();
+    while let Some(rg) = todo.pop() {
+        let part = runs.get(rg.clone()).ok_or(bug("a part's range"))?;
+        // the causal-past check's limits, exactly as the door counts them (the greedy cut's
+        // running counts assume a causal order; this has the last word): a part over one is halved
+        let over = if false {
+            None
+        } else {
+            // P, as the door counts it on this part
+            causal_plan::CausalPlan::build(part)
+                .err()
+                .or_else(|| causal_plan::part_p(part, key).err())
+        };
+        let r = match over {
+            None => {
+                encode::update(&body_of(names, part.to_vec())?, limits).map_err(Refusal::Decode)
+            }
+            Some(o) => Err(Refusal::CausalCheckOverLimit {
+                limit: o.limit,
+                value: o.value,
+                max: o.max,
+                spent: crate::refusal::WorkSpent::ZERO,
+            }),
+        };
+        // the placement cut on the encoded part's exact bytes (a part's suffix the halving made may
+        // hold denser inserts than the greedy prefix it came from): over it, it is halved too
+        let placed = part
+            .iter()
+            .map(|x| insert_segments(&x.segments))
+            .sum::<u64>();
+        let place_over = matches!(&r, Ok(c) if !place_fits(placed, c.len() as u64));
+        match r {
+            Ok(_) if place_over && part.len() > 1 => {
+                let mid = rg.start + part.len() / 2;
+                let at = (rg.start + 1..rg.end)
+                    .filter(|&k| ok.get(k - 1).copied().unwrap_or(false))
+                    .min_by_key(|&k| k.abs_diff(mid));
+                let Some(at) = at else {
+                    return Err(bug("a part over its placement bound with no place to cut"));
+                };
+                todo.push(at..rg.end);
+                todo.push(rg.start..at);
+            }
+            Ok(c) => out.push(c),
+            Err(e)
+                if part.len() > 1
+                    && (over.is_some() || matches!(&e, Refusal::Decode(d) if over_a_bound(d))) =>
+            {
+                let mid = rg.start + part.len() / 2;
+                let at = (rg.start + 1..rg.end)
+                    .filter(|&k| ok.get(k - 1).copied().unwrap_or(false))
+                    .min_by_key(|&k| k.abs_diff(mid));
+                let Some(at) = at else { return Err(e) };
+                todo.push(at..rg.end);
+                todo.push(rg.start..at);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(out)
+}
+
+fn cut_ok(runs: &[EventRun]) -> Vec<bool> {
+    let mut waiting: BTreeSet<(u64, u64)> = BTreeSet::new();
+    runs.iter()
+        .map(|r| {
+            for p in &r.parents {
+                waiting.remove(&(p.agent.get(), p.seq.get()));
+            }
+            if !r.segments.is_empty() && r.segments.iter().all(Segment::is_merge) {
+                waiting.insert((r.agent.get(), r.seq.get()));
+            }
+            waiting.is_empty()
+        })
+        .collect()
+}
+
+/// The greedy cut of `runs` into consecutive ranges, each as long as the decoder's counts and
+/// `frame_bytes` allow; a change alone over a bound is a range of its own (its encoding is
+/// then refused). Never empty: no runs is one empty range (one empty update). A part ends only where `ok` allows
+/// ([`cut_ok`]).
+fn cut_ranges_with(
+    names: &[String],
+    runs: &[EventRun],
+    ok: &[bool],
+    limits: &Limits,
+    key: &crate::graph::pset::PSetKey,
+) -> R<Vec<std::ops::Range<usize>>> {
+    let root_ix = vlen(names.len().saturating_sub(1) as u64);
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut fill = PartFill::new(key);
+    let mut start = 0usize;
+    for (i, r) in runs.iter().enumerate() {
+        let cost = run_bytes(r, root_ix);
+        if fill.add(names, r, cost, limits)? {
+            continue;
+        }
+        let may_end = |k: usize| ok.get(k).copied().unwrap_or(true);
+        if i > start && !may_end(i - 1) {
+            continue;
+        }
+        if i > start {
+            ranges.push(start..i);
+            start = i;
+            fill = PartFill::new(key);
+            if fill.add(names, r, cost, limits)? {
+                continue;
+            }
+        }
+        if !may_end(i) {
+            // a merge alone over a bound: it stays with the run that names it
+            continue;
+        }
+        // a change alone over a bound: a part of its own, for the encoder to refuse
+        ranges.push(i..i + 1);
+        start = i + 1;
+        fill = PartFill::new(key);
+    }
+    if start < runs.len() || ranges.is_empty() {
+        // the last part (an empty document: one empty update, as the single form gives)
+        ranges.push(start..runs.len());
+    }
+    Ok(ranges)
+}
+
+/// A run's segments with provenance stripped (the wire form).
+fn wire_form(mut r: EventRun) -> EventRun {
+    for s in &mut r.segments {
+        s.strip_provenance();
+    }
+    r.meta = RunMeta::default();
+    r
+}
+
+/// Content pieces with scalars `from..to` (relative to the segment) purged.
+fn erase_pieces(content: &[ContentPiece], from: u64, to: u64) -> Vec<ContentPiece> {
+    let mut out = Vec::new();
+    let mut at = 0u64;
+    for p in content {
+        let n = p.scalars();
+        let (a, b) = (from.max(at).min(at + n), to.min(at + n).max(at));
+        match p {
+            ContentPiece::Purged(_) => push_piece(&mut out, p.clone()),
+            ContentPiece::Text(s) if a >= b => push_piece(&mut out, ContentPiece::Text(s.clone())),
+            ContentPiece::Text(s) => {
+                let ba = s
+                    .char_indices()
+                    .nth((a - at) as usize)
+                    .map_or(s.len(), |(i, _)| i);
+                let bb = s
+                    .char_indices()
+                    .nth((b - at) as usize)
+                    .map_or(s.len(), |(i, _)| i);
+                if ba > 0 {
+                    push_piece(
+                        &mut out,
+                        ContentPiece::Text(s.get(..ba).unwrap_or_default().to_owned()),
+                    );
+                }
+                push_piece(&mut out, ContentPiece::Purged(b - a));
+                if bb < s.len() {
+                    push_piece(
+                        &mut out,
+                        ContentPiece::Text(s.get(bb..).unwrap_or_default().to_owned()),
+                    );
+                }
+            }
+        }
+        at += n;
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------
+// what one change touched, and its hunks
+
+/// One root's elements a change inserted and hid (the hid ones live before it).
+#[derive(Default)]
+struct Touch {
+    ins: Vec<(RawId, u64)>,
+    del: Vec<Hidden>,
+}
+
+/// The roots a change touched, in first-touch order.
+#[derive(Default)]
+struct Touched {
+    order: Vec<usize>,
+    by_root: BTreeMap<usize, Touch>,
+    /// The structured ops applied, in apply order, as runs of consecutive ops on one root, each
+    /// with how many text roots were first touched before it.
+    sgroups: Vec<(usize, usize, Ops)>,
+    /// Every element the change inserted, per agent: start → len (disjoint: IDs are unique).
+    new: BTreeMap<u64, BTreeMap<u64, u64>>,
+    /// A load's sink ([`Touched::quiet`]): no hunk bookkeeping (`order`, `by_root`, `sgroups`) and
+    /// no hidden text copied; `new` is kept, so `split_new` partitions every hide as it does on an
+    /// apply and the rope gets the same writes.
+    quiet: bool,
+}
+
+/// A change's one insert written so far, for the quiet hide's partition.
+type OwnInsert = Option<(RawId, u64)>;
+
+/// The end of the part of a hide starting at `cur` (`end`: the hide's end), the partition
+/// `Touched::split_new` gives around a change's one insert `own` (of the hide's agent): a part
+/// inside the insert stops at its end, a part before it at its start. See [`Doc::hide_quiet`].
+fn quiet_cut(cur: u64, end: u64, own: OwnInsert) -> u64 {
+    let Some((o, n)) = own else { return end };
+    let (s, e) = (o.seq, o.seq.saturating_add(n));
+    if s <= cur && cur < e {
+        e.min(end)
+    } else if cur < s {
+        s.min(end)
+    } else {
+        end
+    }
+}
+
+fn edit_encodes_once(opts: &EditOptions) -> bool {
+    *opts == EditOptions::default()
+}
+
+impl Touched {
+    fn quiet() -> Touched {
+        Touched {
+            quiet: true,
+            ..Touched::default()
+        }
+    }
+
+    fn root(&mut self, r: usize) -> &mut Touch {
+        if !self.by_root.contains_key(&r) {
+            self.order.push(r);
+        }
+        self.by_root.entry(r).or_default()
+    }
+
+    fn note_new(&mut self, id: RawId, len: u64) {
+        self.new.entry(id.agent).or_default().insert(id.seq, len);
+    }
+
+    /// Split `id .. id + len` into the parts this change inserted (`true`) and the others: two
+    /// range lookups per part (a change of many runs deletes in its own inserts often).
+    fn split_new(&self, id: RawId, len: u64) -> Vec<(RawId, u64, bool)> {
+        let mut out = Vec::new();
+        let mut cur = id.seq;
+        let end = id.seq.saturating_add(len);
+        let Some(spans) = self.new.get(&id.agent) else {
+            return if len == 0 {
+                out
+            } else {
+                vec![(id, len, false)]
+            };
+        };
+        while cur < end {
+            let inside = spans
+                .range(..=cur)
+                .next_back()
+                .filter(|(s, l)| cur < s.saturating_add(**l));
+            let next = match inside {
+                Some((s, l)) => s.saturating_add(*l).min(end),
+                None => spans
+                    .range(cur + 1..)
+                    .next()
+                    .map_or(end, |(s, _)| *s)
+                    .min(end),
+            };
+            out.push((RawId::new(id.agent, cur), next - cur, inside.is_some()));
+            cur = next;
+        }
+        out
+    }
+}
+
+enum Item {
+    Ins {
+        id: RawId,
+        len: u64,
+        new_off: u64,
+        bytes: u64,
+    },
+    Del {
+        id: RawId,
+        len: u64,
+        new_off: u64,
+        text: String,
+        prov: Option<RawId>,
+    },
+}
+
+/// The canonical hunks of what a change did to one root, from its touched elements in list
+/// order (see the module docs): positions come from the elements, never from a diff.
+fn hunks_of(rt: &RootText, t: Touch) -> R<(Vec<AppliedHunk>, Vec<String>)> {
+    let mut items: Vec<((u64, usize, u64), Item)> = Vec::new();
+    let mut walk = crate::rope::PieceWalk::default();
+    let ins_phase = phase_guard!(AoIns);
+    for (id, len) in t.ins {
+        for ((cur, k, live, start, bytes), key) in rt.pieces_keyed_in(&mut walk, id, len)? {
+            if live {
+                items.push((
+                    key,
+                    Item::Ins {
+                        id: cur,
+                        len: k,
+                        new_off: start,
+                        bytes,
+                    },
+                ));
+            }
+        }
+    }
+    drop(ins_phase);
+    let del_phase = phase_guard!(AoDel);
+    for h in t.del {
+        let mut text: &str = &h.text;
+        for ((cur, k, live, start, _), key) in rt.pieces_keyed_in(&mut walk, h.id, h.len)? {
+            if live {
+                return Err(bug("a hidden element is live"));
+            }
+            let b = text
+                .char_indices()
+                .nth(k as usize)
+                .map_or(text.len(), |(i, _)| i);
+            let (this, rest) = text.split_at(b);
+            text = rest;
+            let prov = h.prov.map(|p| add(p, cur.seq - h.id.seq));
+            items.push((
+                key,
+                Item::Del {
+                    id: cur,
+                    len: k,
+                    new_off: start,
+                    text: this.to_owned(),
+                    prov,
+                },
+            ));
+        }
+    }
+    drop(del_phase);
+    count!(CountAoItems, items.len() as u64);
+    phase!(AoSort, items.sort_by_key(|(k, _)| *k));
+    span!(AoBuild);
+    let mut out: Vec<AppliedHunk> = Vec::new();
+    let mut deleted: Vec<String> = Vec::new();
+    let (mut ins_acc, mut del_acc) = (0u64, 0u64);
+    let mut new_end: Option<u64> = None; // the current hunk's end, in the text after
+    for (_, it) in items {
+        let new_off = match &it {
+            Item::Ins { new_off, .. } | Item::Del { new_off, .. } => *new_off,
+        };
+        let old_off = (new_off + del_acc)
+            .checked_sub(ins_acc)
+            .ok_or(bug("hunk offsets"))?;
+        if new_end != Some(new_off) {
+            out.push(AppliedHunk {
+                hunk: Hunk {
+                    start: old_off as usize,
+                    end: old_off as usize,
+                    insert: String::new(),
+                },
+                inserted: Vec::new(),
+                deleted: Vec::new(),
+            });
+            deleted.push(String::new());
+            new_end = Some(new_off);
+        }
+        let h = out.last_mut().ok_or(bug("hunk"))?;
+        let dt = deleted.last_mut().ok_or(bug("hunk"))?;
+        match it {
+            Item::Ins {
+                id,
+                len,
+                new_off,
+                bytes,
+            } => {
+                h.hunk.insert.push_str(&rt.slice(new_off, new_off + bytes)?);
+                push_elem_run(&mut h.inserted, eid(id)?, len, prov_id(rt.prov_of(id))?);
+                ins_acc += bytes;
+                new_end = Some(new_off + bytes);
+            }
+            Item::Del {
+                id,
+                len,
+                text,
+                prov,
+                ..
+            } => {
+                h.hunk.end += text.len();
+                dt.push_str(&text);
+                push_elem_run(&mut h.deleted, eid(id)?, len, prov_id(prov)?);
+                del_acc += text.len() as u64;
+            }
+        }
+    }
+    Ok((out, deleted))
+}
+
+/// What the update being checked inserts, per root, ahead of the document.
+#[derive(Default)]
+struct Pending {
+    ins: BTreeMap<(usize, RawId), u64>,
+    rkids: BTreeMap<(usize, Option<RawId>), Vec<RawId>>,
+}
+
+impl Pending {
+    fn right_children(&self, root: usize, p: Option<RawId>) -> impl Iterator<Item = RawId> + '_ {
+        let next = p.and_then(|p| {
+            self.ins
+                .range(..=(root, p))
+                .next_back()
+                .filter(|((r, k), len)| {
+                    *r == root
+                        && k.agent == p.agent
+                        && p.seq.saturating_add(1) < k.seq.saturating_add(**len)
+                })
+                .map(|_| RawId::new(p.agent, p.seq.saturating_add(1)))
+        });
+        self.rkids
+            .get(&(root, p))
+            .into_iter()
+            .flatten()
+            .copied()
+            .chain(next)
+    }
+
+    fn has(&self, root: usize, id: RawId) -> bool {
+        self.ins
+            .range(..=(root, id))
+            .next_back()
+            .is_some_and(|((r, k), len)| {
+                *r == root && k.agent == id.agent && id.seq < k.seq.saturating_add(*len)
+            })
+    }
+}
+
+struct Past {
+    author: AgentId,
+    event: EventId,
+    origin: OpOrigin,
+}
+
+impl crate::sealed::Sealed for Past {}
+
+impl CausalPast for Past {
+    fn author(&self) -> AgentId {
+        self.author
+    }
+    fn event(&self) -> EventId {
+        self.event
+    }
+    fn origin(&self) -> OpOrigin {
+        self.origin
+    }
+}
+
+/// The hook's origin for an admitted update.
+#[cfg(feature = "unstable-multi-writer")]
+fn origin_of(a: Admission) -> OpOrigin {
+    match a {
+        Admission::Client { .. } => OpOrigin::Client,
+        Admission::Peer => OpOrigin::Peer,
+        _ => OpOrigin::Relay,
+    }
+}
+
+/// Everything an edit or an apply writes before its commit, held as one value: copy on
+/// write, so staging is O(1) per field and a restore puts back exactly what was there.
+/// **The one list**: a new kind of root (trees, rich text) adds its state here and
+/// nowhere else, and both `edit_as` and `apply` stage and restore through it.
+struct Staged {
+    texts: Texts,
+    ops: OpLog,
+    structs: Structs,
+}
+
+impl Doc {
+    /// Stage the state an edit or an apply may write (see [`Staged`]).
+    fn stage(&self) -> Staged {
+        Staged {
+            texts: self.texts.clone(),
+            ops: self.ops.clone(),
+            structs: self.structs.clone(),
+        }
+    }
+
+    /// Put back a staged state whole (a refusal before the commit).
+    /// A refused write's state restored: nothing it staged stays, the tour included. A root whose
+    /// staged state needed a tour gets one on the restored state, so a hostile update refused
+    /// after a long walk can't make a replica build it again next time (once per document).
+    fn restore(&mut self, s: Staged) {
+        let wanted: Vec<bool> = self.texts.roots.iter().map(RootText::tour_built).collect();
+        let Staged {
+            texts,
+            ops,
+            structs,
+        } = s;
+        self.texts = texts;
+        self.ops = ops;
+        if !planted_s!(self, StagingSkipsStructs) {
+            self.structs = structs;
+        }
+        for (rt, w) in self.texts.roots.iter_mut().zip(wanted) {
+            if w && !rt.tour_built() && rt.build_tour().is_err() {
+                continue;
+            }
+        }
+    }
+
+    /// Test builds (and `fuzzing`, for `state_digest`): the text layer as the state digests read
+    /// it, without a derived tour.
+    #[cfg(fuzzing)]
+    fn texts_digest_form(&self) -> String {
+        let mut texts = self.texts.clone();
+        for r in &mut texts.roots {
+            r.forget_tour();
+        }
+        format!("{texts:?}")
+    }
+
+    /// Test builds: a digest of the WHOLE engine state (every field `stage` holds, the graph
+    /// and store, the version, the version vector and the apply position), so "a refusal
+    /// changes nothing" is checked by one comparison, not a list of fields that a new root
+    /// type could be missing from. (Also under `fuzzing`: the twin fuzzers' "a refused host call
+    /// changes nothing", `engine::state_digest`; there the test-only fields are not in it.)
+    #[cfg(fuzzing)]
+    pub(crate) fn state_digest(&self) -> [u8; 32] {
+        self.state_digest_store_as(|form| form)
+    }
+
+    #[cfg(fuzzing)]
+    pub(crate) fn state_digest_store_as(&self, store: impl FnOnce(String) -> String) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(self.texts_digest_form().as_bytes());
+        h.update(format!("{:?}", self.structs).as_bytes());
+        h.update(format!("{:?}", self.ops).as_bytes());
+        h.update(store(self.store.state_form()).as_bytes());
+        h.update(format!("{:?}", self.reads().version()).as_bytes());
+        h.update(
+            format!(
+                "{:?}",
+                self.store.graph.version_vector_public().unwrap_or_default()
+            )
+            .as_bytes(),
+        );
+        h.update(format!("{:?}", self.store.graph.applied_through()).as_bytes());
+        h.finalize().into()
+    }
+
+    /// The refusal for an op naming `id`, which isn't an element of its root: a missing
+    /// dependency if this replica doesn't hold the event at all, else a bad position.
+    fn not_in_root(&self, id: RawId, view: &View<'_>) -> Refusal {
+        let in_update = view
+            .pending
+            .range(..=(id.agent, id.seq))
+            .next_back()
+            .is_some_and(|(_, d)| d.agent == id.agent && id.seq >= d.start && id.seq < d.end());
+        if self.store.graph.has(id) || in_update {
+            Refusal::BadPosition
+        } else {
+            match eid(id) {
+                Ok(e) => Refusal::MissingDeps { missing: e },
+                Err(e) => e,
+            }
+        }
+    }
+
+    /// Check the text ops of `runs` (in a causal order) against this document plus what the
+    /// runs before them insert. Nothing changes.
+    /// Returns how the causal-past check went (`ref_head`, `ref_walk`).
+    ///
+    /// `in_s` is the S the rule-C judge judges under, read as [`Graph::in_stable`] reads the
+    /// graph's marks (`seq < mark`). The live callers (`check_decoded`, apply's recheck) pass the
+    /// graph's current S, which is the entry's frame S at a live check.
+    /// The judge reads S only
+    /// through `in_s` and the root's in-S summaries (`s_marks`, `kids_s`, moved by the same
+    /// advances); every other S read here is causal-only (`causal` is false at a load) or a
+    /// test-build plant.
+    ///
+    /// `causal`: true only from the multi-writer admission
+    /// surface (`check_decoded_inner`, `apply_inner`; feature `unstable-multi-writer`).
+    fn check_text(
+        &self,
+        names: &[String],
+        runs: &[&EventRun],
+        origin: OpOrigin,
+        causal: bool,
+        in_s: &dyn Fn(RawId) -> bool,
+        plan: Option<&causal_plan::Plans>,
+    ) -> R<FastPathHits> {
+        let hook = self
+            .config
+            .hook
+            .as_ref()
+            .filter(|_| !matches!(origin, OpOrigin::Store | OpOrigin::Relay));
+        let setup = phase_guard!(CtSetup);
+        let mut hits = FastPathHits::default();
+        let mut pending = Pending::default();
+        let causal = causal && !planted!(self, NoCausalPastCheck);
+        // the update's runs as pending changes on top of the graph, for the causal-past check
+        let decoded: Vec<crate::graph::DecodedRun> = runs
+            .iter()
+            .map(|r| crate::graph::DecodedRun {
+                agent: r.agent.get(),
+                start: r.seq.get(),
+                len: r.len().unwrap_or(0),
+                lamport: r.lamport.get(),
+                parents: r.parents.iter().map(|p| raw(*p)).collect(),
+                payload: None,
+                inserts: false,
+                provenance: false,
+                purged: false,
+                merge: false,
+            })
+            .collect();
+        let mut view = crate::graph::causal::View::of(&self.store.graph);
+        for d in &decoded {
+            view.pending.insert((d.agent, d.start), d);
+        }
+        let mut head = if causal {
+            crate::graph::causal::Head::new(&self.store.graph)
+        } else {
+            crate::graph::causal::Head::default()
+        };
+        let has = |root: usize, id: RawId, pending: &Pending| {
+            span!(CtHas);
+            self.texts.roots.get(root).is_some_and(|rt| rt.has(id)) || pending.has(root, id)
+        };
+        drop(setup);
+        // the runs' causal past, for a hook asking about structured keys
+        // a hook's past query that failed (the capped walk past its cap: over budget; a planned
+        // walk's bound fault): refused after the op
+        let over: std::cell::Cell<Option<Refusal>> = std::cell::Cell::new(None);
+        for (run, d) in runs.iter().zip(&decoded) {
+            let run_past = if causal {
+                phase!(
+                    CtHeadTake,
+                    head.take(&self.store.graph, d.agent, d.start, d.end(), &d.parents)
+                )
+            } else {
+                Default::default()
+            };
+            // whether this run's past holds S, once checked (an unreadable lamport's decision)
+            let holds: std::cell::Cell<Option<bool>> = std::cell::Cell::new(None);
+            let mut seq = run.seq.get();
+            for (i, seg) in run.segments.iter().enumerate() {
+                if seg.is_structured() || seg.is_merge() {
+                    // the structured check's (engine_struct.rs); a merge has no op (its run's
+                    // parents are the graph's, and E995 is admission's: graph/check.rs)
+                    seq = seq.saturating_add(seg.len());
+                    continue;
+                }
+                let names_phase = phase_guard!(CtNames);
+                let name = names
+                    .get(seg_root(seg)? as usize)
+                    .ok_or(bug("segment root outside the table"))?;
+                let root = self
+                    .texts
+                    .index(name)
+                    .ok_or_else(|| Refusal::NoRoot { root: name.clone() })?;
+                if !self.texts.is_text(root) {
+                    return Err(Refusal::WrongKind { root: name.clone() });
+                }
+                drop(names_phase);
+                let event = EventId {
+                    agent: run.agent,
+                    seq: Seq::new(seq),
+                };
+                let past = Past {
+                    author: run.agent,
+                    event,
+                    origin,
+                };
+                // E199: every element an op names (origins, delete and purge targets) must be in
+                // the op's own causal past, at seq granularity: a reference outside it is refused,
+                // so every replica integrates the op against elements it has already placed
+                let lamport_here = run.lamport.get().saturating_add(seq - run.seq.get());
+                let mut in_past = |t: RawId| -> R<()> {
+                    if !causal {
+                        return Ok(());
+                    }
+                    match self.ref_in_past(
+                        &view,
+                        &head,
+                        run_past,
+                        run,
+                        &d.parents,
+                        seq,
+                        lamport_here,
+                        t,
+                        &mut hits,
+                        plan,
+                        RefQuery::Named,
+                        causal,
+                        &holds,
+                    )? {
+                        true => Ok(()),
+                        false => Err(Refusal::RefNotInPast {
+                            event: eid(t).unwrap_or(event),
+                            spent: crate::refusal::WorkSpent::ZERO,
+                        }),
+                    }
+                };
+                match seg {
+                    Segment::TextInsert(x) => {
+                        let left = if let LeftOrigin::Elem(e) = x.left {
+                            Some(raw(e))
+                        } else {
+                            None
+                        };
+                        let right = if let RightOrigin::Elem(e) = x.right {
+                            Some(raw(e))
+                        } else {
+                            None
+                        };
+                        for r in [left, right].into_iter().flatten() {
+                            if !has(root, r, &pending) {
+                                return Err(self.not_in_root(r, &view));
+                            }
+                            in_past(r)?;
+                        }
+                        let side = if x.side == CSide::Left {
+                            Side::Left
+                        } else {
+                            Side::Right
+                        };
+                        // Single-replica mode keeps no kids_s, and rule C
+                        // can't be judged without it: a root whose kids_s is dropped refuses here, in
+                        // every build, rather than admit a placement unjudged.
+                        // Only a sync path left open in the mode reaches it (E1008 shuts them
+                        // all); a load's replay never does (the load drops kids_s after its replay).
+                        if !false
+                            && !planted!(self, RuleCBeforeKidsGuard)
+                            && self
+                                .texts
+                                .roots
+                                .get(root)
+                                .is_some_and(|rt| rt.kids_s_dropped())
+                        {
+                            return Err(bug(
+                                "rule C judged with kids_s dropped (single-replica mode, outside a replay)",
+                            ));
+                        }
+                        // The right clause and the root case are judged at P, the op's own causal past,
+                        // outside a load; at a load (`causal` false) they read the replay's frame S.
+                        let rulec_p = |t: RawId| -> bool {
+                            if !causal || planted!(self, RuleCJudgesAtS) {
+                                return in_s(t);
+                            }
+                            match self.ref_in_past(
+                                &view,
+                                &head,
+                                run_past,
+                                run,
+                                &d.parents,
+                                seq,
+                                lamport_here,
+                                t,
+                                &mut FastPathHits::default(),
+                                None,
+                                RefQuery::RuleC,
+                                causal,
+                                &holds,
+                            ) {
+                                Ok(b) => b,
+                                Err(e) => {
+                                    let first = over.take();
+                                    over.set(first.or(Some(e)));
+                                    false
+                                }
+                            }
+                        };
+                        // The frame's own earlier inserts as evidence: a right child of
+                        // L (or of the start) the update made before this op, in its past
+                        let in_frame = side == Side::Right
+                            && causal
+                            && !planted!(self, RuleCIgnoresPending)
+                            && pending.right_children(root, left).any(&rulec_p);
+                        // the left clause and the charge judged by logical collapse under
+                        // `in_s` (every admitter judges with S == the entry's frame S:
+                        // live, the doc's S; at a load, the replay's frame), whatever is collapsed
+                        // here
+                        let admit = if in_frame {
+                            Some(Err(Forged::Right))
+                        } else {
+                            self.texts
+                                .roots
+                                .get(root)
+                                .map(|rt| rt.admit(left, side, right, in_s, &rulec_p))
+                        };
+                        match admit {
+                            Some(Err(Forged::Right))
+                                if !planted!(self, NoForgedRight) && !planted!(self, SkipRuleC) =>
+                            {
+                                return Err(Refusal::ForgedRightChild { event })
+                            }
+                            Some(Err(Forged::Left))
+                                if !planted!(self, NoForgedLeft) && !planted!(self, SkipRuleC) =>
+                            {
+                                return Err(Refusal::ForgedLeftChild { event })
+                            }
+                            _ => {}
+                        }
+                        if let Some(h) = hook {
+                            let text: String = x
+                                .content
+                                .iter()
+                                .filter_map(|p| {
+                                    if let ContentPiece::Text(s) = p {
+                                        Some(s.as_str())
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect();
+                            h.check(
+                                i,
+                                OpView::TextInsert {
+                                    root: name,
+                                    text: &text,
+                                },
+                                &past,
+                            )?;
+                        }
+                        phase!(
+                            CtPendingIns,
+                            pending
+                                .ins
+                                .insert((root, RawId::new(run.agent.get(), seq)), x.len)
+                        );
+                        if side == Side::Right {
+                            pending
+                                .rkids
+                                .entry((root, left))
+                                .or_default()
+                                .push(RawId::new(run.agent.get(), seq));
+                        }
+                    }
+                    Segment::TextDelete(x) => {
+                        let t = raw(x.target.start);
+                        let ok = phase!(
+                            CtHas,
+                            self.texts
+                                .roots
+                                .get(root)
+                                .is_some_and(|rt| rt.has_run(t, x.target.len))
+                        ) || (0..x.target.len).all(|k| has(root, add(t, k), &pending));
+                        if !ok {
+                            let missing = (0..x.target.len)
+                                .map(|k| add(t, k))
+                                .find(|id| !has(root, *id, &pending))
+                                .unwrap_or(t);
+                            return Err(self.not_in_root(missing, &view));
+                        }
+                        // a run of one agent's events is in the past iff its last one is
+                        in_past(add(t, x.target.len.saturating_sub(1)))?;
+                        if let Some(h) = hook {
+                            h.check(i, OpView::Other { root: name }, &past)?;
+                        }
+                    }
+                    Segment::TextPurge(x) => {
+                        for t in &x.targets {
+                            let s = raw(t.start);
+                            let ok = self
+                                .texts
+                                .roots
+                                .get(root)
+                                .is_some_and(|rt| rt.has_run(s, t.len))
+                                || (0..t.len).all(|k| has(root, add(s, k), &pending));
+                            if !ok {
+                                return Err(Refusal::PurgeUnknown);
+                            }
+                            in_past(add(s, t.len.saturating_sub(1)))?;
+                        }
+                        if let Some(h) = hook {
+                            h.check(i, OpView::Other { root: name }, &past)?;
+                        }
+                    }
+                    _ => {
+                        return Err(Refusal::Decode(crate::codec::DecodeRefusal::UnknownField {
+                            at: 0,
+                        }))
+                    }
+                }
+                if let Some(e) = over.take() {
+                    return Err(e);
+                }
+                seq = seq.saturating_add(seg.len());
+            }
+        }
+        Ok(hits)
+    }
+
+    /// Whether element `t` is in the causal past of event `seq` of `run` (lamport
+    /// `lamport_here`). Cheap cases first: an earlier event of the same agent (its line is causal),
+    /// a parent on `t`'s agent at or after it (these two read the update alone: the plan counts what
+    /// they leave), a lamport at or above the op's (never in its past), an element in S (every
+    /// admitted base holds S), an element this replica holds when the run's past holds the whole
+    /// graph, or any element held or in an earlier run when the run was built at the head of all
+    /// that (`run_past`, from [`Head`](crate::graph::causal::Head)). Then the update's plan
+    /// ([`causal_plan`]): the named-target sweep for a target inside the update, one floored walk
+    /// per external set for one outside it. A query the plan doesn't answer (none given, or one the
+    /// update doesn't name) takes the capped walk (`MPCE-E960` past its cap). A target the view
+    /// can't name is not in the past (`MPCE-E199`), never a cost.
+    ///
+    /// **An unreadable lamport** (`t` compacted below its prefix's kept changes): `t` is in S, and
+    /// it is decided in the past ONLY when the
+    /// run's own past holds S. At the door (`door`) that is the per-content-run S check's
+    /// precondition (this runs after the graph's check admitted the update; test builds check it);
+    /// elsewhere (a load's structured rules) it is checked, once per run (`holds`). Else typed
+    /// ([`crate::graph::check::UNREAD_LAMPORT_OUTSIDE_S`]); never a stand-in 0.
+    #[allow(clippy::too_many_arguments)]
+    fn ref_in_past(
+        &self,
+        view: &crate::graph::causal::View<'_>,
+        head: &crate::graph::causal::Head,
+        run_past: crate::graph::causal::RunPast,
+        run: &EventRun,
+        parents: &[RawId],
+        seq: u64,
+        lamport_here: u64,
+        t: RawId,
+        hits: &mut FastPathHits,
+        plan: Option<&causal_plan::Plans>,
+        query: RefQuery,
+        door: bool,
+        holds: &std::cell::Cell<Option<bool>>,
+    ) -> R<bool> {
+        span!(CuRefInPast);
+        if t.agent == run.agent.get() {
+            count!(CountRefSameAgent, 1);
+            return Ok(t.seq < seq);
+        }
+        if parents.iter().any(|p| p.agent == t.agent && p.seq >= t.seq) {
+            count!(CountRefParentAgent, 1);
+            return Ok(true);
+        }
+        // (one lookup for its lamport and whether the graph holds it)
+        let Some((lt, held)) = phase!(RfLamport, view.lamport_held(t)) else {
+            return Ok(false);
+        };
+        let Some(lt) = lt else {
+            return self.unread_ref_in_past(view, parents, lamport_here, door, holds);
+        };
+        if lt >= lamport_here {
+            count!(CountRefLamport, 1);
+            return Ok(false);
+        }
+        if self.store.graph.in_stable(t) {
+            count!(CountRefStable, 1);
+            return Ok(true);
+        }
+        let known_phase = phase_guard!(RfKnown);
+        let held_covered = run_past.covers_graph && held;
+        let settled =
+            held_covered || (run_past.at_head && (held || head.known(&self.store.graph, t)));
+        drop(known_phase);
+        if settled {
+            hits.ref_head += 1;
+            if held_covered {
+                count!(CountRefHead, 1);
+            } else {
+                count!(CountRefAtHead, 1);
+            }
+            return Ok(true);
+        }
+        span!(CuRefWalk);
+        hits.ref_walk += 1;
+        count!(CountRefWalk, 1);
+        // work_spent: this reference's walks count their raw pops from here
+        view.take_pops();
+        // a query the update doesn't name (a key query, the
+        // conflicts and drops filters, a hook's) never takes the plan, so it never reads a set or
+        // floors a cached walk: the capped walk answers it
+        let plan = plan.filter(|_| query == RefQuery::Named);
+        let planned = match plan.map(|p| (p, p.route(run.agent.get(), run.seq.get(), t, held))) {
+            Some((_, (_, causal_plan::Route::Known(b)))) => Some(b),
+            Some((p, (part, causal_plan::Route::Walk(k)))) => match p.reaches(
+                (part, k),
+                t,
+                lt,
+                view,
+                Some(head),
+                self.store.graph.weight_above,
+            ) {
+                Ok(a) => a,
+                Err(causal_plan::WalkStop::Hole { pops, bound }) => {
+                    return Err(self.causal_bound_fault(pops, bound))
+                }
+                Err(causal_plan::WalkStop::OffView) => {
+                    return Err(Refusal::Invariant {
+                        name: "a causal-past walk left the view",
+                    })
+                }
+            },
+            Some((_, (_, causal_plan::Route::NoRun))) => return Err(self.plan_no_run()),
+            Some((_, (_, causal_plan::Route::Fallback))) | None => None,
+        };
+        if let Some(a) = planned {
+            // work_spent: the planned walk's raw pops count as the capped walk's do
+            self.refusals.add_walk_pops(view.take_pops());
+            return Ok(a);
+        }
+        if query == RefQuery::RuleC {
+            count!(CountRulecWalk, 1);
+            let r = Self::walk_to(view, Some(head), parents, t, lt, u64::MAX);
+            let pops = view.take_pops();
+            count!(CountRulecWalkPops, pops);
+            bench_count!(RulecPWalk, pops);
+            self.refusals.add_walk_pops(pops);
+            return r.ok_or(Refusal::Invariant {
+                name: "rule C's exact walk left the view",
+            });
+        }
+        let r = Self::walk_to(view, Some(head), parents, t, lt, CAUSAL_WALK_CAP);
+        self.refusals.add_walk_pops(view.take_pops());
+        r.ok_or(Refusal::Budget {
+            needed: CAUSAL_WALK_CAP,
+            spent: crate::refusal::WorkSpent::ZERO,
+        })
+    }
+
+    fn plan_no_run(&self) -> Refusal {
+        self.refusals.walk_over_budget();
+        Refusal::Invariant {
+            name: causal_plan::PLAN_NO_RUN,
+        }
+    }
+
+    /// A planned causal-past walk past `|E| + 2W` pops (`bound`): a bound fault (or a
+    /// desync between W and the graph), never the sender's cost: typed, counted
+    /// (`Meter::walk_over_budget`), and in test builds a panic.
+    fn causal_bound_fault(&self, pops: u64, bound: u64) -> Refusal {
+        self.refusals.walk_over_budget();
+        let _ = (pops, bound);
+        Refusal::Invariant {
+            name: causal_plan::CAUSAL_BOUND_FAULT,
+        }
+    }
+
+    /// The causal-past check's plans for an update carrying `runs` (every run of it, held here or
+    /// not), part by part when it came as a request of several (`parts`, each part's runs as
+    /// `(agent, start, end)`; empty: one part): `None` when a test turns the check off. Past a limit:
+    /// `MPCE-E997`, the same on every replica (the counts read the update alone).
+    #[cfg(feature = "unstable-multi-writer")]
+    fn causal_plan(
+        &self,
+        runs: &[EventRun],
+        parts: &[Vec<PartRange>],
+    ) -> R<Option<causal_plan::Plans>> {
+        // test-only bug: the walk and its cap
+        // (`MPCE-E960` past 4,096 pops per reference), no plan and no limits
+        if planted!(self, NoCausalPastCheck) || false {
+            return Ok(None);
+        }
+        let groups = causal_groups(runs, parts);
+        let plans = match causal_plan::Plans::build(&groups) {
+            Ok(p) => p,
+            Err(o) => {
+                return Err(Refusal::CausalCheckOverLimit {
+                    limit: o.limit,
+                    value: o.value,
+                    max: o.max,
+                    spent: crate::refusal::WorkSpent::ZERO,
+                })
+            }
+        };
+        self.door_p(&groups)?;
+        Ok(Some(plans))
+    }
+
+    /// The plans of a TRIMMED body, for routing its references only: built with no limit, since the
+    /// limits counted the whole frame before the trim. A trimmed body can
+    /// count more than its frame (dropping an in-update ancestor can split a set), so a limit read
+    /// from it would make the verdict depend on this replica's cut.
+    #[cfg(feature = "unstable-multi-writer")]
+    fn causal_plan_routing(
+        &self,
+        runs: &[EventRun],
+        parts: &[Vec<PartRange>],
+    ) -> R<Option<causal_plan::Plans>> {
+        if planted!(self, NoCausalPastCheck) || false {
+            return Ok(None);
+        }
+        let groups = causal_groups(runs, parts);
+        // unlimited: a limit never refuses here, so an `Err` is a bug, typed. A test-only
+        // bug: the routing plan applies the limits again
+        let unlimited = !false;
+        causal_plan::Plans::build_with(&groups, unlimited)
+            .map(Some)
+            .map_err(|_| Refusal::Invariant {
+                name: "a routing plan refused a limit",
+            })
+    }
+
+    /// P at the door: per part, the distinct external sets of its content
+    /// runs by the one set-key function, "held" meaning outside the part, frame-only:
+    /// the encoder's count of that part, which it cut on (the equality row), at
+    /// every receiver. Past `P_MAX`: `MPCE-E997` naming `P`. A test-only plant
+    /// counts every parent held, so the door's keys drift from the encoder's.
+    #[cfg(feature = "unstable-multi-writer")]
+    fn door_p(&self, groups: &[Vec<&EventRun>]) -> R<()> {
+        let lifted = false;
+        for group in groups {
+            let p = self.door_p_count(group);
+            if p > causal_plan::P_MAX && !lifted {
+                return Err(Refusal::CausalCheckOverLimit {
+                    limit: "P",
+                    value: p,
+                    max: causal_plan::P_MAX,
+                    spent: crate::refusal::WorkSpent::ZERO,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// P of one part at the door: the distinct sets of `door_p_keys`' content runs, by
+    /// [`causal_plan::p_count`] (linear along a fold). Test builds: checked
+    /// against the materialized keys (the oracle) on every part of at most `P_ORACLE_RUNS` runs,
+    /// the count of checks kept (`P_ORACLE_CHECKED`); a difference panics.
+    #[cfg(feature = "unstable-multi-writer")]
+    fn door_p_count(&self, group: &[&EventRun]) -> u64 {
+        let held = door_p_held(group);
+        causal_plan::p_count(group.iter().copied(), &held, &self.store.graph.pset_key)
+    }
+
+    /// [`Doc::ref_in_past`] for a target whose lamport can't be read (compacted below its prefix's
+    /// kept changes, so in S): in the past exactly when the run's own past holds S, which is the
+    /// door's precondition (`door`; test builds check it) or checked here once per run (`holds`).
+    fn unread_ref_in_past(
+        &self,
+        view: &crate::graph::causal::View<'_>,
+        parents: &[RawId],
+        lamport_here: u64,
+        door: bool,
+        holds: &std::cell::Cell<Option<bool>>,
+    ) -> R<bool> {
+        if false {
+            return Ok(lamport_here > 0);
+        }
+        let g = &self.store.graph;
+        let known = if door && !test_build!() {
+            Some(true)
+        } else {
+            match holds.get() {
+                Some(h) => Some(h),
+                None => {
+                    let h = view.past_holds_s(parents);
+                    if let Some(x) = h {
+                        holds.set(Some(x));
+                    }
+                    h
+                }
+            }
+        };
+        g.unread_lamport_outside_s(
+            known,
+            if door {
+                "the door's causal-past check"
+            } else {
+                "a load's causal-past check"
+            },
+        )?;
+        Ok(true)
+    }
+
+    /// Whether `t` (lamport `lt`) is in the causal closure of `parents`: the walk, as
+    /// `View::reaches`, visiting at most `cap` changes (`None` past it, or off the view). With
+    /// `head`, a pure-line change of another agent than `t`'s hands the walk to its agent's
+    /// nearest change below that isn't pure-line (`Head::line_jump`): a long line of one
+    /// agent's consecutive changes costs O(log), not a step per change.
+    fn walk_to(
+        view: &crate::graph::causal::View<'_>,
+        head: Option<&crate::graph::causal::Head>,
+        parents: &[RawId],
+        t: RawId,
+        lt: u64,
+        cap: u64,
+    ) -> Option<bool> {
+        let mut seen: BTreeSet<(u64, u64)> = BTreeSet::new();
+        let mut stack = parents.to_vec();
+        let mut pops = 0u64;
+        while let Some(x) = stack.pop() {
+            pops += 1;
+            view.add_pop();
+            count!(CountRefWalkPops, 1);
+            if pops > cap {
+                return None;
+            }
+            if x.agent == t.agent {
+                if x.seq >= t.seq {
+                    return Some(true);
+                }
+                continue;
+            }
+            let c = view.change_of(x)?;
+            // an unreadable lamport is compacted deep: a leaf that can't reach `t` (whose lamport
+            // was read, so it isn't deep; the compacted part is causally closed)
+            if c.lamport_at(x.seq).is_none_or(|l| l <= lt) {
+                continue;
+            }
+            if seen.insert((c.agent, c.start)) {
+                match head.and_then(|h| h.line_jump(view.graph, &c)) {
+                    Some(j) => stack.push(j),
+                    None => stack.extend_from_slice(c.parents),
+                }
+            }
+        }
+        Some(false)
+    }
+
+    /// Integrate `run` (checked) into the text layer and the op log. `names` is its body's
+    /// root table.
+    fn integrate_run(&mut self, names: &[String], run: &EventRun, t: &mut Touched) -> R<()> {
+        let agent = run.agent.get();
+        let mut seq = run.seq.get();
+        let mut wire = if self.resident {
+            Some(phase!(IntOpLog, wire_form(run.clone())))
+        } else {
+            None
+        };
+        for (i, seg) in run.segments.iter().enumerate() {
+            // a merge has no op: nothing to integrate (its run's parents are the graph's)
+            if seg.is_merge() {
+                // test-only bug: a merge that hides the first text root's first scalar
+                if planted!(self, MergeTouchesState) && self.texts.is_text(0) {
+                    let first = self
+                        .texts
+                        .roots
+                        .first()
+                        .and_then(|rt| rt.live_pieces(0, 1).ok())
+                        .and_then(|ps| ps.into_iter().next());
+                    if let Some(p) = first {
+                        self.hide(0, p.id, p.len, t)?;
+                    }
+                }
+                seq = seq.saturating_add(seg.len());
+                continue;
+            }
+            let name = names
+                .get(seg_root(seg)? as usize)
+                .ok_or(bug("segment root outside the table"))?;
+            let root = self.texts.index(name).ok_or(bug("a checked root"))?;
+            let root32 = u32::try_from(root).map_err(|_| bug("root index"))?;
+            if let Some(wseg) = wire.as_mut().and_then(|w| w.segments.get_mut(i)) {
+                set_root(wseg, root32);
+            }
+            match seg {
+                Segment::TextInsert(x) => {
+                    let first = RawId::new(agent, seq);
+                    let (parent, side) = match (x.side, x.left, x.right) {
+                        (CSide::Right, LeftOrigin::Elem(e), _) => (Some(raw(e)), Side::Right),
+                        (CSide::Right, LeftOrigin::Start, _) => (None, Side::Right),
+                        (CSide::Left, _, RightOrigin::Elem(e)) => (Some(raw(e)), Side::Left),
+                        (CSide::Left, _, RightOrigin::End) => {
+                            return Err(bug("a left child of the end"))
+                        }
+                    };
+                    let ro = match x.right {
+                        RightOrigin::Elem(e) => Some(raw(e)),
+                        RightOrigin::End => None,
+                    };
+                    let seg = Seg {
+                        first,
+                        parent,
+                        side,
+                        ro,
+                        pieces: pieces_of(x)?,
+                    };
+                    self.texts
+                        .roots
+                        .get_mut(root)
+                        .ok_or(bug("root index"))?
+                        .integrate(&seg)?;
+                    if !t.quiet {
+                        t.root(root).ins.push((first, x.len));
+                    }
+                    t.note_new(first, x.len);
+                }
+                Segment::TextDelete(x) => {
+                    self.hide(root, raw(x.target.start), x.target.len, t)?;
+                }
+                Segment::TextPurge(x) => {
+                    for tg in &x.targets {
+                        self.hide(root, raw(tg.start), tg.len, t)?;
+                    }
+                    if self.resident && !planted!(self, PurgeKeepsText) {
+                        self.erase_ops(root, &x.targets)?;
+                    }
+                }
+                s if s.is_structured() => {
+                    let lamport = run
+                        .lamport
+                        .get()
+                        .saturating_add(seq.saturating_sub(run.seq.get()));
+                    self.integrate_struct(root, RawId::new(agent, seq), lamport, s, t)?;
+                }
+                _ => return Err(bug("a segment kind this engine doesn't know")),
+            }
+            seq = seq.saturating_add(seg.len());
+        }
+        if let Some(wire) = wire {
+            phase!(
+                IntOpLog,
+                self.ops
+                    .insert(RawId::new(agent, run.seq.get()), Arc::new(wire))
+            );
+        }
+        Ok(())
+    }
+
+    /// Hide `id .. id + len` of root `root`, noting what was live before the change.
+    fn hide(&mut self, root: usize, id: RawId, len: u64, t: &mut Touched) -> R<()> {
+        span!(IntHide);
+        for (s, n, new) in t.split_new(id, len) {
+            let rt = self.texts.roots.get_mut(root).ok_or(bug("root index"))?;
+            // a load's quiet sink: the same hide, no `Hidden` built and no text copied
+            if t.quiet {
+                rt.hide_quiet(s, n)?;
+                continue;
+            }
+            let hid = rt.hide(s, n)?;
+            if !new {
+                t.root(root).del.extend(hid);
+            } else {
+                t.root(root);
+            }
+        }
+        Ok(())
+    }
+
+    /// Erase the content of `targets` of root `root` in the op log.
+    fn erase_ops(&mut self, root: usize, targets: &[IdRun]) -> R<()> {
+        let root32 = u32::try_from(root).map_err(|_| bug("root index"))?;
+        for tg in targets {
+            let (a, s) = (tg.start.agent.get(), tg.start.seq.get());
+            let end = s.saturating_add(tg.len);
+            let from = match self.ops.floor(&RawId::new(a, s)) {
+                Some((k, _)) if k.agent == a => k,
+                _ => RawId::new(a, s),
+            };
+            let keys: Vec<RawId> = self
+                .ops
+                .range_from(&from)
+                .take_while(|(k, _)| k.agent == a && k.seq < end)
+                .map(|(k, _)| *k)
+                .collect();
+            for k in keys {
+                self.ops.update(&k, |run| {
+                    let run = Arc::make_mut(run);
+                    let mut seq = run.seq.get();
+                    for seg in &mut run.segments {
+                        let n = seg.len();
+                        if let Segment::TextInsert(x) = seg {
+                            if x.root == root32 && seq < end && s < seq + n {
+                                let (lo, hi) = (s.max(seq) - seq, end.min(seq + n) - seq);
+                                x.content = erase_pieces(&x.content, lo, hi);
+                            }
+                        }
+                        seq = seq.saturating_add(n);
+                    }
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// The hunks of a change from what it touched, root by root.
+    fn applied_of(
+        &self,
+        t: Touched,
+        before: &BTreeMap<usize, (String, Vec<RawId>)>,
+    ) -> R<Vec<Applied>> {
+        Ok(self.applied_with_deleted(t, before)?.0)
+    }
+
+    /// [`Doc::applied_of`], with the text each text hunk deleted, in hunk order.
+    fn applied_with_deleted(
+        &self,
+        t: Touched,
+        before: &BTreeMap<usize, (String, Vec<RawId>)>,
+    ) -> R<(Vec<Applied>, Vec<String>)> {
+        let _ = before;
+        let mut out = Vec::new();
+        let mut deleted = Vec::new();
+        let Touched {
+            order,
+            mut by_root,
+            sgroups,
+            ..
+        } = t;
+        let mut groups = sgroups.into_iter().peekable();
+        let n = order.len();
+        for (i, r) in order
+            .into_iter()
+            .map(Some)
+            .chain(std::iter::once(None))
+            .enumerate()
+        {
+            // the structured runs made before text root i was first touched
+            while let Some((sr, _, ops)) = groups.next_if(|g| g.1 <= i || i >= n) {
+                let root = self.texts.name(sr)?.to_owned();
+                out.push(match ops {
+                    Ops::List(ops) => Applied::List { root, ops },
+                    Ops::Map(ops) => Applied::Map { root, ops },
+                });
+            }
+            let Some(r) = r else { break };
+            if !self.texts.is_text(r) {
+                continue;
+            }
+            let touch = by_root.remove(&r).unwrap_or_default();
+            let rt = self.texts.roots.get(r).ok_or(bug("root index"))?;
+            let (hunks, del) = hunks_of(rt, touch)?;
+            if !hunks.is_empty() {
+                out.push(Applied::Text {
+                    root: self.texts.name(r)?.to_owned(),
+                    hunks,
+                });
+                deleted.extend(del);
+            }
+        }
+        Ok((out, deleted))
+    }
+
+    /// Texts before a change, for the test-only `HunksByDiff` bug only (empty otherwise).
+    fn texts_before(&self) -> BTreeMap<usize, (String, Vec<RawId>)> {
+        BTreeMap::new()
+    }
+
+    /// The runs of the changes starting at `keys`, as one update, from the resident op log
+    /// (`MPCE-E263` when it isn't resident: never a partial state).
+    fn encode_runs(&self, keys: impl Iterator<Item = RawId>) -> R<Canonical> {
+        if !self.resident && !planted!(self, PartialEncode) {
+            return Err(Refusal::HistoryNotResident);
+        }
+        let mut runs = Vec::new();
+        for k in keys {
+            match self.ops.get(&k) {
+                Some(r) => runs.push((**r).clone()),
+                None if planted!(self, PartialEncode) => {}
+                None => return Err(bug("a change without its ops")),
+            }
+        }
+        let body = body_of(&self.texts.names, runs)?;
+        sender_causal_check(&body, &self.store.graph.pset_key)?;
+        let frame = encode::update(&body, &self.config.limits).map_err(outbound)?;
+        sender_place_check(&body, &frame)?;
+        Ok(frame)
+    }
+
+    fn records_runs(
+        &self,
+        src: &dyn RecordSource,
+        keys: Option<&BTreeSet<RawId>>,
+    ) -> R<Vec<EventRun>> {
+        bench_tag!("Doc::records_runs");
+        if src.len() != self.store.index().len() as u64 {
+            return Err(Refusal::LoadCheck {
+                record: RecordIndex(src.len().min(self.store.index().len() as u64)),
+            });
+        }
+        // which records hold the changes asked for (none before a checkpoint: that history is
+        // compacted away, never encoded in part)
+        let base = self.history_base();
+        if base > ApplyPos::ZERO {
+            let compacted = match keys {
+                None => true,
+                Some(ks) => ks
+                    .iter()
+                    .any(|k| self.store.graph.entry_of(*k).is_none_or(|e| e.at <= base)),
+            };
+            if compacted {
+                return Err(Refusal::HistoryCompacted);
+            }
+        }
+        if keys.is_some_and(|ks| ks.iter().any(|k| self.store.graph.compacted(*k))) {
+            return Err(Refusal::HistoryCompacted);
+        }
+        // the records to read: every log record, or only those holding the changes asked for
+        // (found by position, a binary search each: no pass over the whole index)
+        let records: Vec<RecordIndex> = match keys {
+            None => self
+                .store
+                .changes_after(ApplyPos::ZERO)
+                .map(|(j, _)| j)
+                .collect(),
+            Some(ks) => {
+                let want: BTreeSet<ApplyPos> = ks
+                    .iter()
+                    .map(|k| {
+                        self.store
+                            .graph
+                            .entry_of(*k)
+                            .map(|e| e.at)
+                            .ok_or(bug("a change without its entry"))
+                    })
+                    .collect::<R<_>>()?;
+                want.into_iter()
+                    .filter_map(|at| self.store.record_at(at))
+                    .collect()
+            }
+        };
+        let pending = self.store.pending().clone();
+        let mut out = Vec::new();
+        for j in records {
+            let mut rec = self.store.read(src, j.0 as usize)?;
+            if !pending.is_empty() && !planted!(self, IgnorePendingPurge) {
+                crate::store::purge::erase_record(&mut rec, &pending);
+            }
+            let Some(body) = store::log_body(rec.body) else {
+                return Err(bug("a change position without its log record"));
+            };
+            for run in body.runs {
+                if keys.is_some_and(|ks| !ks.contains(&RawId::new(run.agent.get(), run.seq.get())))
+                {
+                    continue;
+                }
+                let mut w = wire_form(run);
+                for s in w.segments.iter_mut().filter(|s| !s.is_merge()) {
+                    let name = body
+                        .roots
+                        .get(seg_root(s)? as usize)
+                        .ok_or(bug("segment root outside the table"))?;
+                    set_root(
+                        s,
+                        u32::try_from(self.texts.index(name).ok_or(bug("a loaded root"))?)
+                            .map_err(|_| bug("root"))?,
+                    );
+                }
+                out.push(w);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The runs read from the store as one canonical update.
+    fn encode_from(&self, src: &dyn RecordSource, keys: Option<&BTreeSet<RawId>>) -> R<Canonical> {
+        let runs = self.records_runs(src, keys)?;
+        let body = body_of(&self.texts.names, runs)?;
+        sender_causal_check(&body, &self.store.graph.pset_key)?;
+        let frame = encode::update(&body, &self.config.limits).map_err(outbound)?;
+        sender_place_check(&body, &frame)?;
+        Ok(frame)
+    }
+
+    fn encode_parts_from(
+        &self,
+        src: &dyn RecordSource,
+        keys: Option<&BTreeSet<RawId>>,
+        limits: &Limits,
+    ) -> R<Vec<Canonical>> {
+        let runs = self.records_runs(src, keys)?;
+        cut_parts_keyed(&self.texts.names, runs, limits, &self.store.graph.pset_key)
+    }
+
+    /// Which way this replica's checks of the updates it applied went: each fast path's count and
+    /// its fallback's, read by the benchmarks; not part of the interface.
+    #[doc(hidden)]
+    pub fn fast_path_hits(&self) -> FastPathHits {
+        self.store.graph.hits
+    }
+
+    /// Whether the history is resident.
+    pub fn is_history_resident(&self) -> bool {
+        self.resident
+    }
+
+    /// Whether a commit failed after the store's append (MPCE-E990): every call but drop refuses
+    /// E990 from then on. The host reads nothing more: it drops the document and reloads it from
+    /// the records it holds. In a release build the history reads
+    /// (`version`, `version_vector`, `next_seq`, `applied_through`, `doc_bytes`,
+    /// `unsettled_records`, `unsettled_runs`) name the state before the failed call, what such a
+    /// reload reaches; debug builds panic on any of them.
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned.is_some()
+    }
+
+    /// A digest of the replicated state a reload must restore: every text
+    /// root's text, the version (the graph's frontier) and S. RESIDENT-FREE: never the op log or
+    /// any other residency, so a live document and its reload digest equal; a structured root's
+    /// content is not in it. (Test builds' `state_digest_of_state` is residency-sensitive.) The
+    /// hidden-span summary (`RootText.hidden`) is not in it either: a derived index, a cache over
+    /// the text layer like the op log's residency, full on a live document and possibly partial
+    /// after a load; its own guard is the SOUND check (every kept span inside a recounted span).
+    ///
+    /// After `MPCE-E990` (`Doc::is_poisoned`) the digest matches no document's, live or reloaded, of
+    /// any shape: a poisoned document hashes
+    /// `DIGEST_DOMAIN_POISONED` before anything else. That tag is domain-separated: it starts with
+    /// byte 0xFF, which no UTF-8 text holds, and everything else this digest hashes is UTF-8 text,
+    /// so no document's input can begin with it. The host reads nothing more; it drops the document
+    /// and reloads it.
+    pub fn state_digest_resident_free(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        let marked = self.poisoned.is_some();
+        if marked {
+            h.update(DIGEST_DOMAIN_POISONED);
+        }
+        for r in &self.schema.roots {
+            if r.kind == crate::schema::RootKind::Text {
+                h.update(format!("{}={:?};", r.name, ReadText::text(self, &r.name)).as_bytes());
+            }
+        }
+        h.update(format!("{:?}", self.reads().version()).as_bytes());
+        h.update(format!("{:?}", self.store.graph.stable_frontier()).as_bytes());
+        h.finalize().into()
+    }
+
+    /// Drop the resident history: the op log goes, and only the steady state
+    /// stays. The encoders without `_from` then refuse with `MPCE-E263`; the
+    /// `_from` forms read the host's store. A loaded document starts this way.
+    pub fn evict_history(&mut self) {
+        self.ops = OpLog::default();
+        self.resident = false;
+    }
+
+    /// The change starts of `agent` from the change holding `seq` on (from the graph).
+    #[cfg(feature = "unstable-multi-writer")]
+    fn changes_from(&self, agent: u64, seq: u64) -> Vec<RawId> {
+        let Some(log) = self.store.graph.agents.get(&agent) else {
+            return Vec::new();
+        };
+        let i = log.entries.partition_point(|e| e.end() <= seq);
+        log.entries
+            .iter_from(i)
+            .map(|e| RawId::new(agent, e.start))
+            .collect()
+    }
+
+    /// The changes a peer at version vector `remote` lacks (its first IDs), and its limits
+    /// hint: `remote` is a kind-2 vector (no hint) or one kind-4 part covering the whole ID
+    /// space.
+    #[cfg(feature = "unstable-multi-writer")]
+    fn diff_keys(&self, remote: Untrusted<'_>) -> R<(BTreeSet<RawId>, Option<LimitsHint>)> {
+        if remote.0.get(5) == Some(&VV_RANGE_KIND) {
+            return self.diff_keys_parts(&[remote]);
+        }
+        let vv = Codec::decode_version_vector(remote, &self.config.limits)
+            .map_err(|e| vv_refusal(e, 0))?;
+        let part = VvPart::new(AgentId::new(1).ok_or(bug("agent 1"))?, None, vv, None)
+            .ok_or(bug("a vector is the whole space's part"))?;
+        let mut keys = BTreeSet::new();
+        self.diff_part(&part, &mut keys)?;
+        Ok((keys, None))
+    }
+
+    /// [`Doc::diff_keys`] for a peer's vector in kind-4 parts: decoded each under this host's
+    /// `Limits::vv_part_limit` (over it, or a hint over its fixed size: `MPCE-E984`), in order,
+    /// covering the ID space from agent 1 exactly (else `NonCanonical`), every part with the same
+    /// hint (else `NonCanonical`). The walk per part is a merge of its entries with this
+    /// document's agents in its range: O(entries + own agents in range) per part, O(own agents)
+    /// for the whole cover.
+    #[cfg(feature = "unstable-multi-writer")]
+    fn diff_keys_parts(&self, parts: &[Untrusted<'_>]) -> R<(BTreeSet<RawId>, Option<LimitsHint>)> {
+        let cover = || Refusal::Decode(crate::codec::DecodeRefusal::NonCanonical { at: 0 });
+        let mut keys = BTreeSet::new();
+        let mut next_lo = Some(1u64);
+        let mut hint = None;
+        for (k, p) in parts.iter().enumerate() {
+            let part =
+                Codec::decode_vv_part(*p, &self.config.limits).map_err(|e| vv_refusal(e, k))?;
+            if next_lo != Some(part.lo().get()) || (k > 0 && hint != part.hint()) {
+                return Err(cover());
+            }
+            hint = part.hint();
+            next_lo = part.hi().map(AgentId::get);
+            self.diff_part(&part, &mut keys)?;
+        }
+        if next_lo.is_some() {
+            return Err(cover());
+        }
+        Ok((keys, hint))
+    }
+
+    /// Add to `keys` the changes a peer lacks in `part`'s range: a merge of the part's sorted
+    /// entries with this document's agents from `lo` (a range query) up to `hi`.
+    #[cfg(feature = "unstable-multi-writer")]
+    fn diff_part(&self, part: &VvPart, keys: &mut BTreeSet<RawId>) -> R<()> {
+        let theirs = part.entries().as_slice();
+        let mut j = 0usize;
+        let hi = part.hi().map(AgentId::get);
+        for (a, log) in self.store.graph.agents.range_from(&part.lo().get()) {
+            if hi.is_some_and(|h| *a >= h) {
+                break;
+            }
+            while theirs.get(j).is_some_and(|(b, _)| b.get() < *a) {
+                j += 1;
+            }
+            let have = match theirs.get(j) {
+                Some((b, s)) if b.get() == *a => s.get(),
+                _ => 0,
+            };
+            if log.next_seq() > have && self.store.graph.compacted(RawId::new(*a, have)) {
+                return Err(Refusal::HistoryCompacted);
+            }
+            if log.next_seq() > have {
+                keys.extend(self.changes_from(*a, have));
+            }
+        }
+        // a tiered agent's events are all compacted: a peer lacking any is resynced from state
+        for (a, f) in self.store.graph.floor.range_from(&part.lo().get()) {
+            if hi.is_some_and(|h| *a >= h) {
+                break;
+            }
+            let have = theirs
+                .binary_search_by_key(a, |(b, _)| b.get())
+                .ok()
+                .and_then(|i| theirs.get(i))
+                .map_or(0, |(_, s)| s.get());
+            if f.next > have {
+                return Err(Refusal::HistoryCompacted);
+            }
+        }
+        Ok(())
+    }
+
+    /// The limits a diff is cut under: this host's own, or, for a requester that sent a hint,
+    /// field by field (`frame_bytes`, `events_per_update`, `agents_per_relay`) the smaller of
+    /// its own and the hint's, the hint first raised to `Limits::FLOOR`. So an untrusted hint can
+    /// make the cut no finer than a FLOOR cut, and
+    /// never coarser than this host's own.
+    #[cfg(feature = "unstable-multi-writer")]
+    fn cut_limits(&self, hint: Option<LimitsHint>) -> Limits {
+        let own = self.config.limits;
+        let Some(h) = hint else { return own };
+        let f = floor().unwrap_or(
+            Limits::FLOOR
+                .with_frame_bytes(1)
+                .with_events_per_update(1)
+                .with_agents_per_relay(1),
+        );
+        let frame = usize::try_from(h.frame_bytes)
+            .unwrap_or(usize::MAX)
+            .max(f.frame_bytes)
+            .min(own.frame_bytes);
+        let events = h
+            .events_per_update
+            .max(f.events_per_update)
+            .min(own.events_per_update);
+        let agents = h
+            .agents_per_relay
+            .max(f.agents_per_relay)
+            .min(own.agents_per_relay);
+        own.with_frame_bytes(frame)
+            .with_events_per_update(events)
+            .with_agents_per_relay(agents)
+    }
+
+    fn author_limits(&self) -> Limits {
+        let own = self.config.limits;
+        match floor() {
+            None => own,
+            Some(f) => own
+                .with_frame_bytes(own.frame_bytes.min(f.frame_bytes))
+                .with_events_per_update(own.events_per_update.min(f.events_per_update)),
+        }
+    }
+
+    /// The changes past `since` (their first IDs).
+    #[cfg(feature = "unstable-multi-writer")]
+    fn since_keys(&self, since: &Version) -> R<BTreeSet<RawId>> {
+        let ids: Vec<RawId> = since.as_slice().iter().map(|e| raw(*e)).collect();
+        if !ids.iter().all(|i| self.store.graph.has(*i)) {
+            return Err(Refusal::UnknownVersion);
+        }
+        let g = &self.store.graph;
+        if !g.stable.is_empty() {
+            match View::of(g).only_in_above(&g.frontier(), &ids) {
+                Some(Walk::Done { crossed, .. }) => {
+                    return Ok(crossed.into_iter().map(|(a, s)| RawId::new(a, s)).collect())
+                }
+                Some(Walk::BaseLacksStable { .. }) if g.is_compacted() && !false => {
+                    return Err(Refusal::HistoryCompacted)
+                }
+                Some(_) => {}
+                None => return Err(bug("since walk")),
+            }
+        }
+        match View::of(g).only_in(&g.frontier(), &ids, &|_, _| false) {
+            Some(Walk::Done { crossed, .. }) => {
+                Ok(crossed.into_iter().map(|(a, s)| RawId::new(a, s)).collect())
+            }
+            _ => Err(bug("since walk")),
+        }
+    }
+
+    /// Apply checked runs (from a wire update or a record) to the text layer, in `order`.
+    fn integrate_all(&mut self, names: &[String], runs: &[&EventRun]) -> R<Touched> {
+        self.integrate_into(names, runs, Touched::default())
+    }
+
+    /// [`Doc::integrate_all`] for a load's replay, which drops the hunks: the quiet sink
+    /// ([`Touched::quiet`]), the same writes.
+    fn integrate_quiet(&mut self, names: &[String], runs: &[&EventRun]) -> R<()> {
+        self.integrate_into(names, runs, Touched::quiet()).map(drop)
+    }
+
+    /// [`Doc::integrate_all`]'s body, into the sink `t`.
+    fn integrate_into(
+        &mut self,
+        names: &[String],
+        runs: &[&EventRun],
+        mut t: Touched,
+    ) -> R<Touched> {
+        for run in runs {
+            self.integrate_run(names, run, &mut t)?;
+        }
+        Ok(t)
+    }
+
+    /// Rebuild the text layer and the op log from the store's records (load). `verified` is
+    /// record 1 as the store's pass verified it: its bytes and proof, taken as they are,
+    /// with no second read of record 1 and no second MAC.
+    fn replay<'a>(
+        &mut self,
+        src: &'a dyn RecordSource,
+        verified: Option<store::Verified<'a>>,
+    ) -> Result<(), LoadFailure> {
+        bench_tag!("Doc::replay");
+        let fail = |j: RecordIndex| LoadFailure {
+            refusal: Refusal::LoadCheck { record: j },
+            record: Some(j),
+            valid_prefix: j.0,
+        };
+        if self.store.checkpoint_at().is_some() {
+            let j = RecordIndex(1);
+            // a structured checkpoint's records come decoded from the store's first pass (once,
+            // not twice); each is still compared with its stored bytes below
+            let mut decoded = self.store.take_ckpt_decoded().into_iter();
+            let unverified = || Refusal::Invariant {
+                name: "a checkpoint load without record 1 as its pass verified it",
+            };
+            if decoded.len() == 0 {
+                // a text checkpoint, as the store's pass verified it under this store's key: its
+                // bytes and the proof (no second read, no second MAC)
+                frees_since(0, 0);
+                let t_read = frees_now();
+                let read = lp!(
+                    RpCkptRead,
+                    match verified {
+                        Some(v) => self.store.read_checkpoint_kept(v),
+                        None => Err(unverified()),
+                    }
+                );
+                let (kept, own) = read.map_err(|refusal| LoadFailure {
+                    refusal,
+                    record: Some(j),
+                    valid_prefix: 1,
+                })?;
+                frees_since(1, t_read);
+                match kept {
+                    store::KeptCheckpoint::Full(c) => {
+                        let c = without_changes(c);
+                        let texts = lp!(RpText, self.texts_from_checkpoint(&c, own.as_ref()))
+                            .map_err(|r| {
+                                if r == Refusal::StoreSecretMissing {
+                                    LoadFailure {
+                                        refusal: r,
+                                        record: Some(j),
+                                        valid_prefix: 1,
+                                    }
+                                } else {
+                                    fail(j)
+                                }
+                            })?;
+                        self.texts = texts;
+                        lp!(RpCkptDrop, drop(c));
+                    }
+                    store::KeptCheckpoint::Head(head, entry) => {
+                        let texts = lp!(RpText, self.texts_from_stream(&head, &entry, own.as_ref(), src.len())).map_err(|f| match f {
+                            StreamFail::Check(Refusal::StoreSecretMissing) => LoadFailure { refusal: Refusal::StoreSecretMissing, record: Some(j), valid_prefix: 1 },
+                            StreamFail::Check(_) => fail(j),
+                            // the record's decode refusal, as the store's pass would have given it: never
+                            // after a passing validation (only a test-only validation-off reaches it)
+                            StreamFail::Decode(e) => {
+                                debug_assert!(store::validation_off(), "the streaming build's cursor refused record 1, which validation passed: {e:?}");
+                                LoadFailure { refusal: store::door_refusal(&e, 1, src.len() == 2, &entry), record: Some(j), valid_prefix: 1 }
+                            }
+                        })?;
+                        self.texts = texts;
+                        lp!(RpCkptDrop, drop(entry));
+                    }
+                }
+            } else {
+                let at1 = |refusal: Refusal| LoadFailure {
+                    refusal,
+                    record: Some(j),
+                    valid_prefix: 1,
+                };
+                // record 1 as the store's pass decoded it (the closure below takes the parts)
+                let rec1 = decoded.next().ok_or_else(|| at1(unverified()))?;
+                let mut entry_of =
+                    |k: u64| -> Result<(Record, Vec<u8>), LoadFailure> {
+                        let at = RecordIndex(k);
+                        match decoded.next() {
+                            Some(rec) => {
+                                let entry = src.read(at).ok_or(LoadFailure {
+                                    refusal: Refusal::StoreCorrupt { record: at },
+                                    record: Some(at),
+                                    valid_prefix: 1,
+                                })?;
+                                Ok((rec, entry))
+                            }
+                            None => self.store.read_entry(src, k as usize).map_err(|refusal| {
+                                LoadFailure {
+                                    refusal,
+                                    record: Some(at),
+                                    valid_prefix: 1,
+                                }
+                            }),
+                        }
+                    };
+                // Record 1 (with its sections 0x03 and 0x04), and below each part, is its
+                // own canonical encoding byte for byte (`same_bytes`, its MAC included, which the
+                // store's first pass verified on the record decoded here); the state's canonical
+                // form is the re-encode check in `structs_from_checkpoint`. Record 1's bytes
+                // and proof are taken as the pass verified them, with no second read and no second MAC
+                let rec = rec1;
+                let own = match verified {
+                    Some(v) => {
+                        if !same_bytes(&rec, v.bytes()) {
+                            return Err(fail(j));
+                        }
+                        v.into_proof()
+                    }
+                    None => return Err(at1(unverified())),
+                };
+                if own.is_none()
+                    && rec
+                        .body
+                        .checkpoint()
+                        .is_some_and(|c| !c.prefixes.is_empty() || !c.floor.agents.is_empty())
+                {
+                    return Err(LoadFailure {
+                        refusal: Refusal::StoreSecretMissing,
+                        record: Some(j),
+                        valid_prefix: 1,
+                    });
+                }
+                let epoch = rec.header.epoch;
+                // record 1 and its parts
+                let mut parts = Vec::new();
+                for k in 2..=self.store.checkpoint_records() {
+                    let (p, e) = entry_of(k)?;
+                    if !same_bytes(&p, &e) {
+                        return Err(fail(j));
+                    }
+                    parts.push((p.body, e.len(), p.header.epoch));
+                }
+                let (text, structs) = lp!(
+                    RpStructs,
+                    self.structs_from_checkpoint(rec.body, epoch, parts)
+                )
+                .map_err(|_| fail(j))?;
+                let texts =
+                    lp!(RpText, self.texts_from_checkpoint(&text, own.as_ref())).map_err(|r| {
+                        if r == Refusal::StoreSecretMissing {
+                            LoadFailure {
+                                refusal: r,
+                                record: Some(j),
+                                valid_prefix: 1,
+                            }
+                        } else {
+                            fail(j)
+                        }
+                    })?;
+                self.texts = texts;
+                self.structs = structs;
+            }
+        }
+        // The floored load: the text layer's hook per S record, in record order (the
+        // store's pass moved the graph's S at each one), before the log records after it.
+        // The FRAME: S's marks, `(agent, mark)` ascending, and the index of
+        // the latest S record applied to them (0: none). It starts from the S the store's pass began
+        // its records with (`take_s_start`: empty for a whole store; a checkpoint's C for a cut, whose
+        // kept S record then moves it like any other) and moves in place by each S record's advance,
+        // exactly where the texts' hook moves. So log record j is judged (`check_text`'s `in_s`)
+        // under the S of the S record j names, the S the live judge used when j was written, never
+        // the graph's S (already the final one). A local: dropped when the replay returns, never a
+        // field of the loaded doc. Checked in every build, fail closed (`LoadCheck`):
+        // - at each log record, the frame's S record is the one the record names (E579's tie, which
+        //   the store's pass checked against its own latest S record);
+        // - after the last S record, the frame's marks are the graph's (the S the pass ended with).
+        let mut frame: Vec<(u64, u64)> = self.store.take_s_start();
+        let mut frame_at = 0u64;
+        let t_tail = frees_now();
+        let mut advances = self.store.take_s_advances().into_iter().peekable();
+        // test-only bug: the frame skips one S record's advance, the latest
+        // one before the first log record that follows an S record (the texts still move by it)
+        let mut skip_once = false;
+        for (j, _) in self.store.change_positions() {
+            while let Some((s, advanced)) = advances.next_if(|(s, _)| *s < j.0) {
+                let last = advances.peek().is_none_or(|(n, _)| *n >= j.0);
+                if skip_once && last {
+                    skip_once = false;
+                } else {
+                    frame_advance(&mut frame, &mut frame_at, s, &advanced);
+                }
+                self.texts.on_stable_advanced(&advanced);
+            }
+            lp_span!(RpTail);
+            let rec =
+                lp!(RpTailRead, self.store.read_kept(src, j.0 as usize)).map_err(|refusal| {
+                    LoadFailure {
+                        refusal,
+                        record: Some(j),
+                        valid_prefix: j.0,
+                    }
+                })?;
+            // the per-record check: the S record this record names (E579's tie) is the frame's. A
+            // plain log record (a test-only unstamped store) names none, 0: such a store has no S
+            // record (`MPCE-E577`), so its frame stays at 0 and every record's 0 matches it
+            let named = match &rec.body {
+                RecordBody::StampedLog { stable, .. } => stable.0,
+                _ => 0,
+            };
+            if named != frame_at {
+                return Err(fail(j));
+            }
+            let Some(body) = store::log_body(rec.body) else {
+                return Err(fail(j));
+            };
+            let runs: Vec<&EventRun> = body.runs.iter().collect();
+            lp_count!(CTailRecords, 1);
+            lp_count!(CTailRuns, runs.len());
+            lp_count!(
+                CTailSegments,
+                runs.iter().map(|r| r.segments.len()).sum::<usize>()
+            );
+            // counted in test builds: the second pass, one record read back and replayed
+            bench_count!(
+                ReplayRecord,
+                runs.iter().map(|r| r.segments.len()).sum::<usize>()
+            );
+            // (load: the store's own records, checked when written; no causal walk per record)
+            // the judge's S: the frame (a test-only bug passes the graph's final S instead)
+            let in_frame = |id: RawId| frame_in_s(&frame, id);
+            let final_s = |id: RawId| self.store.graph.in_stable(id);
+            let in_s: &dyn Fn(RawId) -> bool = if false { &final_s } else { &in_frame };
+            // under a test-only plant the replay judges causally, as the admission surface does
+            // (the causal reach row must fail on it)
+            let causal = false;
+            let judged = lp!(
+                RpTailCheckText,
+                self.check_text(&body.roots, &runs, OpOrigin::Store, causal, in_s, None)
+            );
+            judged.map_err(|_| fail(j))?;
+            lp!(
+                RpTailCheckStruct,
+                self.check_struct(&body.roots, &runs, OpOrigin::Store, false, None)
+            )
+            .map_err(|_| fail(j))?;
+            lp!(RpTailIntegrate, self.integrate_quiet(&body.roots, &runs)).map_err(
+                |e| match e {
+                    Refusal::WalkBoundExceeded { .. } => LoadFailure {
+                        refusal: e,
+                        record: Some(j),
+                        valid_prefix: j.0,
+                    },
+                    _ => fail(j),
+                },
+            )?;
+        }
+        for (s, advanced) in advances {
+            frame_advance(&mut frame, &mut frame_at, s, &advanced);
+            self.texts.on_stable_advanced(&advanced);
+        }
+        frees_since(7, t_tail);
+        // counted in test builds: the frame's length at its largest (it only grows: no mark leaves it),
+        // 16 B per entry
+        bench_count!(LoadFrameMarks, frame.len());
+        // the end-of-load check: the frame is the S the store's pass ended with
+        let marks = self.store.graph.stable_marks();
+        if frame != marks {
+            let at = RecordIndex(self.store.s_record());
+            return Err(fail(at));
+        }
+        Ok(())
+    }
+
+    /// S to the closure of `ids`, the graph's part of `Engine::set_stable` (one
+    /// definition for the live call and a load's end): the owed digests settled, S moved, the graph
+    /// compacted below it (with the index's insert lists and the text collapsed). Returns what moved
+    /// (`stable_advance_of`), for the text layer's hook, which the caller calls; no record.
+    fn advance_stable(
+        &mut self,
+        ids: &[RawId],
+        records: &dyn RecordSource,
+    ) -> Result<Vec<(u64, u64, u64)>, Refusal> {
+        bench_tag!("Doc::advance_stable");
+        let compaction = self.config.compaction
+            && (!self.config.single_replica || false)
+            && !planted!(self, NoCompaction);
+        self.advance_stable_with(ids, records, compaction, true)
+    }
+
+    /// [`Doc::advance_stable`]'s body, with the compaction switch given (`compaction`) and the
+    /// index's insert lists trimmed after a compaction only when `trim_index` (a working copy's
+    /// index is never read: [`Doc::sr_compacted`]).
+    fn advance_stable_with(
+        &mut self,
+        ids: &[RawId],
+        records: &dyn RecordSource,
+        compaction: bool,
+        trim_index: bool,
+    ) -> R<crate::graph::stable::Moved> {
+        // test-only bug: the switch written before anything can refuse, so a refused step moves it
+        if false {
+            self.store.graph.compaction = compaction;
+        }
+        let plan = phase!(SsGraph, self.store.graph.plan_stable(ids, compaction)?);
+        #[cfg(debug_assertions)]
+        let marks_before = self.store.graph.stable_marks();
+        let mut moved = crate::graph::stable::Moved::new();
+        let cs = plan.compacts.clone();
+        let collapses = cs.is_some();
+        // compaction chains the digests of the changes it drops: exactly those are settled, and a
+        // step that doesn't compact reads nothing; then `plan_settled` refuses one still owed.
+        let settle = |d: &mut Doc, plan: &crate::graph::stable::StablePlan| -> R<()> {
+            if !planted!(d, SkipSettleBeforeCompact) && !plan.owed.is_empty() {
+                phase!(SsSettle, d.store.settle_named(records, &plan.owed)?);
+            }
+            d.store.graph.plan_settled(plan)
+        };
+        // test-only bug: settled, the graph moved, then the text collapses, so a refused collapse
+        // leaves the graph moved
+        let mut plan = Some(plan);
+        if false {
+            if let Some(p) = plan.take() {
+                settle(self, &p)?;
+                moved = self.store.graph.commit_stable(p);
+            }
+        }
+        let staged = cs.as_ref().map(|_| self.stage());
+        if let Some(cs) = &cs {
+            let collapsed = self
+                .texts
+                .roots
+                .iter_mut()
+                .try_for_each(|rt| phase!(SsCollapse, rt.collapse(cs)).map(|_| ()));
+            if let Err(r) = collapsed {
+                if let Some(st) = staged {
+                    self.restore(st);
+                }
+                return Err(r);
+            }
+        }
+        if let Some(p) = plan {
+            if let Err(r) = settle(self, &p) {
+                if let Some(st) = staged {
+                    self.restore(st);
+                }
+                return Err(r);
+            }
+            moved = phase!(SsGraph, self.store.graph.commit_stable(p));
+        }
+        if collapses && trim_index {
+            let g = &self.store.graph;
+            let lowest_kept = g
+                .agents
+                .iter()
+                .flat_map(|(_, l)| l.entries.iter().map(|e| e.at))
+                .min();
+            phase!(SsIndex, self.store.compact_index(lowest_kept));
+        }
+        // what moved, for the text layer's hook, which the caller calls
+        #[cfg(debug_assertions)]
+        {
+            let diffed = stable_advance_of(&marks_before, &self.store.graph.stable_marks());
+            assert_eq!(
+                moved, diffed,
+                "STABLE-MARKS: the step's moved marks differ from the marks' diff"
+            );
+        }
+        Ok(moved)
+    }
+
+    /// S to the closure of `ids` and the S record it takes (`Engine::set_stable`'s body after its
+    /// checks, and single-replica mode's step): the graph's S, the text layer's hook, then the S
+    /// record. `None` when S didn't move, when the latest S record already holds it, or when the
+    /// store isn't a stamped-log store.
+    fn stable_step(&mut self, ids: &[RawId], records: &dyn RecordSource) -> R<Option<Canonical>> {
+        let advanced = self.advance_stable(ids, records)?;
+        if advanced.is_empty() {
+            return Ok(None);
+        }
+        self.texts.on_stable_advanced(&advanced);
+        // the S record (a stamped-log store): one per S advance, S's
+        // frontier as the graph now holds it, for the host to write next. None for the S the latest
+        // S record already holds (S set again after a load). S has moved: a store that can't take it
+        // is a bug, never the host's input
+        if !self.store.stamped() {
+            return Ok(None);
+        }
+        let frontier = self.store.graph.stable_version()?.as_slice().to_vec();
+        if frontier.as_slice() == self.store.s_frontier() {
+            return Ok(None);
+        }
+        self.store
+            .append_stable(frontier, records)
+            .map(Some)
+            .map_err(|_| bug("the S record is taken once S moved"))
+    }
+
+    /// `Meter::checkpoint_bytes_bound`, O(roots): an upper
+    /// bound on record 1's bytes, from counters kept as the document changes. Each term is the
+    /// largest its part can encode to:
+    /// - the record's frame ([`CKPT_RECORD_FRAME`]), and the head: the section tags and lengths,
+    ///   `at`, `doc_bytes` and the counts ([`CKPT_HEAD`]);
+    /// - the listed changes, exactly (`Graph::ckpt_change_bytes`, each digest counted present);
+    /// - each compacted prefix at its largest (an agent with one: at most every agent);
+    /// - per root: its name and section head, then each run at its largest: four IDs (its first,
+    ///   placement, right origin, provenance) at the widest agent and seq, its length, two flag
+    ///   bytes and its text's length prefix; then the live text's bytes.
+    ///
+    /// In single-replica mode with every change in S the writers compact (see
+    /// [`Doc::sr_compacted`]), so the bound is the compacted form's: no listed change, every
+    /// agent's prefix at the varint widths the counters allow (`Graph::ckpt_prefix_pairs`), one ID
+    /// per run and one more per run holding a provenance root, and at most the ID index's runs (no
+    /// hidden span adds one there).
+    fn checkpoint_bound(&self) -> u64 {
+        let g = &self.store.graph;
+        let vb = crate::graph::metering::varint_bytes;
+        // every seq is below its agent's event count, so below `events`
+        let id = vb(g.max_agent) + vb(g.events);
+        let text = self
+            .texts
+            .roots
+            .iter()
+            .map(RootText::len_bytes)
+            .sum::<u64>();
+        let compacted =
+            self.config.single_replica && g.changes > 0 && g.stable_changes == g.changes && !false;
+        let ids_per_run = if compacted { 1 } else { 4 };
+        let per_run = ids_per_run * id + vb(g.events) + 2 + vb(text);
+        let runs = |rt: &RootText| {
+            if compacted {
+                rt.runs()
+            } else {
+                rt.ckpt_runs_bound()
+            }
+        };
+        let roots: u64 = self
+            .texts
+            .roots
+            .iter()
+            .zip(self.texts.names.iter())
+            .map(|(rt, name)| {
+                // the compacted form's provenance roots: one ID each, on the runs holding one
+                let prov = if compacted {
+                    rt.prov_runs().saturating_mul(id)
+                } else {
+                    0
+                };
+                CKPT_ROOT_HEAD + name.len() as u64 + runs(rt).saturating_mul(per_run) + prov
+            })
+            .sum();
+        // test-only bug: the compacted form's prefixes and runs left out, so the
+        // bound reads under record 1 (the debug rows' upper-bound assert catches it)
+        let under = compacted && false;
+        let roots = if under { 0 } else { roots };
+        // the floor (graph section version 2): its change and entry counts, and per tiered
+        // agent its ID, next and top lamport (each below the event count). An agent the
+        // writer tiers now is counted as a prefix below, which is larger: an upper bound still
+        let floor = (g.floor.len() as u64)
+            .saturating_mul(vb(g.max_agent) + 2 * vb(g.events))
+            .saturating_add(2 * vb(g.events));
+        let (listed, prefixes) = if under {
+            (0, 0)
+        } else if compacted {
+            let fixed = vb(g.max_agent) + 2 * vb(g.events) + vb(g.applied.get()) + 1 + 32 + 33 + 1;
+            let agents = g.agents.len() as u64;
+            let pairs = g.ckpt_prefix_pairs.saturating_mul(2 * vb(g.events));
+            (0, agents.saturating_mul(fixed).saturating_add(pairs))
+        } else if g.is_compacted() {
+            let all = (g.agents.len() as u64).saturating_mul(CKPT_PREFIX_MAX);
+            (g.ckpt_change_bytes, all)
+        } else {
+            (g.ckpt_change_bytes, 0)
+        };
+        let prefixes = if under {
+            prefixes
+        } else {
+            prefixes.saturating_add(floor)
+        };
+        CKPT_RECORD_FRAME
+            .saturating_add(CKPT_HEAD)
+            .saturating_add(listed)
+            .saturating_add(prefixes)
+            .saturating_add(roots)
+            .saturating_add(text)
+    }
+
+    /// `MPCE-E1013`: in single-replica mode a cut or an adopt needs S at
+    /// the head; only a fork at an earlier version before its first commit or a load in the mode
+    /// has it elsewhere. O(the frontier).
+    fn sr_s_at_head(&self) -> R<()> {
+        if !self.config.single_replica || false {
+            return Ok(());
+        }
+        let head: Vec<RawId> = self.store.graph.frontier.iter().copied().collect();
+        if self.store.graph.stable_frontier() != head {
+            return Err(Refusal::StableNotAtHead);
+        }
+        Ok(())
+    }
+
+    /// Single-replica mode: the text layer's explicit children in S (`RootText::kids_s`) dropped and
+    /// no longer kept: nothing reads them in the mode outside a load's
+    /// replay (their only reader is rule C's judge, at the door and apply, refused in the mode, and
+    /// at a replay). Outside the mode, nothing.
+    fn sr_drop_kids_s(&mut self) {
+        if !self.config.single_replica {
+            return;
+        }
+        for rt in &mut self.texts.roots {
+            rt.drop_kids_s();
+        }
+    }
+
+    /// Single-replica mode's at-rest invariant (the reason
+    /// `RootText.kids_s_off` is set aside from the path digest): outside a load's replay, every
+    /// text root's `kids_s` is dropped exactly when the mode is on, so the flag is a function of
+    /// `Doc.config`. O(roots). Checked (debug builds) where it can change: `Engine::new`, a
+    /// load's end, `Engine::fork` and `Engine::leave_single_replica`; a row drives each.
+    fn sr_kids_at_rest(&self) -> bool {
+        let mode = self.config.single_replica;
+        self.texts
+            .roots
+            .iter()
+            .all(|rt| rt.kids_s_dropped() == mode)
+    }
+
+    /// Debug builds: `Doc::sr_kids_at_rest` holds after `at`.
+    fn sr_check_kids_at_rest(&self, at: &str) {
+        debug_assert!(
+            self.sr_kids_at_rest(),
+            "SR-KIDS-AT-REST: kids_s_off differs from config.single_replica after {at}"
+        );
+    }
+
+    #[cfg(feature = "unstable-multi-writer")]
+    fn not_single_replica(&self) -> R<()> {
+        if self.config.single_replica {
+            return Err(Refusal::SingleReplicaMode);
+        }
+        Ok(())
+    }
+
+    /// Single-replica mode's S step: at the end of a commit, inside it, S to
+    /// the head and the S record it takes, which the host writes right after the change's record.
+    /// `None` outside the mode. With compaction off (the mode's) the step reads no record and can't
+    /// refuse honestly: a refusal is an engine bug, and the commit poisons (`MPCE-E990`). Its
+    /// one write point comes before S moves.
+    fn sr_step(&mut self, records: &dyn RecordSource) -> R<Option<Canonical>> {
+        if !self.config.single_replica {
+            return Ok(None);
+        }
+        commit_point()?;
+        let head: Vec<RawId> = self.store.graph.frontier.iter().copied().collect();
+        self.stable_step(&head, records)
+    }
+
+    fn sr_lift(&mut self, records: &dyn RecordSource) -> R<Option<Canonical>> {
+        if !self.config.single_replica {
+            return Ok(None);
+        }
+        let head: Vec<RawId> = self.store.graph.frontier.iter().copied().collect();
+        // test-only bug: S moves, but no S record is taken
+        if false {
+            let advanced = self.advance_stable(&head, records)?;
+            self.texts.on_stable_advanced(&advanced);
+            return Ok(None);
+        }
+        self.stable_step(&head, records)
+    }
+
+    fn fresh(
+        schema: Schema,
+        config: Config,
+        names: (Vec<String>, Vec<RootKind>),
+        store: Store,
+    ) -> R<Doc> {
+        let (names, kinds) = names;
+        let roots = names.iter().map(|_| RootText::default()).collect();
+        Ok(Doc {
+            schema,
+            config,
+            structs: Structs::new(&kinds),
+            texts: Texts {
+                names: Arc::new(names),
+                kinds: Arc::new(kinds),
+                roots,
+            },
+            store,
+            ops: OpLog::default(),
+            resident: true,
+            live: Arc::new(()),
+            list_walk: crate::lists::PlaceWalk::default(),
+            refusals: crate::graph::CompactedRefusals::default(),
+            poisoned: None,
+        })
+    }
+}
+
+/// The text layer's pieces of an insert: split where content or provenance pieces change.
+fn pieces_of(x: &TextInsert) -> R<Vec<Piece>> {
+    let mut prov: Vec<(Option<RawId>, u64)> = x
+        .provenance
+        .iter()
+        .map(|p| (p.root.map(raw), p.len))
+        .collect();
+    if prov.is_empty() {
+        prov.push((None, x.len));
+    }
+    let mut out = Vec::new();
+    let mut pi = 0usize;
+    let mut p_used = 0u64;
+    for c in &x.content {
+        let mut text: Option<&str> = match c {
+            ContentPiece::Text(s) => Some(s.as_str()),
+            ContentPiece::Purged(_) => None,
+        };
+        let mut left = c.scalars();
+        while left > 0 {
+            let (root, plen) = *prov.get(pi).ok_or(bug("provenance shorter than content"))?;
+            let take = left.min(plen - p_used);
+            let piece_text = match text {
+                Some(s) => {
+                    let b = s
+                        .char_indices()
+                        .nth(take as usize)
+                        .map_or(s.len(), |(i, _)| i);
+                    let (a, rest) = s.split_at(b);
+                    text = Some(rest);
+                    Some(a.to_owned())
+                }
+                None => None,
+            };
+            out.push(Piece {
+                len: take,
+                text: piece_text,
+                prov: root.map(|r| add(r, p_used)),
+            });
+            left -= take;
+            p_used += take;
+            if p_used == plen {
+                pi += 1;
+                p_used = 0;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// An admitted update (`Engine::check_update`), bound to its replica and apply position.
+///
+/// Feature `unstable-multi-writer`: Unstable and not covered by any compatibility promise. Not for
+/// updates from parties you don't trust: its admission cost isn't bounded in this release.
+#[derive(Debug)]
+#[cfg(feature = "unstable-multi-writer")]
+pub struct CheckedUpdate {
+    replica: u64,
+    at: ApplyPos,
+    admission: Admission,
+    /// The limits the update was checked under: the document's own, or, for a request of
+    /// several parts (`check_update_parts`), the request limits (the cut bounds lifted).
+    limits: Limits,
+    body: Body,
+    update: DecodedUpdate,
+    /// The owed digests its resends were compared with.
+    settled: SettledDigests,
+    plan: Plan,
+    authors: Vec<AgentId>,
+    new_runs: Vec<IdRun>,
+    /// The content bytes its new runs add: exact, since a client's or a
+    /// peer's update carries no new purge. `apply` checks a client's against the budget again.
+    added_bytes: u64,
+    /// Rule C's check-time steps, counted in the update's placement walk sum at apply.
+    rulec_walk: u64,
+    /// Whether the door cut a part below S off a run (`below_s`): the update's bytes then carry
+    /// held events no record holds, as a resend's do (the append test's E960).
+    trimmed: bool,
+    /// A request's parts, each its runs as `(agent, start, end)` (empty: one update), for the
+    /// causal-past check's per-part plans at a recheck.
+    parts: PartRanges,
+    /// A request's parts' own wire lengths, in order (empty: one update): the placement charge is
+    /// judged part by part, each against its own bytes' cap.
+    part_bytes: Vec<u64>,
+    /// The frame's runs as received, before the below-S trim, when the trim cut (`None`: the body
+    /// is the whole frame): what the update-only limits count at a recheck.
+    frame_runs: Option<Vec<EventRun>>,
+    /// The peer-misbehaviour signals the check raised, handed to the change.
+    peer_signals: Vec<crate::signal::PeerSignal>,
+    /// Whether `apply` builds the hunks: `false` under `Engine::apply_without_hunks` (hunks on
+    /// request). On the token so `apply`'s one body serves both.
+    hunks: bool,
+}
+
+#[cfg(feature = "unstable-multi-writer")]
+impl crate::sealed::Sealed for CheckedUpdate {}
+
+#[cfg(feature = "unstable-multi-writer")]
+impl Checked for CheckedUpdate {
+    fn authors(&self) -> &[AgentId] {
+        &self.authors
+    }
+    fn new_runs(&self) -> &[IdRun] {
+        &self.new_runs
+    }
+    fn delete_only(&self) -> bool {
+        self.plan
+            .order
+            .iter()
+            .filter_map(|&i| self.update.runs.get(i))
+            .all(|r| !r.inserts)
+    }
+    fn work_units(&self) -> u64 {
+        self.plan.units
+    }
+    fn checked_at(&self) -> ApplyPos {
+        self.at
+    }
+}
+
+#[cfg(feature = "unstable-multi-writer")]
+impl CheckedUpdate {
+    /// The token of a request of `parts`, each part's own wire length kept for the per-part
+    /// placement judgement ([`CheckedUpdate::part_bytes`]).
+    fn with_part_bytes(mut self, parts: &[Untrusted<'_>]) -> CheckedUpdate {
+        self.part_bytes = parts.iter().map(|p| p.0.len() as u64).collect();
+        self
+    }
+
+    /// The peer-misbehaviour signals this check raised ([`crate::signal`]):
+    /// what this replica could tell about the sender beyond the verdict, for the host's own policy on
+    /// the connection the update came from. Not a verdict, never state: `apply` hands them on in
+    /// [`Change::peer_signals`].
+    pub fn peer_signals(&self) -> &[crate::signal::PeerSignal] {
+        &self.peer_signals
+    }
+
+    fn new_body_runs(&self) -> Vec<&EventRun> {
+        self.plan
+            .order
+            .iter()
+            .filter_map(|&i| self.body.runs.get(i))
+            .collect()
+    }
+}
+
+impl Doc {
+    #[cfg(feature = "unstable-multi-writer")]
+    fn request_limits(&self) -> Limits {
+        self.config.limits.record_limits()
+    }
+
+    #[cfg(feature = "unstable-multi-writer")]
+    fn check_request(
+        &self,
+        parts: &[Untrusted<'_>],
+        admission: Admission,
+        records: &dyn RecordSource,
+    ) -> Result<CheckedUpdate, Refusal> {
+        let mut bodies = Vec::with_capacity(parts.len());
+        let mut names: BTreeSet<String> = BTreeSet::new();
+        for (part, p) in parts.iter().enumerate() {
+            let body = Codec::decode_update(*p, &self.config.limits)
+                .map_err(|refusal| Refusal::PartDecode { part, refusal })?
+                .into_body();
+            names.extend(body.roots.iter().cloned());
+            bodies.push(body);
+        }
+        let names: Vec<String> = names.into_iter().collect();
+        let mut runs = Vec::new();
+        // each part's runs, for the causal-past check's per-part plans
+        let mut ranges: PartRanges = Vec::with_capacity(bodies.len());
+        for body in bodies {
+            ranges.push(
+                body.runs
+                    .iter()
+                    .map(|r| {
+                        (
+                            r.agent.get(),
+                            r.seq.get(),
+                            r.seq.get().saturating_add(r.len().unwrap_or(0)),
+                        )
+                    })
+                    .collect(),
+            );
+            for mut r in body.runs {
+                for s in r.segments.iter_mut().filter(|s| !s.is_merge()) {
+                    let name = body
+                        .roots
+                        .get(seg_root(s)? as usize)
+                        .ok_or(bug("a decoded root"))?;
+                    let ix = names
+                        .binary_search(name)
+                        .map_err(|_| bug("a merged root"))?;
+                    set_root(s, u32::try_from(ix).map_err(|_| bug("root"))?);
+                }
+                runs.push(r);
+            }
+        }
+        let merged = body_of(&names, runs)?;
+        let lim = self.request_limits();
+        let bytes = encode::update(&merged, &lim).map_err(Refusal::Decode)?;
+        self.check_decoded(merged, bytes.len() as u64, admission, &lim, records, ranges)
+            .map(|t| t.with_part_bytes(parts))
+    }
+
+    /// [`Doc::record_body`] taking the update's body (its new runs moved into the record, not
+    /// cloned), `in_order` the new runs' indices sorted ascending.
+    ///
+    /// Also returns whether the root table came out as it went in.
+    #[cfg(feature = "unstable-multi-writer")]
+    fn record_body_moved(&self, body: Body, in_order: &[usize]) -> Result<(Body, bool), Refusal> {
+        let Body { roots, runs: all } = body;
+        let mut runs: Vec<EventRun> = Vec::with_capacity(in_order.len());
+        let mut want = in_order.iter().copied().peekable();
+        for (i, r) in all.into_iter().enumerate() {
+            if want.next_if_eq(&i).is_some() {
+                runs.push(r);
+            }
+        }
+        let names = Body {
+            roots,
+            runs: Vec::new(),
+        };
+        for r in &mut runs {
+            for s in r.segments.iter_mut().filter(|s| !s.is_merge()) {
+                let name = names.root_name(seg_root(s)?).ok_or(bug("segment root"))?;
+                set_root(
+                    s,
+                    u32::try_from(self.texts.index(name).ok_or(bug("a checked root"))?)
+                        .map_err(|_| bug("root"))?,
+                );
+            }
+        }
+        let out = body_of(&self.texts.names, runs)?;
+        let same = out.roots == names.roots;
+        Ok((out, same))
+    }
+
+    #[cfg(feature = "unstable-multi-writer")]
+    fn record_body(&self, body: &Body, order: &[usize]) -> Result<Body, Refusal> {
+        let mut in_order: Vec<usize> = order.to_vec();
+        in_order.sort_unstable();
+        let mut runs: Vec<EventRun> = in_order
+            .iter()
+            .filter_map(|&i| body.runs.get(i).cloned())
+            .collect();
+        for r in &mut runs {
+            for s in r.segments.iter_mut().filter(|s| !s.is_merge()) {
+                let name = body.root_name(seg_root(s)?).ok_or(bug("segment root"))?;
+                set_root(
+                    s,
+                    u32::try_from(self.texts.index(name).ok_or(bug("a checked root"))?)
+                        .map_err(|_| bug("root"))?,
+                );
+            }
+        }
+        body_of(&self.texts.names, runs)
+    }
+
+    /// The append test: the walk the check counted, against the
+    /// ceiling of the record of `record_len` bytes the update makes ([`store::record_walk_ceiling`],
+    /// the store's own, n from the record: the new runs only), on this graph state. Past it, nothing
+    /// applied:
+    /// - when the update resent a run this replica holds: `MPCE-E960`, the sender's budget. The
+    ///   door metered the walk against B(n_wire), and resent runs make n_wire larger than the
+    ///   record's n, but earn no walk (step 3 sets them aside, step 9's base is the new runs' parents
+    ///   only: graph/check.rs). Honest units, d·log, are below 2·(n_new + d̂)·log + c for any n_new,
+    ///   so no honest update fails here however many runs it resends;
+    /// - else `MPCE-E574` naming the index the record would take: with every run new the record
+    ///   is at least the update, so the door's meter refuses first (`MPCE-E960`), and this fires only
+    ///   if the two bounds disagree (the consistency check).
+    ///
+    /// `trimmed`: the door cut a below-S part off a run (`below_s`), which counts as a resend.
+    #[cfg(feature = "unstable-multi-writer")]
+    fn append_walk_test(
+        &self,
+        plan: &crate::graph::Plan,
+        update: &DecodedUpdate,
+        record_len: u64,
+        trimmed: bool,
+    ) -> Result<(), Refusal> {
+        let m = self.store.graph.charge_m();
+        let units = crate::graph::work::walk_units(plan.step9.walk_logical, m);
+        let ceiling = append_test_ceiling(record_len, plan.step9.d_hat_b3, m);
+        if units > ceiling {
+            // test-only bug: a padded update's refusal is the consistency code
+            let resent = (trimmed || plan.order.len() < update.runs.len()) && !false;
+            if resent {
+                return Err(Refusal::Budget {
+                    needed: units,
+                    spent: crate::refusal::WorkSpent::ZERO,
+                });
+            }
+            return Err(Refusal::AppendFailsLoadRules {
+                record: RecordIndex(self.store.index().len() as u64),
+                spent: crate::refusal::WorkSpent::ZERO,
+            });
+        }
+        if crate::graph::work::walk_units(plan.walk, m) > ceiling {
+            self.refusals.walk_over_budget();
+            return Err(self.store.graph.record_walk_bound_fault(
+                plan.walk,
+                ceiling,
+                "the append test",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The budget: a client's update adding `added` content bytes that would
+    /// take `doc_bytes` past `Limits::live_doc_bytes` is `MPCE-E961`. One adding nothing (a resend,
+    /// a delete) is never refused for it, nor is a peer's, a relay or the host's own edit: those are
+    /// metered (`Meter::doc_bytes_above_budget`), so no replica's state depends on its budget.
+    #[cfg(feature = "unstable-multi-writer")]
+    fn check_budget(&self, admission: Admission, added: u64) -> R<()> {
+        let client = matches!(admission, Admission::Client { .. });
+        if client
+            && added > 0
+            && self.store.doc_bytes().saturating_add(added)
+                > self.config.limits.live_doc_bytes as u64
+        {
+            return Err(Refusal::DocTooLarge {
+                spent: crate::refusal::WorkSpent::ZERO,
+            });
+        }
+        Ok(())
+    }
+
+    /// The rest of `check_update` after the decode: `body` (decoded under `limits`, `wire_bytes`
+    /// long) checked against this document as one update.
+    ///
+    /// The order of its refusals: structure first, then cost, then budget. A
+    /// malformed update is named malformed, not over budget: the structural checks (the graph's
+    /// steps, the fold check `MPCE-E995`) come before the cost of storing it (the append test,
+    /// `MPCE-E960` / `MPCE-E574`), and the document budget (`MPCE-E961`) is last. A later check
+    /// slots in by the same rule.
+    #[cfg(feature = "unstable-multi-writer")]
+    fn check_decoded(
+        &self,
+        body: Body,
+        wire_bytes: u64,
+        admission: Admission,
+        limits: &Limits,
+        records: &dyn RecordSource,
+        parts: PartRanges,
+    ) -> Result<CheckedUpdate, Refusal> {
+        self.refusals.spend_reset();
+        self.check_decoded_inner(body, wire_bytes, admission, limits, records, parts)
+            .map_err(|e| match e {
+                e @ Refusal::OwnLineParents { .. } => e,
+                e => self.charge_refused(e, wire_bytes),
+            })
+    }
+
+    #[cfg(feature = "unstable-multi-writer")]
+    fn apply_inner(
+        &mut self,
+        token: CheckedUpdate,
+        records: &dyn RecordSource,
+    ) -> Result<Change, Refusal> {
+        self.store.s_record_held(records)?;
+        // MPCE-E1018: another writer changed the host's store (nothing taken)
+        self.store.head_held(records)?;
+        self.sr_store_current(records)?;
+        span!(ApTotal);
+        if token.replica != self.store.graph.replica {
+            return Err(Refusal::WrongReplica);
+        }
+        let mut token = token;
+        // (hunks on request: `Engine::apply_without_hunks`)
+        let hunks = token.hunks;
+        // the limits the update was checked under (a request's are its request limits)
+        let tlimits = token.limits;
+        // S moving needs no new change to make the check stale: the token's base may now lack S, which is
+        // `E264` or `E182` here and not a record its store refuses
+        let g = &self.store.graph;
+        let s_moved = !token
+            .plan
+            .step9
+            .stable
+            .iter()
+            .copied()
+            .eq(g.stable.iter().copied())
+            && !planted!(self, ApplySkipsStableRecheck);
+        if token.at != g.applied || s_moved {
+            span!(ApRecheck);
+            // a run new at the check may be held now: compared, so it needs its payload
+            for (r, b) in token.update.runs.iter_mut().zip(&token.body.runs) {
+                if r.payload.is_none() && self.store.graph.has(RawId::new(r.agent, r.start)) {
+                    r.payload = Some(run_payload(&token.body, b, &tlimits)?);
+                }
+            }
+            // the door's order at the recheck too: the limits between the
+            // structural steps and the S-dependent ones
+            let recheck_slot: PlanSlot = std::cell::RefCell::new(None);
+            let recheck_limits = || -> R<()> {
+                // the whole frame's counts, as at the check
+                let frame: &[EventRun] = token.frame_runs.as_deref().unwrap_or(&token.body.runs);
+                let c = self.causal_plan(frame, &token.parts)?;
+                if token.frame_runs.is_none() {
+                    *recheck_slot.borrow_mut() = Some(c);
+                }
+                Ok(())
+            };
+            token.plan = match self.store.graph.check_settled_limited(
+                &token.update,
+                token.admission,
+                &token.settled,
+                &self.refusals,
+                &recheck_limits,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    if e == Refusal::RecheckNeedsCheck {
+                        self.store.graph.hits.recheck_needs_check += 1;
+                    }
+                    return Err(e);
+                }
+            };
+            let rulec_from = self
+                .texts
+                .roots
+                .iter()
+                .map(RootText::rulec_steps)
+                .fold(0, u64::wrapping_add);
+            let causal = match recheck_slot.into_inner() {
+                Some(c) => c,
+                None if token.frame_runs.is_some() => {
+                    self.causal_plan_routing(&token.body.runs, &token.parts)?
+                }
+                None => self.causal_plan(&token.body.runs, &token.parts)?,
+            };
+            let refs = self.check_text(
+                &token.body.roots,
+                &token.new_body_runs(),
+                origin_of(token.admission),
+                true,
+                &|id| self.store.graph.in_stable(id),
+                causal.as_ref(),
+            )?;
+            token.rulec_walk = self
+                .texts
+                .roots
+                .iter()
+                .map(RootText::rulec_steps)
+                .fold(0, u64::wrapping_add)
+                .wrapping_sub(rulec_from);
+            (token.plan.hits.ref_head, token.plan.hits.ref_walk) = (refs.ref_head, refs.ref_walk);
+            self.check_struct(
+                &token.body.roots,
+                &token.new_body_runs(),
+                origin_of(token.admission),
+                true,
+                causal.as_ref(),
+            )?;
+            // what its runs add now (a run new at the check may be held now)
+            let added = token
+                .new_body_runs()
+                .iter()
+                .map(|r| crate::doc_bytes::run_bytes(r, self.store.limits()))
+                .fold(0, u64::saturating_add);
+            token.added_bytes = added;
+        }
+        // the budget again (O(1)): the document may have grown since the check (`MPCE-E961`, a
+        // client's update only); nothing has changed yet
+        self.check_budget(token.admission, token.added_bytes)?;
+        // (over the new runs in place, no list built)
+        let purges = token
+            .plan
+            .order
+            .iter()
+            .filter_map(|&i| token.body.runs.get(i))
+            .any(|r| {
+                r.segments
+                    .iter()
+                    .any(|s| matches!(s, Segment::TextPurge(_)))
+            });
+        if purges && self.live_snapshots() > 0 {
+            return Err(Refusal::SnapshotsLive {
+                live: self.live_snapshots(),
+            });
+        }
+        if token.plan.is_noop() {
+            self.store.graph.apply_plan(&token.update, &token.plan)?;
+            // what the check computed stays, so a repeat of this resend reads nothing. It only fills
+            // an owed digest: one erased since the check stays erased
+            if !planted!(self, NoopDropsDigests) {
+                for ((a, s), d) in std::mem::take(&mut token.settled) {
+                    self.store.graph.settle_digest(RawId::new(a, s), d);
+                }
+            }
+            return Ok(Change {
+                ids: Vec::new(),
+                at: self.store.graph.applied,
+                update: None,
+                record: None,
+                stable_record: None,
+                applied: Vec::new(),
+                group: None,
+                work_units: token.plan.units,
+                merges: Vec::new(),
+                peer_signals: token.peer_signals,
+                split_parts: Vec::new(),
+            });
+        }
+        // the new runs in the body's canonical order (by lamport: a causal order), the order
+        // the record keeps, so a replay of the record reports the same stream
+        let build = phase_guard!(ApBuild);
+        // the new runs' indices sorted once (the record's order and the change's), and the
+        // change's IDs and merges read from the token before its body moves into the record (the
+        // runs moved, not cloned)
+        let mut in_order: Vec<usize> = token.plan.order.clone();
+        in_order.sort_unstable();
+        let mut ids = Vec::with_capacity(in_order.len());
+        let mut merges = Vec::new();
+        for &i in &in_order {
+            let Some(r) = token.update.runs.get(i) else {
+                continue;
+            };
+            let start = eid(r.first())?;
+            let id = ChangeId {
+                agent: start.agent,
+                run: IdRun { start, len: r.len },
+            };
+            if token
+                .body
+                .runs
+                .get(i)
+                .is_some_and(|b| b.segments.iter().all(Segment::is_merge))
+            {
+                merges.push(id);
+            }
+            ids.push(id);
+        }
+        let trimmed = token.trimmed;
+        let every_run_new = as_decoded_premise(trimmed, in_order.len(), token.update.runs.len());
+        let (body, roots_unchanged) =
+            self.record_body_moved(std::mem::take(&mut token.body), &in_order)?;
+        let as_decoded =
+            store::AsDecoded::if_unchanged(every_run_new, roots_unchanged, token.update.wire_bytes);
+        drop(build);
+        // the relay update and the store record in one pass (their sections are shared; the
+        // record is decoded back), for the position and epoch the store's next record takes
+        let (rat, repoch) = self.store.next_record().ok_or(Refusal::CounterOverflow)?;
+        let (update, rec_bytes) = phase!(
+            ApEncodeUpdate,
+            self.store
+                .encode_change(&body, rat, repoch, &tlimits, as_decoded)?
+        );
+        // the relay
+        // is the NEW runs re-encoded (a run already held, or trimmed below S, is not in it), so its
+        // bytes, and its placement cap, can be smaller than those of the frame that passed the
+        // door.
+        // A relay over the placement bound is cut into parts, each within it (`cut_parts_keyed`, as
+        // the encoder's), on that path only, before anything is staged: `Change::parts` keeps its
+        // promise.
+        let relay_inserts = body
+            .runs
+            .iter()
+            .map(|r| insert_segments(&r.segments))
+            .fold(0u64, u64::saturating_add);
+        let split_parts = if false || place_fits(relay_inserts, update.as_bytes().len() as u64) {
+            Vec::new()
+        } else {
+            cut_parts_keyed(
+                &body.roots,
+                body.runs.clone(),
+                &self.config.limits,
+                &self.store.graph.pset_key,
+            )?
+        };
+        if !false {
+            let len = rec_bytes.as_bytes().len() as u64;
+            debug_assert!(
+                token.trimmed
+                    || token.plan.order.len() != token.update.runs.len()
+                    || len >= token.update.wire_bytes,
+                "a record of {len} B for an update of {} B, every run new",
+                token.update.wire_bytes
+            );
+            self.append_walk_test(&token.plan, &token.update, len, token.trimmed)?;
+        }
+        let cap = if planted!(self, NoPlaceWalkCap) {
+            0
+        } else {
+            place_walk_cap(token.update.wire_bytes)
+        };
+        // a text
+        // placement's charge is the most ANY receiver could charge it, `place_seg_bound` = 261 per
+        // insert segment (`place_cost` at the u64 bound, 132, plus the larger descent, 129): a
+        // function of the frame alone, so replica-alike by construction. Checked up front, before
+        // anything is staged (it reads only the frame and the cap); the
+        // walk itself is metered (each root's `walk`), never refused, and is at most that charge on
+        // every replica (rope.rs `place_seg_bound`'s proof). The encoder keeps `inserts x 261 <= cap`
+        // (`place_fits`), so no frame it makes is refused here. The legacy path (the walk capped as
+        // it runs) stays for test-only variants that read the replica's own representation.
+        let legacy = false || self.texts.roots.iter().any(|r| r.per_step());
+        let upfront = if legacy {
+            0
+        } else {
+            body.runs
+                .iter()
+                .map(|r| insert_segments(&r.segments))
+                .fold(0u64, u64::saturating_add)
+                .saturating_mul(crate::rope::place_seg_bound())
+        };
+        // a request of several parts (`check_update_parts`)
+        // is judged PART BY PART, as its parts are judged delivered one at a time: each part's new
+        // runs' charge against the cap of that part's own bytes, refused at the first part over
+        // (its charge the `needed`). Never on the merged frame: the cap's floor would count once
+        // for every part, so the encoder's own parts (each within `place_fits`) would be refused
+        // together. Not the parts' caps summed either: a dense part could draw on a sparse one's,
+        // which no delivery one at a time allows. The merge stays for the apply (one atomic
+        // verdict).
+        let per_part = !legacy && token.part_bytes.len() > 1 && !false;
+        let over = if legacy {
+            None
+        } else if per_part {
+            let psb = crate::rope::place_seg_bound();
+            causal_groups(&body.runs, &token.parts)
+                .iter()
+                .zip(&token.part_bytes)
+                .find_map(|(g, &b)| {
+                    let need = g
+                        .iter()
+                        .map(|r| insert_segments(&r.segments))
+                        .fold(0u64, u64::saturating_add)
+                        .saturating_mul(psb);
+                    let part_cap = if cap == 0 { 0 } else { part_walk_cap(b) };
+                    (part_cap != 0 && need > part_cap).then_some(need)
+                })
+        } else {
+            (cap != 0 && upfront > cap).then_some(upfront)
+        };
+        let over = if false { None } else { over };
+        if let Some(needed) = over {
+            return Err(Refusal::Budget {
+                needed,
+                spent: crate::refusal::WorkSpent::ZERO,
+            });
+        }
+        let before = self.texts_before();
+        let stage = phase_guard!(ApStageRuns);
+        // atomic: every refusal comes before the store's append. A single-run apply
+        // (`Doc::applies_in_place`) plans in place and writes the text layer in the commit, after
+        // the append; any other is staged first, on copy-on-write state, written before the append
+        // and restored on any refusal. Either way a refused apply leaves the state unchanged
+        let in_place = self.applies_in_place(&body);
+        let backup = if in_place { None } else { Some(self.stage()) };
+        let walks: Vec<u64> = if in_place {
+            self.texts.roots.iter().map(|r| r.walk).collect()
+        } else {
+            Vec::new()
+        };
+        // rule C's check-time steps count in the same sum
+        let rulec_walk = token.rulec_walk;
+        for rt in self.texts.roots.iter_mut() {
+            rt.walk = 0;
+            rt.walk_cap = if legacy { cap } else { 0 };
+        }
+        let lcap = cap;
+        self.list_walk = crate::lists::PlaceWalk {
+            steps: 0,
+            cap: lcap,
+        };
+        // the test-only old order integrates after the commit, which takes the body
+        let late = if planted!(self, CommitBeforeIntegrate) {
+            Some((body.roots.clone(), body.runs.clone()))
+        } else {
+            None
+        };
+        drop(stage);
+        let staged = if let Some((roots, runs)) = late {
+            Ok(Applying::Late(roots, runs))
+        } else if in_place {
+            match body.runs.as_slice() {
+                [run] => {
+                    phase!(ApIntegrate, self.plan_in_place(&body.roots, run)).map(Applying::InPlace)
+                }
+                _ => Err(bug("an in-place apply of other than one run")),
+            }
+        } else {
+            let refs: Vec<&EventRun> = body.runs.iter().collect();
+            phase!(ApIntegrate, self.integrate_all(&body.roots, &refs))
+                .and_then(|t| {
+                    if hunks {
+                        phase!(ApApplied, self.applied_of(t, &before))
+                    } else {
+                        Ok(Vec::new())
+                    }
+                })
+                .map(Applying::Staged)
+        };
+        let staged = match staged {
+            Ok(s) => s,
+            Err(e) => {
+                let injected = false;
+                // (a test-only missing causal-past check lets such runs through, on purpose)
+                // (the placement walk's cap is a budget refusal, not a disagreement)
+                debug_assert!(
+                    injected
+                        || planted!(self, NoCausalPastCheck)
+                        || matches!(e, Refusal::Budget { .. })
+                        // the placement bound fault only: an invariant
+                        // refusal raised on purpose, not a check/integrate disagreement; any
+                        // other bound fault here still trips this assert
+                        || matches!(
+                            e,
+                            Refusal::WalkBoundExceeded {
+                                site: crate::refusal::WalkBoundSite::PlacementOverCharge,
+                                ..
+                            }
+                        ),
+                    "check_update accepted what the text layer refuses: {e:?}"
+                );
+                self.unstage(backup, &walks);
+                return Err(e);
+            }
+        };
+        // the placement walk (siblings compared, descendants followed: O(chain) per op beside a
+        // long explicit chain or a wide sibling list) is charged to the update and bounded by its
+        // own size, so a hostile update can't buy O(n) work per op: the walk stops at
+        // the bound (each root's walk is capped while it runs; the sum is checked here) and the
+        // update is refused whole (E960) with the staged state restored
+        let list_steps = if self.list_walk.cap == 0 {
+            0
+        } else {
+            self.list_walk.steps
+        };
+        self.list_walk = crate::lists::PlaceWalk::default();
+        // the text placement's part: its up-front charge, or the walk as it ran
+        // (the test-only legacy path); the walk is metered either way (`Change::work_units` below)
+        let text_walk: u64 = if legacy {
+            self.texts
+                .roots
+                .iter()
+                .map(|r| r.walk)
+                .fold(0, u64::saturating_add)
+        } else {
+            upfront
+        };
+        let walk: u64 = text_walk
+            .saturating_add(list_steps)
+            .saturating_add(rulec_walk);
+        // (a request judged part by part above: its text charge is judged there, not again here
+        // against the merged frame's cap)
+        // test-only bug: the merged frame's cap judges the text charge here again
+        let judged = if per_part && !false {
+            walk.saturating_sub(text_walk)
+        } else {
+            walk
+        };
+        // what the call spent (`Change::work_units`): the walk as it ran (metered), never the
+        // up-front charge, which only judges
+        let metered: u64 = self
+            .texts
+            .roots
+            .iter()
+            .map(|r| r.walk)
+            .fold(0u64, u64::saturating_add)
+            .saturating_add(list_steps)
+            .saturating_add(rulec_walk);
+        let draws = false;
+        let allowance = if draws {
+            cap
+        } else {
+            cap.saturating_add(rulec_walk)
+        };
+        if cap != 0 && judged > allowance {
+            self.unstage(backup, &walks);
+            return Err(Refusal::Budget {
+                needed: judged,
+                spent: crate::refusal::WorkSpent::ZERO,
+            });
+        }
+        for rt in self.texts.roots.iter_mut() {
+            rt.walk_cap = 0;
+        }
+        // the record holds exactly the runs the token checked against this graph state (at its
+        // position, or checked again above), so the store's check of it skips their lamport and
+        // agent-line step (`Store::append_checked_change`)
+        // (moved, not cloned: nothing reads the token's step-9 result after the append)
+        let (units, charged_to, charge, hits) = (
+            token.plan.units,
+            token.plan.charged_to,
+            token.plan.charge,
+            token.plan.hits,
+        );
+        let step9 = token.plan.step9;
+        let rec_bytes = Some(rec_bytes);
+        // the append's undo log, for a commit fault's poisoned reads (`graph::undo`)
+        self.store.arm_undo();
+        let record = match phase!(
+            ApAppend,
+            self.store.append_checked_change(
+                body,
+                units,
+                step9,
+                rec_bytes.map(|b| (rat, repoch, b))
+            )
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                self.store.disarm_undo();
+                // a reused step-9 result the walk contradicts is a bug (only the test-only one may)
+                debug_assert!(
+                    e != crate::graph::check::STEP9_STALE || planted!(self, Step9ReusesStale),
+                    "apply passed a stale step-9 result"
+                );
+                let rank_planted = false;
+                debug_assert!(
+                    e != crate::graph::check::STEP6_STALE || rank_planted,
+                    "the store's reused step-6 order disagrees with the sort"
+                );
+                self.unstage(backup, &walks);
+                return Err(e);
+            }
+        };
+        // the commit: the store has taken the change, so nothing below refuses (only an invariant
+        // failure, MPCE-E990, can: see `Doc::committed`)
+        let applied = self.committed(|d| -> R<Vec<Applied>> {
+            commit_point()?;
+            // the client's charge (the record is admitted as the host's own relay)
+            if let Some(a) = charged_to {
+                if let Some(log) = d.store.graph.agents.get_mut(&a) {
+                    log.charged = log.charged.saturating_add(charge);
+                }
+            }
+            commit_point()?;
+            let applied = match staged {
+                Applying::Staged(a) => a,
+                // in place: the text layer written now, as planned
+                Applying::InPlace(p) if hunks => d.write_in_place(p, &before)?,
+                Applying::InPlace(p) => {
+                    d.write_in_place_quiet(p)?;
+                    Vec::new()
+                }
+                // the test-only old order: the store committed, then the text layer
+                Applying::Late(roots, runs) => {
+                    let t = d.integrate_all(&roots, &runs.iter().collect::<Vec<_>>())?;
+                    if hunks {
+                        d.applied_of(t, &before)?
+                    } else {
+                        Vec::new()
+                    }
+                }
+            };
+            // the update's own check: step 7 and the causal-past check, which the store's doesn't repeat
+            let seen = &mut d.store.graph.hits;
+            seen.line_fast += hits.line_fast;
+            seen.line_shortcut += hits.line_shortcut;
+            seen.line_walk += hits.line_walk;
+            seen.ref_head += hits.ref_head;
+            seen.ref_walk += hits.ref_walk;
+            commit_point()?;
+            Ok(applied)
+        })?;
+        // committed, so the undo log goes (a commit fault returned above and keeps it)
+        self.store.disarm_undo();
+        Ok(Change {
+            ids,
+            at: self.store.graph.applied,
+            split_parts,
+            update: Some(update),
+            record: Some(record),
+            stable_record: None,
+            applied,
+            group: None,
+            work_units: units.saturating_add(metered),
+            merges,
+            peer_signals: token.peer_signals,
+        })
+    }
+
+    #[cfg(feature = "unstable-multi-writer")]
+    fn charge_refused(&self, e: Refusal, wire_bytes: u64) -> Refusal {
+        let (reached, d, pops) = self.refusals.read_spend();
+        let m = self.store.graph.charge_m();
+        // the frame-only charges taken before their work (the NotFollowed scan's P_frame)
+        let charged = crate::graph::work::walk_units(self.refusals.read_charged_pops(), m);
+        let spent = crate::refusal::WorkSpent {
+            units: crate::graph::work::units(wire_bytes, if reached { d } else { 0 }, m)
+                .saturating_add(charged)
+                .saturating_add(u64::from(planted!(self, RefusedSpendOffByOne))),
+            local_walk_units: crate::graph::work::walk_units(pops, m),
+        };
+        let e = e.with_spent(spent);
+        let skew = 0;
+        self.refusals
+            .add_refused_work(e.work_spent().total().saturating_add(skew));
+        e
+    }
+
+    #[cfg(feature = "unstable-multi-writer")]
+    fn check_decoded_inner(
+        &self,
+        body: Body,
+        wire_bytes: u64,
+        admission: Admission,
+        limits: &Limits,
+        records: &dyn RecordSource,
+        parts: PartRanges,
+    ) -> Result<CheckedUpdate, Refusal> {
+        // the host's store holds the S record set_stable returned before anything is admitted under
+        // it (MPCE-E580): O(1). Here, on the path a single update and a
+        // request of several parts both take
+        self.store.s_record_held(records)?;
+        // a payload only for a run this replica holds: a resend, whose digest is compared. A new
+        // run's digest is owed, from the record it becomes
+        let graph = &self.store.graph;
+        // the resend below S: each run's part below its agent's cut
+        // is held whatever it says and leaves the update (`below_s`); the rest is judged on its own.
+        // The heads cut off are compared only for the local meter.
+        // The update-only limits count the WHOLE frame as received: the trim
+        // below is this replica's (its S), and the frame's counts are the encoder's at every
+        // receiver; so the pre-trim runs are kept for the limits, only when the trim will cut
+        let frame_runs: Option<Vec<EventRun>> = body
+            .runs
+            .iter()
+            .any(|r| r.seq.get() < graph.below_s_cut(r.agent.get()))
+            .then(|| body.runs.clone());
+        let cut = crate::below_s::trim(body, &|a| graph.below_s_cut(a))?;
+        let (body, trimmed) = (cut.body, !cut.heads.is_empty());
+        let mut peer_signals: Vec<crate::signal::PeerSignal> = Vec::new();
+        let below_heads: Option<Vec<crate::graph::DecodedRun>> = if trimmed {
+            let heads = Body {
+                roots: body.roots.clone(),
+                runs: cut.heads,
+            };
+            Some(
+                body_runs_for(&heads, BodyFrom::Wire, limits, &|_, _| true)?
+                    .into_iter()
+                    .map(|r| r.run)
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let runs = phase!(
+            CuBodyRuns,
+            body_runs_for(&body, BodyFrom::Wire, limits, &|a, s| graph
+                .has(RawId::new(a, s)))?
+        );
+        let u = DecodedUpdate {
+            runs: runs.into_iter().map(|r| r.run).collect(),
+            wire_bytes,
+        };
+        let wanted: Vec<(u64, u64)> = u
+            .runs
+            .iter()
+            .filter(|r| {
+                !r.purged
+                    && graph
+                        .agents
+                        .get(&r.agent)
+                        .and_then(|l| l.entry_at(r.start))
+                        .is_some_and(|e| {
+                            e.start == r.start && e.len == r.len && e.content == ContentDigest::Owed
+                        })
+            })
+            .map(|r| (r.agent, r.start))
+            .collect();
+        let owed = self.store.owed_digests(records, &wanted, u.wire_bytes);
+        // the below-S compare: where this replica can
+        // tell, the meter and a signal per run. A held change whose digest is owed is read from its
+        // record under what the update's own recompute left of the bound; it NEVER refuses: a read
+        // error or the bound passed is "cannot tell" (no signal, no meter). Its bytes are the
+        // replica's upkeep (`read`, the maintenance units), never the update's units
+        let mut below_read = 0u64;
+        let mut below_settled = SettledDigests::new();
+        if let Some(hr) = &below_heads {
+            let left = match &owed {
+                Ok((_, n, _)) => store::recompute_bound(u.wire_bytes).saturating_sub(*n),
+                Err(_) => 0,
+            };
+            let want = graph.below_s_owed(hr);
+            if let Ok((d, n, _)) = self.store.owed_digests_within(records, &want, left) {
+                (below_settled, below_read) = (d, n);
+            }
+            let differs = graph.resend_below_s_differs(hr, &below_settled);
+            if !differs.is_empty() {
+                self.refusals.resend_below_s(differs.len() as u64);
+            }
+            for (a, s, len) in differs {
+                let start = eid(RawId::new(a, s))?;
+                peer_signals.push(crate::signal::PeerSignal::ResendDiffersBelowS {
+                    run: IdRun { start, len },
+                });
+            }
+        }
+        let (mut settled, read, read_bodies) = owed?;
+        let read = read.saturating_add(below_read);
+        // the update-only limits run inside the graph check, after its structural steps and before
+        // its first S-dependent one; the plan they build is kept for below
+        let causal_slot: PlanSlot = std::cell::RefCell::new(None);
+        let limit_runs: &[EventRun] = frame_runs.as_deref().unwrap_or(&body.runs);
+        let update_limits = || -> R<()> {
+            // its own phase: the plan and P, the fold's cost
+            let c = phase!(CuLimits, self.causal_plan(limit_runs, &parts))?;
+            // the text check routes the trimmed runs by their own starts: when the trim cut, its plan
+            // is built from the trimmed body below (as before), after the frame's counts passed here
+            if frame_runs.is_none() {
+                *causal_slot.borrow_mut() = Some(c);
+            }
+            Ok(())
+        };
+        let mut plan = phase!(
+            CuCheck,
+            self.store.graph.check_settled_limited(
+                &u,
+                admission,
+                &settled,
+                &self.refusals,
+                &update_limits
+            )?
+        );
+        // a genuine no-op: the whole of each record it read, for `apply` to keep
+        if plan.is_noop() && !planted!(self, NoopKeepsOnlyWanted) {
+            self.store.owed_rest(read_bodies, &mut settled)?;
+        }
+        // the below-S digests read, for `apply` to settle on a no-op as the update's own: the cache
+        // only (Owed to Known), after every check that reads `settled`
+        for (k, d) in below_settled {
+            settled.entry(k).or_insert(d);
+        }
+        // a recompute goes on the token as the replica's own upkeep, a new change of the record's size:
+        // metered if this check reaches `apply`, a refused check meters nothing.
+        if read > 0 {
+            plan.maintenance = crate::graph::work::units(read, 0, self.store.graph.charge_m());
+            if planted!(self, MaintenanceCharged) {
+                plan.units = plan.units.saturating_add(plan.maintenance);
+                plan.charge = plan
+                    .charge
+                    .saturating_add(crate::graph::work::sender_charge(
+                        read,
+                        self.store.graph.charge_m(),
+                    ));
+            }
+        }
+        let new: Vec<&EventRun> = plan
+            .order
+            .iter()
+            .filter_map(|&i| body.runs.get(i))
+            .collect();
+        // purge is a host verb (`Engine::purge`, or a relay between the host's replicas): a
+        // client's update carrying a new purge is refused outright.
+        // A byte-identical resend of a held purge is a no-op, not a new purge.
+        // Only a
+        // local purge, the host's own replicas (Relay) and a load (Store) carry purges.
+        if matches!(admission, Admission::Client { .. } | Admission::Peer)
+            && !planted!(self, ClientPurgeAllowed)
+            && new.iter().any(|r| {
+                r.segments
+                    .iter()
+                    .any(|s| matches!(s, Segment::TextPurge(_)))
+            })
+        {
+            return Err(Refusal::PurgeNotAllowed);
+        }
+        let rulec_from = self
+            .texts
+            .roots
+            .iter()
+            .map(RootText::rulec_steps)
+            .fold(0, u64::wrapping_add);
+        // the causal-past check's limits (MPCE-E997), read from the update alone before any walk: the
+        // plan the graph check's limits built, or (a check that never reached them) built here
+        let causal = match causal_slot.into_inner() {
+            Some(c) => c,
+            // the trim cut: the trimmed body's plan, for routing, with no limit (they ran on the frame)
+            None if frame_runs.is_some() => self.causal_plan_routing(&body.runs, &parts)?,
+            None => self.causal_plan(&body.runs, &parts)?,
+        };
+        let refs = phase!(
+            CuCheckText,
+            self.check_text(
+                &body.roots,
+                &new,
+                origin_of(admission),
+                true,
+                &|id| self.store.graph.in_stable(id),
+                causal.as_ref()
+            )?
+        );
+        let rulec_walk = self
+            .texts
+            .roots
+            .iter()
+            .map(RootText::rulec_steps)
+            .fold(0, u64::wrapping_add)
+            .wrapping_sub(rulec_from);
+        (plan.hits.ref_head, plan.hits.ref_walk) = (refs.ref_head, refs.ref_walk);
+        phase!(
+            CuCheckStruct,
+            self.check_struct(
+                &body.roots,
+                &new,
+                origin_of(admission),
+                true,
+                causal.as_ref()
+            )?
+        );
+        // the NotFollowed scan's charge joins the update's units
+        let scan = self.check_merges(&new)?;
+        plan.units = plan.units.saturating_add(scan);
+        // the append test with nothing applied: the walk
+        // against the ceiling of the record this update makes, so an update the store would refuse
+        // is refused here, typed (`MPCE-E960` if it resent a held run, else `MPCE-E574`, the index the
+        // record would take: `Doc::append_walk_test`). The ceiling never
+        // falls as the record grows, so the record is encoded only when the walk passes the ceiling
+        // of an empty one: honestly never, as the walk is inside walk_bound(n, d̂, m) already
+        if !plan.is_noop() && !false {
+            let m = self.store.graph.charge_m();
+            if crate::graph::work::walk_units(plan.step9.walk_logical, m)
+                > append_test_ceiling(0, plan.step9.d_hat_b3, m)
+            {
+                let rbody = self.record_body(&body, &plan.order)?;
+                let (rat, repoch) = self.store.next_record().ok_or(Refusal::CounterOverflow)?;
+                let (_, rec) = self
+                    .store
+                    .encode_change(&rbody, rat, repoch, limits, None)?;
+                self.append_walk_test(&plan, &u, rec.as_bytes().len() as u64, trimmed)?;
+            }
+        }
+        let added_bytes = new
+            .iter()
+            .map(|r| crate::doc_bytes::run_bytes(r, self.store.limits()))
+            .fold(0, u64::saturating_add);
+        self.check_budget(admission, added_bytes)?;
+        span!(CuToken);
+        let mut authors = Vec::new();
+        for a in &plan.authors {
+            authors.push(AgentId::new(*a).ok_or(bug("author"))?);
+        }
+        let mut new_runs = Vec::new();
+        for r in plan.order.iter().filter_map(|&i| u.runs.get(i)) {
+            new_runs.push(IdRun {
+                start: eid(r.first())?,
+                len: r.len,
+            });
+        }
+        new_runs.sort();
+        Ok(CheckedUpdate {
+            replica: self.store.graph.replica,
+            at: self.store.graph.applied,
+            admission,
+            limits: *limits,
+            body,
+            update: u,
+            settled,
+            plan,
+            authors,
+            new_runs,
+            added_bytes,
+            rulec_walk,
+            trimmed,
+            parts,
+            part_bytes: Vec::new(),
+            frame_runs,
+            peer_signals,
+            hunks: true,
+        })
+    }
+}
+
+/// Digest domain separator: a poisoned document's state digest (frozen format bytes).
+pub(crate) const DIGEST_DOMAIN_POISONED: &[u8] =
+    b"\xFFmpce state_digest_resident_free: poisoned (MPCE-E990)";
+
+/// The refusal of every call on a poisoned document (`Doc::is_poisoned`).
+const POISONED: &str = "poisoned: a commit failed after the store's append; drop the document and reload it from the host's records";
+
+/// A single-run apply planned in place, with no staged backup. Every
+/// refusal is the plan's ([`Doc::plan_in_place`]: the root names, the pieces, each insert's
+/// placement and its walk under the update's cap); the writes come after the store's append, in
+/// the commit ([`Doc::write_in_place`]), and can't refuse (MPCE-E990 only, poisoning the document).
+#[cfg(feature = "unstable-multi-writer")]
+struct InPlace {
+    /// The op log's key and entry for the run.
+    key: RawId,
+    wire: EventRun,
+    /// The run's writes, in segment order.
+    writes: Vec<InPlaceWrite>,
+}
+
+/// One write of an [`InPlace`] apply.
+#[cfg(feature = "unstable-multi-writer")]
+enum InPlaceWrite {
+    Hide {
+        root: usize,
+        id: RawId,
+        len: u64,
+    },
+    Insert {
+        root: usize,
+        seg: Seg,
+        len: u64,
+        at: PlannedInsert,
+    },
+}
+
+/// What an apply integrates: staged (written before the append, on a backup), in place (written
+/// in the commit), or the test-only old order (written in the commit, after the store).
+#[cfg(feature = "unstable-multi-writer")]
+enum Applying {
+    Staged(Vec<Applied>),
+    InPlace(InPlace),
+    Late(Vec<String>, Vec<EventRun>),
+}
+
+struct EditWrites {
+    hides: Vec<(usize, RawId, u64)>,
+    inserts: Vec<(usize, Seg, RawId, u64)>,
+    wires: Option<EditWires>,
+    agent: u64,
+}
+
+/// An edit's op-log runs ([`EditWrites`]): the merge runs, then the action's runs.
+type EditWires = (Vec<EventRun>, Placed);
+
+/// An action's runs after the placement split ([`Doc::split_for_placement`]): one run, held
+/// without a `Vec`, or several.
+#[derive(Clone, Debug)]
+enum Placed {
+    One(EventRun),
+    Many(Vec<EventRun>),
+}
+
+/// [`Placed`]'s runs, by value, in order.
+type PlacedIter = std::iter::Chain<std::option::IntoIter<EventRun>, std::vec::IntoIter<EventRun>>;
+
+impl Placed {
+    /// The runs, in order.
+    fn as_slice(&self) -> &[EventRun] {
+        match self {
+            Placed::One(r) => std::slice::from_ref(r),
+            Placed::Many(v) => v,
+        }
+    }
+
+    /// The runs' wire forms, in the same shape.
+    fn wire_forms(&self) -> Placed {
+        match self {
+            Placed::One(r) => Placed::One(wire_form(r.clone())),
+            Placed::Many(v) => Placed::Many(v.iter().cloned().map(wire_form).collect()),
+        }
+    }
+}
+
+impl IntoIterator for Placed {
+    type Item = EventRun;
+    type IntoIter = PlacedIter;
+
+    fn into_iter(self) -> PlacedIter {
+        match self {
+            Placed::One(r) => Some(r).into_iter().chain(Vec::new()),
+            Placed::Many(v) => None.into_iter().chain(v),
+        }
+    }
+}
+
+impl Doc {
+    fn sr_store_current(&self, records: &dyn RecordSource) -> R<()> {
+        if self.config.single_replica {
+            self.store.head_not_behind(records)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// A commit: what `edit_as` or `apply` writes after the store's append took the change. Nothing
+    /// in it refuses; an error is an invariant broken (MPCE-E990), with the fault hook's write
+    /// points ([`commit_point`]) counted while it runs. `purge` also passes a store refusal after
+    /// its take through here (an engine bug), so the flag keeps one writer.
+    ///
+    /// The poisoned document's history reads name the
+    /// state before the call from the append's undo log, which the caller disarms only after a
+    /// commit that succeeded (`graph::undo`).
+    fn committed<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        let r = f(self);
+        if r.is_err() {
+            self.poisoned = Some(POISONED);
+        }
+        r
+    }
+
+    /// **The in-place predicate**: whether an apply of `body`'s new runs
+    /// runs in place, with no copy-on-write staging. Exactly one new run, whose segments are text
+    /// deletes, merges and at most one text insert: a hide moves no element and no placement, so
+    /// the one insert's placement read before the run's hides are written is the one it gets after
+    /// them. Every other shape (several runs, a second insert, a purge, a structured op) is staged
+    /// as before: a later op's placement can read what an earlier one wrote.
+    #[cfg(feature = "unstable-multi-writer")]
+    fn applies_in_place(&self, body: &Body) -> bool {
+        if planted!(self, CommitBeforeIntegrate) || planted!(self, MergeTouchesState) {
+            return false;
+        }
+        let [run] = body.runs.as_slice() else {
+            return false;
+        };
+        let mut inserts = 0usize;
+        for s in &run.segments {
+            match s {
+                Segment::TextInsert(_) => inserts += 1,
+                Segment::TextDelete(_) => {}
+                s if s.is_merge() => {}
+                _ => return false,
+            }
+        }
+        inserts <= 1
+    }
+
+    /// The plan of an in-place apply (see [`InPlace`]): what `integrate_run` would write, decided
+    /// with no document write (the derived tour and the walk counters aside).
+    #[cfg(feature = "unstable-multi-writer")]
+    fn plan_in_place(&mut self, names: &[String], run: &EventRun) -> R<InPlace> {
+        let agent = run.agent.get();
+        let mut seq = run.seq.get();
+        let mut wire = phase!(IntOpLog, wire_form(run.clone()));
+        let mut writes = Vec::new();
+        for (seg, wseg) in run.segments.iter().zip(wire.segments.iter_mut()) {
+            if seg.is_merge() {
+                seq = seq.saturating_add(seg.len());
+                continue;
+            }
+            let name = names
+                .get(seg_root(seg)? as usize)
+                .ok_or(bug("segment root outside the table"))?;
+            let root = self.texts.index(name).ok_or(bug("a checked root"))?;
+            set_root(wseg, u32::try_from(root).map_err(|_| bug("root index"))?);
+            match seg {
+                Segment::TextInsert(x) => {
+                    let first = RawId::new(agent, seq);
+                    let (parent, side) = match (x.side, x.left, x.right) {
+                        (CSide::Right, LeftOrigin::Elem(e), _) => (Some(raw(e)), Side::Right),
+                        (CSide::Right, LeftOrigin::Start, _) => (None, Side::Right),
+                        (CSide::Left, _, RightOrigin::Elem(e)) => (Some(raw(e)), Side::Left),
+                        (CSide::Left, _, RightOrigin::End) => {
+                            return Err(bug("a left child of the end"))
+                        }
+                    };
+                    let ro = match x.right {
+                        RightOrigin::Elem(e) => Some(raw(e)),
+                        RightOrigin::End => None,
+                    };
+                    let seg = Seg {
+                        first,
+                        parent,
+                        side,
+                        ro,
+                        pieces: pieces_of(x)?,
+                    };
+                    let at = self
+                        .texts
+                        .roots
+                        .get_mut(root)
+                        .ok_or(bug("root index"))?
+                        .plan_insert(&seg)?;
+                    writes.push(InPlaceWrite::Insert {
+                        root,
+                        seg,
+                        len: x.len,
+                        at,
+                    });
+                }
+                Segment::TextDelete(x) => writes.push(InPlaceWrite::Hide {
+                    root,
+                    id: raw(x.target.start),
+                    len: x.target.len,
+                }),
+                _ => {
+                    return Err(bug(
+                        "an in-place apply holds a segment its predicate excludes",
+                    ))
+                }
+            }
+            seq = seq.saturating_add(seg.len());
+        }
+        Ok(InPlace {
+            key: RawId::new(agent, run.seq.get()),
+            wire,
+            writes,
+        })
+    }
+
+    /// The commit of an in-place apply: its writes in segment order (as `integrate_run` makes
+    /// them), each a write point, then the op log, then the hunks.
+    #[cfg(feature = "unstable-multi-writer")]
+    fn write_in_place(
+        &mut self,
+        p: InPlace,
+        before: &BTreeMap<usize, (String, Vec<RawId>)>,
+    ) -> R<Vec<Applied>> {
+        let mut t = Touched::default();
+        for w in p.writes {
+            match w {
+                InPlaceWrite::Hide { root, id, len } => self.hide(root, id, len, &mut t)?,
+                InPlaceWrite::Insert { root, seg, len, at } => {
+                    self.texts
+                        .roots
+                        .get_mut(root)
+                        .ok_or(bug("root index"))?
+                        .integrate_planned(&seg, &at)?;
+                    t.root(root).ins.push((seg.first, len));
+                    t.note_new(seg.first, len);
+                }
+            }
+            commit_point()?;
+        }
+        if self.resident {
+            phase!(IntOpLog, self.ops.insert(p.key, Arc::new(p.wire)));
+            commit_point()?;
+        }
+        phase!(ApApplied, self.applied_of(t, before))
+    }
+
+    /// [`Doc::write_in_place`] with no hunks (`Engine::apply_without_hunks`): the same
+    /// writes and write points in the same order, with no `Touched` built. The hide takes the same
+    /// partition as `Doc::hide` ([`Doc::hide_quiet`]), so the write sequence, and hence the state, is
+    /// the hunks-on path's by construction (the twin row, `hunks_off_and_hunks_on_twins_agree`).
+    #[cfg(feature = "unstable-multi-writer")]
+    fn write_in_place_quiet(&mut self, p: InPlace) -> R<()> {
+        // the insert written so far (an in-place apply has at most one, segment order as `note_new`)
+        let mut own: OwnInsert = None;
+        for w in p.writes {
+            match w {
+                InPlaceWrite::Hide { root, id, len } => self.hide_quiet(root, id, len, own)?,
+                InPlaceWrite::Insert { root, seg, len, at } => {
+                    self.texts
+                        .roots
+                        .get_mut(root)
+                        .ok_or(bug("root index"))?
+                        .integrate_planned(&seg, &at)?;
+                    own = Some((seg.first, len));
+                }
+            }
+            commit_point()?;
+        }
+        if self.resident {
+            phase!(IntOpLog, self.ops.insert(p.key, Arc::new(p.wire)));
+            commit_point()?;
+        }
+        Ok(())
+    }
+
+    /// [`Doc::hide`]'s partition, for a change with at most the one insert `own` (so no
+    /// `Touched::split_new` map): the parts of `id .. id + len` inside and outside `own`, in ID
+    /// order, each hidden on its own, as `split_new` splits them.
+    fn hide_quiet(&mut self, root: usize, id: RawId, len: u64, own: OwnInsert) -> R<()> {
+        span!(IntHide);
+        let own = own.filter(|(o, _)| o.agent == id.agent);
+        let end = id.seq.saturating_add(len);
+        let mut cur = id.seq;
+        while cur < end {
+            let cut = quiet_cut(cur, end, own);
+            self.texts
+                .roots
+                .get_mut(root)
+                .ok_or(bug("root index"))?
+                .hide_quiet(RawId::new(id.agent, cur), cut - cur)?;
+            cur = cut;
+        }
+        Ok(())
+    }
+
+    /// Put back what an apply wrote before its commit: the staged state, or, in place, the walk
+    /// counters it moved (its plan wrote nothing else; a tour it built stays, as `restore` keeps one).
+    #[cfg(feature = "unstable-multi-writer")]
+    fn unstage(&mut self, backup: Option<Staged>, walks: &[u64]) {
+        match backup {
+            Some(b) => self.restore(b),
+            None => {
+                for (rt, w) in self.texts.roots.iter_mut().zip(walks) {
+                    rt.walk = *w;
+                    rt.walk_cap = 0;
+                }
+                self.list_walk = crate::lists::PlaceWalk::default();
+            }
+        }
+    }
+
+    /// [`Doc::edit_writes`] with no hunks (`Engine::edit_without_hunks`): the same writes and write
+    /// points; no `applied_of`, no `Touched`. On the deferred path a hide runs before the inserts, so
+    /// the hide is one part ([`Doc::hide_quiet`] with no own insert), `Doc::hide`'s partition there.
+    fn edit_writes_quiet(&mut self, w: EditWrites) -> R<Vec<Applied>> {
+        commit_point()?;
+        for (root, id, n) in w.hides {
+            phase!(EditDelete, self.hide_quiet(root, id, n, None)?);
+            commit_point()?;
+        }
+        for (root, seg, _, _) in w.inserts {
+            phase!(
+                EditIntegrate,
+                self.texts
+                    .roots
+                    .get_mut(root)
+                    .ok_or(bug("root index"))?
+                    .integrate(&seg)?
+            );
+            commit_point()?;
+        }
+        if let Some((merge_wires, run_wires)) = w.wires {
+            for mw in merge_wires.into_iter().chain(run_wires) {
+                phase!(
+                    EditOpsInsert,
+                    self.ops
+                        .insert(RawId::new(w.agent, mw.seq.get()), Arc::new(mw))
+                );
+                commit_point()?;
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    /// An edit's commit (see [`EditWrites`]): each write a point of its own.
+    fn edit_writes(
+        &mut self,
+        w: EditWrites,
+        mut t: Touched,
+        before: &BTreeMap<usize, (String, Vec<RawId>)>,
+    ) -> R<Vec<Applied>> {
+        commit_point()?;
+        for (root, id, n) in w.hides {
+            phase!(EditDelete, self.hide(root, id, n, &mut t)?);
+            commit_point()?;
+        }
+        for (root, seg, first_id, n) in w.inserts {
+            phase!(
+                EditIntegrate,
+                self.texts
+                    .roots
+                    .get_mut(root)
+                    .ok_or(bug("root index"))?
+                    .integrate(&seg)?
+            );
+            t.root(root).ins.push((first_id, n));
+            t.note_new(first_id, n);
+            commit_point()?;
+        }
+        if let Some((merge_wires, run_wires)) = w.wires {
+            for mw in merge_wires.into_iter().chain(run_wires) {
+                phase!(
+                    EditOpsInsert,
+                    self.ops
+                        .insert(RawId::new(w.agent, mw.seq.get()), Arc::new(mw))
+                );
+                commit_point()?;
+            }
+        }
+        phase!(EditApplied, self.applied_of(t, before))
+    }
+}
+
+impl Engine for Doc {
+    type Snapshot = Snapshot;
+    #[cfg(feature = "unstable-multi-writer")]
+    type Checked = CheckedUpdate;
+
+    fn new(schema: Schema, config: Config) -> Result<Self, Refusal> {
+        // a store's header holds its secret's check value, so none can be made without a secret
+        if config.store_secret.is_none() {
+            return Err(Refusal::StoreSecretMissing);
+        }
+        let nonce = store::checked_nonce(
+            config.store_nonce.as_ref(),
+            &config.digest_key,
+            config.store_secret.as_ref(),
+        )?;
+        check_floor(&config.limits)?;
+        check_part_cap(&config.limits)?;
+        let names = text_roots(&schema)?;
+        let epoch = config.epoch.unwrap_or(crate::codec::id::Epoch::new(0));
+        // a native store: required bit 3 and the host's nonce
+        let header = store::new_native_header(nonce);
+        let mut store = Store::new(config.digest_key.clone(), config.limits, epoch, header)
+            .with_secret(&config.digest_key, config.store_secret.as_ref());
+        store.graph.resident_cap = config.resident_cap;
+        let mut doc = Doc::fresh(schema, config, names, store)?;
+        doc.sr_drop_kids_s();
+        doc.sr_check_kids_at_rest("new");
+        Ok(doc)
+    }
+
+    fn load(
+        schema: Schema,
+        config: Config,
+        records: &dyn RecordSource,
+    ) -> Result<(Self, LoadReport), LoadFailure> {
+        lp_span!(Load);
+        span!(LoadTotal);
+        bench_tag!("Doc::load");
+        check_floor(&config.limits).map_err(|refusal| LoadFailure {
+            refusal,
+            record: None,
+            valid_prefix: 0,
+        })?;
+        check_part_cap(&config.limits).map_err(|refusal| LoadFailure {
+            refusal,
+            record: None,
+            valid_prefix: 0,
+        })?;
+        let names = text_roots(&schema).map_err(|refusal| LoadFailure {
+            refusal,
+            record: None,
+            valid_prefix: 0,
+        })?;
+        // an empty source is a new native store: required bit 3 and the host's
+        // nonce, as `new` makes (`MPCE-E566` with no secret, `MPCE-E582` without a valid nonce); the host
+        // writes its `header_record()` as record 0 before anything else
+        if records.is_empty() {
+            let doc = Doc::new(schema, config).map_err(|refusal| LoadFailure {
+                refusal,
+                record: Some(RecordIndex(0)),
+                valid_prefix: 0,
+            })?;
+            return Ok((
+                doc,
+                LoadReport {
+                    records: 0,
+                    upgraded: false,
+                    stable_record: None,
+                },
+            ));
+        }
+        // record 1 comes back as the store's pass verified it, for the replay
+        let (mut store, report, verified) = lp!(
+            StorePass,
+            store::load_keyed(
+                config.digest_key.clone(),
+                config.store_secret.as_ref(),
+                &config.limits,
+                config.epoch,
+                records,
+                crate::erase::load_raise_of(config.load_walk_per_record),
+                config.resident_cap
+            )
+        )?;
+        store.graph.resident_cap = config.resident_cap;
+        let mut doc = lp!(Fresh, Doc::fresh(schema, config, names, store)).map_err(|refusal| {
+            LoadFailure {
+                refusal,
+                record: None,
+                valid_prefix: 0,
+            }
+        })?;
+        doc.resident = false;
+        lp!(Replay, doc.replay(records, verified))?;
+        doc.store.end_replay();
+        // a store with an S record loads with its S (the latest S record's, which
+        // the store's pass set), compacted below it as `set_stable` compacts: one definition, run once
+        // here (the pass took the records with S's floor, without compacting)
+        if doc.store.s_record() != 0 {
+            let ids = doc.store.graph.stable_frontier();
+            let j = RecordIndex(doc.store.s_record());
+            lp!(AdvanceStable, doc.advance_stable(&ids, records)).map_err(|refusal| {
+                LoadFailure {
+                    refusal,
+                    record: Some(j),
+                    valid_prefix: j.0,
+                }
+            })?;
+        }
+        let mut report = report;
+        report.stable_record = doc.sr_lift(records).map_err(|refusal| LoadFailure {
+            refusal,
+            record: None,
+            valid_prefix: records.len(),
+        })?;
+        // the replay's judge has read kids_s; the mode keeps it no longer
+        doc.sr_drop_kids_s();
+        doc.sr_check_kids_at_rest("load");
+        Ok((doc, report))
+    }
+
+    fn estimate_load(records: &dyn RecordSource) -> LoadEstimate {
+        crate::graph::metering::estimate_load(records)
+    }
+
+    fn units_of(text: &str) -> u64 {
+        text.chars().count() as u64
+    }
+
+    fn snapshot(&self) -> Result<Snapshot, Refusal> {
+        self.alive()?;
+        if self.live_snapshots() >= self.config.max_snapshots {
+            return Err(Refusal::SnapshotCap);
+        }
+        Ok(Snapshot {
+            inner: Arc::new(SnapState {
+                schema: self.schema.clone(),
+                texts: self.texts.clone(),
+                structs: self.structs.clone(),
+                graph: self.store.graph.fork(),
+                _live: self.live.clone(),
+            }),
+        })
+    }
+
+    fn fork(&self, at: Option<&Version>, nonce: StoreNonce) -> Result<Self, Refusal> {
+        self.alive()?;
+        // the host's nonce for the store the fork may become, checked first whichever it becomes:
+        // all zero or key-equal is `MPCE-E582`, nothing forked
+        let nonce = store::checked_nonce(
+            Some(&nonce),
+            &self.config.digest_key,
+            self.config.store_secret.as_ref(),
+        )?;
+        // and one equal to this document's own (its record 0's) is refused too: the engine holds
+        // it, so the check is free
+        if nonce == self.store.header().nonce {
+            return Err(Refusal::StoreNonceInvalid);
+        }
+        let here = self.store.graph.version()?;
+        let f = match at {
+            None => self.twin(),
+            Some(v) if *v == here => self.twin(),
+            Some(v) => {
+                // a fork at an earlier version in the mode keeps no kids_s either
+                let mut f = self.fork_at(v, nonce)?;
+                f.sr_drop_kids_s();
+                f
+            }
+        };
+        f.sr_check_kids_at_rest("fork");
+        Ok(f)
+    }
+
+    fn edit_as(
+        &mut self,
+        agent: AgentId,
+        edits: &[Edit],
+        opts: &EditOptions,
+        records: &dyn RecordSource,
+    ) -> Result<Change, Refusal> {
+        self.edit_any(agent, edits, opts, records, true)
+    }
+
+    fn edit_without_hunks(
+        &mut self,
+        agent: AgentId,
+        edits: &[Edit],
+        opts: &EditOptions,
+        records: &dyn RecordSource,
+    ) -> Result<Change, Refusal> {
+        self.edit_any(agent, edits, opts, records, false)
+    }
+
+    #[cfg(feature = "unstable-multi-writer")]
+    fn check_update(
+        &self,
+        update: Untrusted<'_>,
+        admission: Admission,
+        records: &dyn RecordSource,
+    ) -> Result<CheckedUpdate, Refusal> {
+        self.alive()?;
+        // single-replica mode: no update from another replica (MPCE-E1008, nothing changed)
+        if !false {
+            self.not_single_replica()?;
+        }
+        span!(CuTotal);
+        let decoded = phase!(
+            CuDecode,
+            Codec::decode_update(update, &self.config.limits).map_err(Refusal::Decode)?
+        );
+        self.check_decoded(
+            decoded.into_body(),
+            update.0.len() as u64,
+            admission,
+            &self.config.limits,
+            records,
+            Vec::new(),
+        )
+    }
+
+    #[cfg(feature = "unstable-multi-writer")]
+    fn check_update_parts(
+        &self,
+        parts: &[Untrusted<'_>],
+        admission: Admission,
+        records: &dyn RecordSource,
+    ) -> Result<CheckedUpdate, Refusal> {
+        self.alive()?;
+        // single-replica mode: no update from another replica (MPCE-E1008, nothing changed)
+        if !false {
+            self.not_single_replica()?;
+        }
+        match (parts, admission) {
+            ([], _) => Err(Refusal::RequestMalformed),
+            // one part: exactly `check_update`, under the document's own limits
+            ([one], _) => self.check_update(*one, admission, records),
+            // the request limits are a relay's or a peer's only: a client can't split its way
+            // past frame_bytes
+            (_, Admission::Client { .. }) => Err(Refusal::RequestMalformed),
+            _ => self.check_request(parts, admission, records),
+        }
+    }
+
+    #[cfg(feature = "unstable-multi-writer")]
+    fn apply(
+        &mut self,
+        token: CheckedUpdate,
+        records: &dyn RecordSource,
+    ) -> Result<Change, Refusal> {
+        // a poisoned document refuses before any work is charged
+        self.alive()?;
+        // single-replica mode: no update from another replica (MPCE-E1008, nothing changed)
+        self.not_single_replica()?;
+        // the work a refused apply did is the check's and apply's own: step 9's d and pops as the check left them
+        // (a recheck inside apply replaces them), counted on refused_work_units once, here
+        self.refusals.spend_reset();
+        self.refusals
+            .spend_at(token.plan.step9.d, token.plan.step9.walk);
+        let wire_bytes = token.update.wire_bytes;
+        self.apply_inner(token, records).map_err(|e| {
+            // a commit fault after the store's append (MPCE-E990, the document poisoned) is not
+            // refused work: the store took the change, and what the admitted path charged for it
+            // stands
+            if self.poisoned.is_some() {
+                e
+            } else {
+                self.charge_refused(e, wire_bytes)
+            }
+        })
+    }
+
+    #[cfg(feature = "unstable-multi-writer")]
+    fn apply_without_hunks(
+        &mut self,
+        update: CheckedUpdate,
+        records: &dyn RecordSource,
+    ) -> Result<Change, Refusal> {
+        let mut update = update;
+        update.hunks = false;
+        self.apply(update, records)
+    }
+
+    fn encode_state(&self) -> Result<Canonical, Refusal> {
+        self.alive()?;
+        if self.store.graph.is_compacted() {
+            let keys: Vec<RawId> = self.ops.keys().collect();
+            return self.encode_runs(keys.into_iter());
+        }
+        let keys: Vec<RawId> = self
+            .store
+            .graph
+            .agents
+            .iter()
+            .flat_map(|(a, l)| l.entries.iter().map(move |e| RawId::new(*a, e.start)))
+            .collect();
+        self.encode_runs(keys.into_iter())
+    }
+
+    #[cfg(feature = "unstable-multi-writer")]
+    fn encode_version_vector(&self) -> Result<Canonical, Refusal> {
+        self.alive()?;
+        // single-replica mode: no peer is answered (MPCE-E1008, nothing changed)
+        self.not_single_replica()?;
+        let vv = self.store.graph.version_vector_public()?;
+        encode::version_vector(&vv, &self.config.limits).map_err(|e| match e {
+            crate::codec::DecodeRefusal::FrameTooLarge => Refusal::VvTooLarge {
+                entries: vv.as_slice().len() as u64,
+            },
+            e => Refusal::Decode(e),
+        })
+    }
+
+    #[cfg(feature = "unstable-multi-writer")]
+    fn encode_version_vector_parts(&self) -> Result<Vec<Canonical>, Refusal> {
+        self.alive()?;
+        // single-replica mode: no peer is answered (MPCE-E1008, nothing changed)
+        self.not_single_replica()?;
+        let vv = self.store.graph.version_vector_public()?;
+        encode::vv_parts(
+            &vv,
+            Some(LimitsHint::of(&self.config.limits)),
+            &self.config.limits,
+        )
+        .map_err(Refusal::Decode)
+    }
+
+    #[cfg(feature = "unstable-multi-writer")]
+    fn encode_diff(&self, remote: Untrusted<'_>) -> Result<Canonical, Refusal> {
+        self.alive()?;
+        // single-replica mode: no peer is answered (MPCE-E1008, nothing changed)
+        self.not_single_replica()?;
+        let (keys, _) = self.diff_keys(remote)?;
+        self.encode_runs(keys.into_iter())
+    }
+
+    #[cfg(feature = "unstable-multi-writer")]
+    fn encode_since(&self, since: &Version) -> Result<Canonical, Refusal> {
+        self.alive()?;
+        // single-replica mode: no peer is answered (MPCE-E1008, nothing changed)
+        self.not_single_replica()?;
+        let keys = self.since_keys(since)?;
+        self.encode_runs(keys.into_iter())
+    }
+
+    fn encode_records(&self, records: &dyn RecordSource) -> Result<Vec<Canonical>, Refusal> {
+        self.alive()?;
+        self.store.encode_records(records)
+    }
+
+    fn encode_state_from(&self, records: &dyn RecordSource) -> Result<Canonical, Refusal> {
+        self.alive()?;
+        self.encode_from(records, None)
+    }
+
+    #[cfg(feature = "unstable-multi-writer")]
+    fn encode_diff_from(
+        &self,
+        remote: Untrusted<'_>,
+        records: &dyn RecordSource,
+    ) -> Result<Canonical, Refusal> {
+        self.alive()?;
+        // single-replica mode: no peer is answered (MPCE-E1008, nothing changed)
+        self.not_single_replica()?;
+        let (keys, _) = self.diff_keys(remote)?;
+        self.encode_from(records, Some(&keys))
+    }
+
+    #[cfg(feature = "unstable-multi-writer")]
+    fn encode_since_from(
+        &self,
+        since: &Version,
+        records: &dyn RecordSource,
+    ) -> Result<Canonical, Refusal> {
+        self.alive()?;
+        // single-replica mode: no peer is answered (MPCE-E1008, nothing changed)
+        self.not_single_replica()?;
+        let keys = self.since_keys(since)?;
+        self.encode_from(records, Some(&keys))
+    }
+
+    fn encode_state_parts_from(
+        &self,
+        records: &dyn RecordSource,
+    ) -> Result<Vec<Canonical>, Refusal> {
+        self.alive()?;
+        self.encode_parts_from(records, None, &self.config.limits)
+    }
+
+    #[cfg(feature = "unstable-multi-writer")]
+    fn encode_diff_parts_from(
+        &self,
+        remote: Untrusted<'_>,
+        records: &dyn RecordSource,
+    ) -> Result<Vec<Canonical>, Refusal> {
+        self.alive()?;
+        // single-replica mode: no peer is answered (MPCE-E1008, nothing changed)
+        self.not_single_replica()?;
+        let (keys, hint) = self.diff_keys(remote)?;
+        self.encode_parts_from(records, Some(&keys), &self.cut_limits(hint))
+    }
+
+    #[cfg(feature = "unstable-multi-writer")]
+    fn encode_diff_parts_from_vv(
+        &self,
+        vv_parts: &[Untrusted<'_>],
+        records: &dyn RecordSource,
+    ) -> Result<Vec<Canonical>, Refusal> {
+        self.alive()?;
+        // single-replica mode: no peer is answered (MPCE-E1008, nothing changed)
+        self.not_single_replica()?;
+        let (keys, hint) = self.diff_keys_parts(vv_parts)?;
+        self.encode_parts_from(records, Some(&keys), &self.cut_limits(hint))
+    }
+
+    fn header_record(&self) -> Result<Canonical, Refusal> {
+        self.alive()?;
+        self.store.header_record()
+    }
+
+    fn checkpoint_header(&self) -> Result<Canonical, Refusal> {
+        self.alive()?;
+        // the tag needs the store's MAC key: MPCE-E566 with no store secret, as `checkpoint`
+        if !self.store.has_mac_key() {
+            return Err(Refusal::StoreSecretMissing);
+        }
+        let h = self.ckpt_header(false);
+        encode::record(
+            &Record::new(self.store.epoch(), RecordBody::Header(h)),
+            &self.config.limits,
+        )
+        .map_err(Refusal::Decode)
+    }
+
+    fn checkpoint(&self, records: &dyn RecordSource) -> Result<Canonical, Refusal> {
+        self.alive()?;
+        let mut recs = self.checkpoint_records(records, false)?;
+        match (recs.pop(), recs.is_empty()) {
+            (Some(one), true) => Ok(one),
+            _ => Err(Refusal::Decode(crate::codec::DecodeRefusal::FrameTooLarge)),
+        }
+    }
+
+    fn settle_digests(&mut self, records: &dyn RecordSource) -> Result<Settled, Refusal> {
+        self.alive()?;
+        self.store.settle_digests(records)
+    }
+
+    fn unsettled_records(&self) -> u64 {
+        self.assert_live("unsettled_records");
+        // a poisoned document's count before the failed call
+        if self.pre_fault().is_some() {
+            return self.store.unsettled_records_before();
+        }
+        self.store.unsettled_records()
+    }
+
+    fn unsettled_runs(&self) -> u64 {
+        self.assert_live("unsettled_runs");
+        if self.pre_fault().is_some() {
+            return self.store.unsettled_runs_before();
+        }
+        self.store.unsettled_runs()
+    }
+
+    fn checkpoint_parts(&self, records: &dyn RecordSource) -> Result<Vec<Canonical>, Refusal> {
+        self.alive()?;
+        self.checkpoint_records(records, false)
+    }
+
+    fn checkpoint_cut(&self, records: &dyn RecordSource) -> Result<Vec<Canonical>, Refusal> {
+        self.alive()?;
+        // single-replica mode: S at the head first (MPCE-E1013, as `cut`)
+        self.sr_s_at_head()?;
+        let recs = self.checkpoint_records(records, true)?;
+        let header = encode::record(
+            &Record::new(self.store.epoch(), RecordBody::Header(self.cut_header())),
+            &self.config.limits,
+        )
+        .map_err(Refusal::Decode)?;
+        // the S record a cut keeps, as `cut` writes it (one source: `Store::cut_s_record`), right
+        // after the checkpoint's records
+        let s = self
+            .store
+            .cut_s_record(header.as_bytes(), recs.len() as u64 + 1)?;
+        let mut out = Vec::with_capacity(recs.len() + 2);
+        out.push(header);
+        out.extend(recs);
+        out.extend(s.map(|(_, r)| r));
+        Ok(out)
+    }
+
+    fn cut(&self, records: &dyn RecordSource) -> Result<Cut, Refusal> {
+        self.alive()?;
+        self.sr_s_at_head()?;
+        let units0 = self.store.graph.ckpt_compaction.get();
+        let (text, sealed, owed) = if self.structs.is_empty() {
+            // a text-only document: the streamed writer, no body built (the streaming cut)
+            let v = self.ckpt_version(true);
+            let (open, text, owed) = self.checkpoint_streamed(records, false, v)?;
+            (text, self.seal_open(vec![open], true)?, owed)
+        } else {
+            let (c, owed) = self.checkpoint_body_at(records, false, self.ckpt_version(true))?;
+            let (c, roots) = self.with_sections(c)?;
+            // what the index needs of the text part, so the body isn't held a second time
+            let text = store::CutText {
+                at: c.at,
+                root_names: c.roots.iter().map(|r| r.name.clone()).collect(),
+                changes: c.changes.len() as u64,
+                doc_bytes: c.doc_bytes,
+            };
+            (text, self.checkpoint_records_with(c, roots, true)?, owed)
+        };
+        let h = self.cut_header();
+        let header = encode::record(
+            &Record::new(self.store.epoch(), RecordBody::Header(h.clone())),
+            &self.config.limits,
+        )
+        .map_err(Refusal::Decode)?;
+        let mut cut = self.store.make_cut(text, h, header, sealed, owed)?;
+        cut.compaction_units = self
+            .store
+            .graph
+            .ckpt_compaction
+            .get()
+            .saturating_sub(units0);
+        if self.config.single_replica {
+            cut.compacted = Some(Box::new(self.fplus_load(&cut)?));
+        }
+        Ok(cut)
+    }
+
+    fn adopt_cut(
+        &mut self,
+        cut: &mut Cut,
+        old_generation: &dyn RecordSource,
+    ) -> Result<CutAdopted, Refusal> {
+        self.alive()?;
+        self.sr_s_at_head()?;
+        // the old generation is the host's store as it stands: MPCE-E580 if it lacks the S record
+        // set_stable returned, before the store's length check (nothing taken)
+        self.store.s_record_held(old_generation)?;
+        // MPCE-E1018: another writer changed the host's store (nothing taken)
+        self.store.head_held(old_generation)?;
+        self.sr_store_current(old_generation)?;
+        span!(AdoptTotal);
+        let adopted = self.store.adopt_cut(cut, old_generation)?;
+        let units = cut.compaction_units + u64::from(false);
+        self.store.graph.ckpt_compaction.add(units);
+        // as after a load: the history is the host's store's, from the new base
+        self.evict_history();
+        // at an idle adopt the cut's compacted state replaces the live one
+        self.fplus_swap(cut, &adopted);
+        Ok(adopted)
+    }
+
+    fn purge(
+        &mut self,
+        by: AgentId,
+        spans: &[PurgeSpan],
+        records: &dyn RecordSource,
+    ) -> Result<Purged, Refusal> {
+        self.alive()?;
+        // MPCE-E580 before the store's in-step check: the host's store lacks the S record (nothing taken)
+        self.store.s_record_held(records)?;
+        // MPCE-E1018: another writer changed the host's store (nothing taken)
+        self.store.head_held(records)?;
+        self.sr_store_current(records)?;
+        let live = self.live_snapshots();
+        if live > 0 {
+            return Err(Refusal::SnapshotsLive { live });
+        }
+        for s in spans {
+            self.texts.get(&s.root)?;
+        }
+        let before = self.texts_before();
+        let units0 = self.store.graph.work_total;
+        let taken0 = self.store.index().len();
+        let st = match self.store.purge(by, spans, records) {
+            Ok(st) => st,
+            Err(e) => {
+                // a refusal after the take is a commit failure: it goes through `Doc::committed`,
+                // the flag's one writer (not under a test-only plant)
+                let taken = self.store.index().len() != taken0;
+                if taken && !false {
+                    return self.committed(|_| Err(e));
+                }
+                return Err(e);
+            }
+        };
+        // the commit: the store has taken the purge, so nothing below refuses (only an invariant
+        // failure, MPCE-E990, can: see `Doc::committed`)
+        let (ids, merges, applied, stable_record) = self.committed(|d| {
+            let limits = &d.config.limits;
+            let body = Codec::decode_update(Untrusted(st.update.as_bytes()), limits)
+                .map_err(|_| bug("a purge's own update decodes"))?
+                .into_body();
+            if body.runs.is_empty() {
+                return Err(bug("a purge's run"));
+            }
+            let runs: Vec<&EventRun> = body.runs.iter().collect();
+            let t = d.integrate_all(&body.roots, &runs)?;
+            let applied = d.applied_of(t, &before)?;
+            let stable_record = d.sr_step(records)?;
+            let mut ids = Vec::new();
+            let mut merges = Vec::new();
+            for run in &body.runs {
+                let len = run.len().ok_or(bug("purge run length"))?;
+                let start = EventId {
+                    agent: run.agent,
+                    seq: run.seq,
+                };
+                let id = ChangeId {
+                    agent: run.agent,
+                    run: IdRun { start, len },
+                };
+                if run.segments.iter().all(Segment::is_merge) {
+                    merges.push(id);
+                }
+                ids.push(id);
+            }
+            Ok((ids, merges, applied, stable_record))
+        })?;
+        let change = Change {
+            ids,
+            at: self.store.graph.applied,
+            split_parts: Vec::new(),
+            update: Some(st.update),
+            record: Some(st.record),
+            stable_record,
+            applied,
+            group: None,
+            work_units: self.store.graph.work_total.saturating_sub(units0),
+            merges,
+            peer_signals: Vec::new(),
+        };
+        Ok(Purged {
+            change,
+            rewrite: st.rewrite,
+        })
+    }
+
+    fn rewrite_after(
+        &mut self,
+        records: &dyn RecordSource,
+    ) -> Result<Vec<(RecordIndex, Canonical)>, Refusal> {
+        self.alive()?;
+        // MPCE-E580 before the store's in-step check: the host's store lacks the S record (nothing taken)
+        self.store.s_record_held(records)?;
+        // MPCE-E1018: another writer changed the host's store (nothing taken)
+        self.store.head_held(records)?;
+        self.sr_store_current(records)?;
+        self.store.rewrite_after(records)
+    }
+
+    #[cfg(feature = "unstable-multi-writer")]
+    fn set_stable(
+        &mut self,
+        stable: &Version,
+        records: &dyn RecordSource,
+    ) -> Result<Option<Canonical>, Refusal> {
+        self.alive()?;
+        // single-replica mode: S is the engine's own (MPCE-E1008, nothing changed)
+        self.not_single_replica()?;
+        // S again while the last S record is unwritten: MPCE-E580, S unmoved
+        self.store.s_record_held(records)?;
+        // MPCE-E1018: another writer changed the host's store (nothing taken)
+        self.store.head_held(records)?;
+        span!(SsTotal);
+        let ids: Vec<RawId> = stable.as_slice().iter().map(|e| raw(*e)).collect();
+        self.stable_step(&ids, records)
+    }
+
+    fn is_single_replica(&self) -> bool {
+        self.config.single_replica
+    }
+
+    #[cfg(feature = "unstable-multi-writer")]
+    fn leave_single_replica(&mut self, records: &dyn RecordSource) -> Result<(), Refusal> {
+        self.alive()?;
+        if !self.config.single_replica {
+            return Ok(());
+        }
+        // the S record the sync layer starts from is durable first (MPCE-E580: still in the mode)
+        self.store.s_record_held(records)?;
+        // test-only bug: the flag stays set
+        if !false {
+            self.config.single_replica = false;
+        }
+        // the text layer's explicit children in S, dropped in the mode, rebuilt before the door
+        // and apply (their readers) open, once the mode is off. Test-only bugs empty them again
+        // after the rebuild, or drop them again after it.
+        if !self.config.single_replica {
+            for rt in &mut self.texts.roots {
+                if rt.kids_s_dropped() {
+                    rt.rebuild_kids_s();
+                }
+                if false {
+                    rt.drop_kids_s();
+                }
+            }
+        }
+        self.sr_check_kids_at_rest("leave_single_replica");
+        Ok(())
+    }
+
+    fn meter(&self) -> Meter {
+        self.assert_live("meter");
+        let mut m = Meter::default();
+        self.store.graph.meter_into(&mut m);
+        // each root's own heap, and the roots' vector (a `RootText` is itself allocated: its size
+        // follows the layout, and the meter stays exact when it changes)
+        let root_structs = (self.texts.roots.capacity() * std::mem::size_of::<RootText>()) as u64;
+        // the document's own allocations beside its roots (`Doc::own_parts`) and the store's own
+        // fields beside its index (`Store::fields_heap_bytes`)
+        let own =
+            self.own_parts().iter().map(|(_, b)| b).sum::<u64>() + self.store.fields_heap_bytes();
+        let steady: u64 = self
+            .texts
+            .roots
+            .iter()
+            .map(RootText::heap_bytes)
+            .sum::<u64>()
+            + root_structs
+            + self.structs.heap_bytes()
+            + own;
+        let ops = if self.resident {
+            self.ops.heap_bytes()
+        } else {
+            0
+        };
+        #[cfg(debug_assertions)]
+        if self.resident {
+            let walked = self.ops.map.heap_bytes() as u64
+                + self.ops.iter().map(|(_, r)| op_heap_bytes(r)).sum::<u64>();
+            assert_eq!(
+                ops, walked,
+                "the op log's kept heap differs from a walk of its ops"
+            );
+        }
+        let graph = m.heap_bytes;
+        // the store's record index (one entry per record, the log positions, the inserts)
+        let index = self.store.index_heap_bytes();
+        m.steady_bytes = steady;
+        m.resident_bytes = ops + graph + index;
+        m.heap_bytes = steady + ops + graph + index;
+        m.snapshots = self.live_snapshots();
+        m.index_runs = self.texts.roots.iter().map(RootText::runs).sum();
+        m.text_bytes = self.texts.roots.iter().map(RootText::len_bytes).sum();
+        m.text_leaves = self.texts.roots.iter().map(RootText::leaf_count).sum();
+        let (live, hidden) = self.structs.counts();
+        m.live_elems = live;
+        m.hidden_elems = hidden;
+        (
+            m.refused_below_stable_relay,
+            m.refused_below_stable_peer,
+            m.refused_compacted_client,
+            m.refused_by_walk_guard,
+        ) = self.refusals.read();
+        m.walk_over_budget = self.refusals.read_walk_over();
+        m.refused_work_units = self.refusals.read_refused_work();
+        m.refused_resend_below_s = self.refusals.read_resend_below_s();
+        m.changes_above_s = self.store.graph.resident_runs();
+        m.weight_above_s = self.store.graph.weight_above;
+        m.agents_above_s = self.store.graph.above_s.len() as u64;
+        m.doc_bytes_above_budget = self
+            .store
+            .doc_bytes()
+            .saturating_sub(self.config.limits.live_doc_bytes as u64);
+        m.checkpoint_bytes_bound = self.checkpoint_bound();
+        m.checkpoint_compaction_units = self.store.graph.ckpt_compaction.get();
+        // the largest text root's live bytes: every piece is inside one
+        m.checkpoint_piece_bound = self
+            .texts
+            .roots
+            .iter()
+            .map(RootText::len_bytes)
+            .max()
+            .unwrap_or(0);
+        m
+    }
+
+    fn doc_bytes(&self) -> u64 {
+        self.assert_live("doc_bytes");
+        // a poisoned document's content bytes before the failed call
+        if let Some(u) = self.pre_fault() {
+            return u.store_before().doc_bytes;
+        }
+        self.store.doc_bytes()
+    }
+
+    fn agent_meter(&self, agent: AgentId) -> Option<AgentMeter> {
+        self.assert_live("agent_meter");
+        self.store.graph.agent_meter(agent)
+    }
+
+    fn take_audit(&mut self) -> Vec<AuditFinding> {
+        self.assert_live("take_audit");
+        Vec::new()
+    }
+}
+
+impl Doc {
+    /// The document's own allocations beside its roots and its store, by part, each exact (the meter
+    /// split): the text roots' names and kinds (each a shared `Arc`: its two
+    /// counts and the vector; the vector's capacity; each name's string by capacity), the schema
+    /// (`Schema::heap_bytes`) and the snapshot counter (an `Arc<()>`: its two counts). Part of
+    /// `Meter::steady_bytes`.
+    pub(crate) fn own_parts(&self) -> [(&'static str, u64); 4] {
+        let arc = (2 * std::mem::size_of::<usize>()) as u64;
+        let names = arc
+            + (std::mem::size_of::<Vec<String>>()
+                + self.texts.names.capacity() * std::mem::size_of::<String>()
+                + self.texts.names.iter().map(String::capacity).sum::<usize>())
+                as u64;
+        let kinds = arc
+            + (std::mem::size_of::<Vec<RootKind>>()
+                + self.texts.kinds.capacity() * std::mem::size_of::<RootKind>())
+                as u64;
+        [
+            ("texts.names", names),
+            ("texts.kinds", kinds),
+            ("schema", self.schema.heap_bytes()),
+            ("live", arc),
+        ]
+    }
+}
+
+/// The gauge's record frame around the checkpoint body: its kind, epoch and length varints, the
+/// checksum and the record MAC (a stamped-log store's), each at its widest.
+const CKPT_RECORD_FRAME: u64 = 1 + 10 + 10 + 4 + 32 + 8;
+
+/// The checkpoint gauge's fixed head (`Doc::checkpoint_bound`): the graph section's tag and length,
+/// `at`, `doc_bytes`, the prefix and change counts, and the root count, each varint at its widest.
+const CKPT_HEAD: u64 = 1 + 10 + 10 + 10 + 10 + 10 + 10;
+
+/// The gauge's per-root head: the name's length prefix, kind, kind version, body length, the run
+/// and live-run counts, each varint at its widest (the name's bytes are added apart).
+const CKPT_ROOT_HEAD: u64 = 10 + 1 + 10 + 10 + 10 + 10 + 10;
+
+/// The gauge's largest compacted prefix: agent, next, changes, `max_at`, the recent count, 16
+/// recent (start, lamport) pairs, two 32-byte chains with their flag, and the flags byte.
+const CKPT_PREFIX_MAX: u64 = 10 + 10 + 10 + 10 + 1 + 16 * 20 + 32 + 33 + 1;
+
+/// The resident op log (`Doc::ops`), with its ops' own heap ([`op_heap_bytes`]) kept exact as it
+/// changes, so a meter read never walks the ops. Reads go through `Deref` to the map; every write
+/// is one of the methods
+/// below, each keeping `heap`. Its `Debug` is the map's, so the state digest's form is unchanged.
+#[derive(Clone, Default)]
+struct OpLog {
+    map: ChunkMap<RawId, Arc<EventRun>>,
+    /// The sum of `op_heap_bytes` over the map's ops.
+    heap: u64,
+}
+
+impl std::fmt::Debug for OpLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.map.fmt(f)
+    }
+}
+
+impl std::ops::Deref for OpLog {
+    type Target = ChunkMap<RawId, Arc<EventRun>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl OpLog {
+    /// The op `v` at `k` (one already there replaced).
+    fn insert(&mut self, k: RawId, v: Arc<EventRun>) {
+        let add = op_heap_bytes(&v);
+        if let Some(old) = self.map.insert(k, v) {
+            self.heap = self.heap.saturating_sub(op_heap_bytes(&old));
+        }
+        self.heap = self.heap.saturating_add(add);
+    }
+
+    /// `f` on the op at `k` (none there: nothing), the heap kept.
+    fn update(&mut self, k: &RawId, f: impl FnOnce(&mut Arc<EventRun>)) {
+        let Some(run) = self.map.get_mut(k) else {
+            return;
+        };
+        let before = op_heap_bytes(run);
+        f(run);
+        let after = op_heap_bytes(run);
+        self.heap = self.heap.saturating_sub(before).saturating_add(after);
+    }
+
+    /// Its heap: the map's nodes and its ops' own, O(1).
+    fn heap_bytes(&self) -> u64 {
+        (self.map.heap_bytes() as u64).saturating_add(self.heap)
+    }
+}
+
+/// A vector's heap bytes: its capacity, as allocated.
+fn vec_bytes<T>(v: &Vec<T>) -> usize {
+    v.capacity() * std::mem::size_of::<T>()
+}
+
+fn op_heap_bytes(r: &EventRun) -> u64 {
+    let mut b = 16
+        + std::mem::size_of::<EventRun>()
+        + vec_bytes(&r.parents)
+        + vec_bytes(&r.segments)
+        + vec_bytes(&r.meta.tags);
+    for s in &r.segments {
+        match s {
+            Segment::TextInsert(x) => {
+                b += vec_bytes(&x.provenance) + vec_bytes(&x.content);
+                b += x
+                    .content
+                    .iter()
+                    .map(|p| {
+                        if let ContentPiece::Text(t) = p {
+                            t.capacity()
+                        } else {
+                            0
+                        }
+                    })
+                    .sum::<usize>();
+            }
+            Segment::TextPurge(x) => b += vec_bytes(&x.targets),
+            // the structured segments' own heap
+            Segment::ListInsert(x) => {
+                b += std::mem::size_of_val(&**x) + x.key.capacity() + content_heap(&x.value)
+            }
+            Segment::ListSet(x) => b += content_heap(&x.value),
+            Segment::ListElem(x) => b += vec_bytes(&x.cover),
+            Segment::Map(x) => {
+                b += std::mem::size_of_val(&**x)
+                    + x.key.capacity()
+                    + x.value.as_ref().map_or(0, content_heap)
+            }
+            _ => {}
+        }
+    }
+    b as u64
+}
+
+/// A structured value's heap in a held op.
+fn content_heap(v: &crate::codec::ContentValue) -> usize {
+    if let crate::codec::ContentValue::Str(s) = v {
+        s.capacity()
+    } else {
+        0
+    }
+}
+
+/// The counter guard of a local change (counters cap at 2^53 − 1, seqs and lamports
+/// alike): a change starting at seq `start` with lamport `lamport` takes `n` more seqs from
+/// `seq`; the new next seq, or `None` if any of those events' seq or lamport (`lamport + (its
+/// seq − start)`) would pass `COUNTER_MAX`. `n = 0` takes nothing and never fails. A pure
+/// function, so the guard is checked at the boundary directly (no history reaches a seq near
+/// 2^53) and proved by Kani (`kani_proofs::take_seqs_exact`).
+pub(crate) fn take_seqs(seq: u64, n: u64, start: u64, lamport: u64) -> Option<u64> {
+    if n == 0 {
+        return Some(seq);
+    }
+    let last = seq.checked_add(n - 1)?;
+    let last_lamport = lamport.checked_add(last.checked_sub(start)?)?;
+    // lazily: `then_some(last + 1)` would add before the test (Kani found the overflow at u64::MAX)
+    (last <= COUNTER_MAX && last_lamport <= COUNTER_MAX).then(|| last + 1)
+}
+
+/// `take_seqs` is exactly the cap rule, for every input (`cargo kani -p kessel-crdt`).
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{take_seqs, COUNTER_MAX};
+
+    #[kani::proof]
+    fn take_seqs_exact() {
+        let (seq, n, start, lamport): (u64, u64, u64, u64) =
+            (kani::any(), kani::any(), kani::any(), kani::any());
+        kani::assume(start <= seq);
+        let got = take_seqs(seq, n, start, lamport);
+        // the rule, in u128 (no overflow possible)
+        let ok = n == 0 || {
+            let last = seq as u128 + n as u128 - 1;
+            last <= COUNTER_MAX as u128
+                && lamport as u128 + (last - start as u128) <= COUNTER_MAX as u128
+        };
+        assert_eq!(got.is_some(), ok);
+        if let Some(next) = got {
+            assert_eq!(next as u128, seq as u128 + n as u128);
+        }
+    }
+}
+
+impl Doc {
+    /// **The merge rule (`MPCE-E995`).** Every new merge run of an update (`new`, in causal order)
+    /// is named as a parent by another new run of it (`NotFollowed` otherwise). Its parents need not
+    /// be pairwise
+    /// concurrent: a merge's causal past is the union of its parents' and its lamport their maximum
+    /// \+ 1 (the tail-derived rule), so a parent below another changes neither, on any replica at
+    /// any S (ParentsNotConcurrent is not a door verdict). The scan is charged
+    /// before it runs: `walk_units(P_frame, m)`, P_frame the frame's parent refs, read from the
+    /// frame alone, so the charge is replica-alike; a refusal reports it, and an admitted update's
+    /// units carry it (the returned units, at the charge's m).
+    #[cfg(feature = "unstable-multi-writer")]
+    fn check_merges(&self, new: &[&EventRun]) -> R<u64> {
+        let is_merge =
+            |r: &EventRun| !r.segments.is_empty() && r.segments.iter().all(Segment::is_merge);
+        if planted!(self, MergeAcceptsNonFold) || !new.iter().any(|r| is_merge(r)) {
+            return Ok(0);
+        }
+        let p_frame: u64 = new
+            .iter()
+            .map(|r| r.parents.len() as u64)
+            .fold(0, u64::saturating_add);
+        self.refusals.add_charged_pops(p_frame);
+        if let Some(event) = Self::first_unfollowed_merge(new) {
+            return Err(Refusal::MergeNotAFold {
+                event,
+                why: crate::refusal::NotAFold::NotFollowed,
+                spent: crate::refusal::WorkSpent::ZERO,
+            });
+        }
+        self.old_door_merge_check(new)?;
+        let m = self.store.graph.charge_m();
+        Ok(crate::graph::work::walk_units(p_frame, m))
+    }
+
+    /// The door judges no concurrency of a merge's parents.
+    #[cfg(feature = "unstable-multi-writer")]
+    fn old_door_merge_check(&self, _new: &[&EventRun]) -> R<()> {
+        Ok(())
+    }
+
+    /// The door's NotFollowed (`MPCE-E995`): the first merge run of `new`, in `new`'s order, that
+    /// no OTHER run of `new` names by its first event's id.
+    /// The differential row
+    /// (`e995_v_tests::the_not_followed_scan_agrees_with_its_reference`) holds it to the old scan.
+    /// A test-only plant drops the "another run" test.
+    #[cfg(feature = "unstable-multi-writer")]
+    pub(crate) fn first_unfollowed_merge(new: &[&EventRun]) -> Option<EventId> {
+        let is_merge =
+            |r: &EventRun| !r.segments.is_empty() && r.segments.iter().all(Segment::is_merge);
+        let mut namers: BTreeMap<RawId, (usize, bool)> = BTreeMap::new();
+        for (i, r) in new.iter().enumerate() {
+            for p in &r.parents {
+                namers
+                    .entry(raw(*p))
+                    .and_modify(|e| e.1 |= e.0 != i)
+                    .or_insert((i, false));
+            }
+        }
+        let counts_self = false;
+        new.iter().enumerate().find_map(|(i, r)| {
+            let me = RawId::new(r.agent.get(), r.seq.get());
+            let followed = namers
+                .get(&me)
+                .is_some_and(|(j, two)| *j != i || *two || counts_self);
+            (is_merge(r) && !followed).then_some(EventId {
+                agent: r.agent,
+                seq: r.seq,
+            })
+        })
+    }
+
+    fn fold_plan(&self, agent: u64) -> R<crate::graph::fold::FoldPlan> {
+        let plant = crate::graph::fold::FoldPlants {
+            over_bound: planted!(self, MergeOverBound),
+            skips_head: planted!(self, MergeSkipsHead),
+            skips_own_line: planted!(self, MergeSkipsOwnLine),
+            own_line_twice: planted!(self, FoldNamesOwnLineTwice),
+        };
+        self.store
+            .graph
+            .plan_fold(agent, self.author_limits().parents_per_event, plant)
+    }
+
+    /// The fold of this document's frontier for a run by `agent`: the
+    /// merge runs (none while the frontier holds at most `Limits::parents_per_event` heads), and
+    /// the parents and lamport of the run that follows them. Read-only; `edit_as` and `purge`
+    /// take the same plan. A daemon re-basing a client's run plans with its own agent and sends
+    /// the merges and the re-based run as one update. `MPCE-E980` (`parents_per_event`) only
+    /// for limits below two parents; `CounterOverflow` past the counters.
+    pub fn plan_fold(&self, agent: AgentId) -> Result<crate::change::Fold, Refusal> {
+        let plan = self.fold_plan(agent.get())?;
+        let merges = merge_runs(&plan, agent, &RunMeta::default())?;
+        Ok(crate::change::Fold {
+            merges,
+            parents: plan
+                .parents
+                .iter()
+                .map(|p| eid(*p))
+                .collect::<R<Vec<_>>>()?,
+            lamport: Lamport::new(plan.lamport),
+            planned_at: plan
+                .planned_at
+                .iter()
+                .map(|p| eid(*p))
+                .collect::<R<Vec<_>>>()?,
+        })
+    }
+
+    /// The action's run, or several runs cut so each is within the door's placement bound
+    /// (`place_fits` on its own encoding): the same agent, seqs contiguous, each run's lamport
+    /// following on, and each run after the first naming only its predecessor's last event (a
+    /// pure-line change). The segments are not re-planned: every origin a later run names is in
+    /// the base or an earlier run, both in its causal past.
+    #[allow(clippy::too_many_arguments)]
+    fn split_for_placement(
+        &self,
+        agent: AgentId,
+        start: u64,
+        lamport: u64,
+        parents: Vec<EventId>,
+        segs: Vec<(u64, Segment)>,
+        meta: RunMeta,
+    ) -> R<Placed> {
+        let n = segs.len();
+        // a run whose inserts fit the placement cap at ZERO bytes fits at any size
+        // (`place_fits` never falls as bytes grow), so it is one run, moved, not cloned, and needs
+        // no trial encode; the decision is the trial encode's. (A run over a decoder bound is
+        // then refused `MPCE-E980` by the update's own encode, before anything is written.)
+        let probe = if false { u64::MAX } else { 0 };
+        let inserts = segs
+            .iter()
+            .filter(|s| matches!(s.1, Segment::TextInsert(_)))
+            .count() as u64;
+        if n <= 1 || place_fits(inserts, probe) {
+            return Ok(Placed::One(EventRun {
+                agent,
+                seq: Seq::new(segs.first().map_or(start, |s| s.0)),
+                lamport: Lamport::new(lamport),
+                parents,
+                segments: segs.into_iter().map(|(_, s)| s).collect(),
+                meta,
+            }));
+        }
+        let limits = self.author_limits();
+        // the run of segments `i .. j` (their seqs, its lamport and parents)
+        let make = |i: usize, j: usize| -> R<EventRun> {
+            let first = segs.get(i).map_or(start, |s| s.0);
+            let ps = if i == 0 {
+                parents.clone()
+            } else {
+                vec![eid(RawId::new(agent.get(), first.saturating_sub(1)))?]
+            };
+            Ok(EventRun {
+                agent,
+                seq: Seq::new(first),
+                lamport: Lamport::new(lamport.saturating_add(first - start)),
+                parents: ps,
+                segments: segs
+                    .get(i..j)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|s| s.1.clone())
+                    .collect(),
+                meta: meta.clone(),
+            })
+        };
+        // whether the run fits one frame within the placement bound, on its PURGED encoding:
+        // every text insert's content erased to `ContentPiece::Purged`
+        // of its length, the fewest bytes any later purge can leave it (a purge erases text insert
+        // content only, structure and meta untouched: store/purge.rs `erase_body`; one Purged
+        // piece encodes in no more bytes than any mix of Text and Purged pieces). `place_fits` only
+        // grows with bytes, so a piece that fits purged fits as written and after every purge: a
+        // purge never leaves a stored piece over its cap, which the state encoder (a one-run part
+        // is sent whole) would send and a peer refuse.
+        let fits = |r: &EventRun| -> R<bool> {
+            let inserts = insert_segments(&r.segments);
+            let mut least = wire_form(r.clone());
+            if !false {
+                for seg in &mut least.segments {
+                    let len = seg.len();
+                    if let Segment::TextInsert(x) = seg {
+                        x.content = vec![ContentPiece::Purged(len)];
+                    }
+                }
+            }
+            let u = encode::update(&body_of(&self.texts.names, vec![least])?, &limits)
+                .map_err(|e| self.too_large(e))?;
+            Ok(place_fits(inserts, u.as_bytes().len() as u64))
+        };
+        let whole = make(0, n)?;
+        if fits(&whole)? {
+            return Ok(Placed::One(whole));
+        }
+        let start = if false { 64 } else { split_start() };
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i < n {
+            // the most that fits by the floor alone, then larger while it fits, then the largest
+            // that fits (a one-segment run always does: 1 x place_seg_bound <= PLACE_WALK_FLOOR).
+            // The start is at most the floor's own count, so every
+            // piece fits at any cap terms; at the product's it is 64 (`split_start`).
+            let mut k = (n - i).min(start);
+            while i + k < n {
+                let next = (k * 2).min(n - i);
+                if !fits(&make(i, i + next)?)? {
+                    break;
+                }
+                k = next;
+            }
+            let (mut lo, mut hi) = (k, (k * 2).min(n - i));
+            while lo < hi {
+                let mid = lo + (hi - lo).div_ceil(2);
+                if fits(&make(i, i + mid)?)? {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            out.push(make(i, i + lo)?);
+            i += lo;
+        }
+        Ok(Placed::Many(out))
+    }
+
+    /// A local change's encoding refused by the decoder's own bounds is `ChangeTooLarge`
+    /// (E980, naming the bound); anything else stays the decoder's refusal (a bug).
+    fn too_large(&self, e: crate::codec::DecodeRefusal) -> Refusal {
+        use crate::codec::DecodeRefusal as D;
+        if planted!(self, NoSizeCheck) {
+            return Refusal::Decode(e);
+        }
+        match e {
+            D::CountOverBound { bound } => Refusal::ChangeTooLarge { bound },
+            D::FrameTooLarge => Refusal::ChangeTooLarge {
+                bound: "frame_bytes",
+            },
+            D::Amplification => Refusal::ChangeTooLarge {
+                bound: "alloc_per_input_byte",
+            },
+            other => Refusal::Decode(other),
+        }
+    }
+}
+
+impl Doc {
+    /// `Engine::edit_as` (`hunks`) and `Engine::edit_without_hunks`: one body, one change.
+    fn edit_any(
+        &mut self,
+        agent: AgentId,
+        edits: &[Edit],
+        opts: &EditOptions,
+        records: &dyn RecordSource,
+        hunks: bool,
+    ) -> Result<Change, Refusal> {
+        self.alive()?;
+        self.store.s_record_held(records)?;
+        // MPCE-E1018: another writer changed the host's store (nothing taken)
+        self.store.head_held(records)?;
+        // MPCE-E1018: in single-replica mode, a store behind the document (nothing taken)
+        self.sr_store_current(records)?;
+        if !valid_agent(agent.get()) || agent.get() > COUNTER_MAX {
+            return Err(Refusal::BadAgent);
+        }
+        // provenance stamps: per (edit, hunk), roots covering the hunk's scalars
+        let mut stamps: BTreeMap<(usize, usize), Vec<IdRun>> = BTreeMap::new();
+        let mut wstamps: BTreeMap<(usize, usize), EventId> = BTreeMap::new();
+        for r in &opts.restores {
+            match r {
+                Restores::Write { edit, op, write } => {
+                    let n = match edits.get(*edit) {
+                        Some(Edit::List { ops, .. }) => ops.len(),
+                        Some(Edit::Map { ops, .. }) => ops.len(),
+                        _ => return Err(Refusal::BadHunks),
+                    };
+                    if *op >= n || wstamps.contains_key(&(*edit, *op)) {
+                        return Err(Refusal::BadHunks);
+                    }
+                    if !self.store.graph.has(raw(*write)) {
+                        return Err(Refusal::UnknownVersion);
+                    }
+                    wstamps.insert((*edit, *op), *write);
+                }
+                Restores::TextRoots { edit, hunk, roots } => {
+                    let Some(Edit::Text { hunks, .. }) = edits.get(*edit) else {
+                        return Err(Refusal::BadHunks);
+                    };
+                    let Some(h) = hunks.get(*hunk) else {
+                        return Err(Refusal::BadHunks);
+                    };
+                    let n: u64 = roots.iter().map(|r| r.len).sum();
+                    if n != h.insert.chars().count() as u64
+                        || roots.iter().any(|r| r.len == 0)
+                        || stamps.contains_key(&(*edit, *hunk))
+                    {
+                        return Err(Refusal::BadHunks);
+                    }
+                    stamps.insert((*edit, *hunk), roots.clone());
+                }
+            }
+        }
+        span!(EditTotal);
+        let before = phase!(EditBefore, self.texts_before());
+        // One hunk (the common edit: typing, a paste, a cut): its ops are planned
+        // from the text as it is (a hunk's own deletes only hide, and hiding moves no element
+        // and no placement its insert reads), the change is encoded and appended (every
+        // refusal), and only then written to the text layer: nothing to roll back. Several
+        // hunks or edits (structured ones included): each one's placement can read what the
+        // ones before it wrote, so they are written as they go, on a copy-on-write backup
+        // (texts, the event index, the structured roots) restored if anything refuses.
+        let defer = matches!(edits, [Edit::Text { hunks, .. }] if hunks.len() == 1)
+            && !planted!(self, RightOriginSkipsTombstones);
+        if defer {
+            return self.edit_inner(
+                agent, edits, opts, &stamps, &wstamps, before, true, hunks, records,
+            );
+        }
+        let backup = phase!(EditBackup, self.stage());
+        let result = self.edit_inner(
+            agent, edits, opts, &stamps, &wstamps, before, false, hunks, records,
+        );
+        if result.is_err() && !planted!(self, NoRollback) {
+            self.restore(backup);
+        } else {
+            phase!(EditDropBackup, drop(backup));
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn edit_inner(
+        &mut self,
+        agent: AgentId,
+        edits: &[Edit],
+        opts: &EditOptions,
+        stamps: &BTreeMap<(usize, usize), Vec<IdRun>>,
+        wstamps: &BTreeMap<(usize, usize), EventId>,
+        before: BTreeMap<usize, (String, Vec<RawId>)>,
+        defer: bool,
+        hunks: bool,
+        records: &dyn RecordSource,
+    ) -> R<Change> {
+        let a = agent.get();
+        let plan = self.fold_plan(a)?;
+        let start = plan.start;
+        let lamport = plan.lamport;
+        let parents = plan.parents.clone();
+        let mut seq = start;
+        let mut segs: Vec<(u64, Segment)> = Vec::new();
+        let mut t = Touched::default();
+        // `defer`: the text-layer writes, made once the store has taken the change
+        let mut hides: Vec<(usize, RawId, u64)> = Vec::new();
+        let mut inserts: Vec<(usize, Seg, RawId, u64)> = Vec::new();
+        let take = |seq: &mut u64, n: u64| -> R<u64> {
+            let s = *seq;
+            *seq = take_seqs(s, n, start, lamport).ok_or(Refusal::CounterOverflow)?;
+            Ok(s)
+        };
+        let lamport_at = |s: u64| lamport.saturating_add(s.saturating_sub(start));
+        for (ei, e) in edits.iter().enumerate() {
+            let (root_name, hunks) = match e {
+                Edit::Text { root, hunks } => (root, hunks),
+                Edit::List { root, ops } => {
+                    phase!(
+                        EditStructList,
+                        self.edit_list(
+                            agent,
+                            ei,
+                            root,
+                            ops,
+                            wstamps,
+                            &mut seq,
+                            &lamport_at,
+                            &take,
+                            &mut segs,
+                            &mut t
+                        )?
+                    );
+                    continue;
+                }
+                Edit::Map { root, ops } => {
+                    phase!(
+                        EditStructMap,
+                        self.edit_map(
+                            agent,
+                            ei,
+                            root,
+                            ops,
+                            wstamps,
+                            &mut seq,
+                            &lamport_at,
+                            &take,
+                            &mut segs,
+                            &mut t
+                        )?
+                    );
+                    continue;
+                }
+            };
+            let root = self.texts.index(root_name).ok_or_else(|| Refusal::NoRoot {
+                root: root_name.clone(),
+            })?;
+            if !self.texts.is_text(root) {
+                return Err(Refusal::WrongKind {
+                    root: root_name.clone(),
+                });
+            }
+            let root32 = u32::try_from(root).map_err(|_| bug("root index"))?;
+            {
+                span!(EditValidate);
+                let rt = self.texts.roots.get(root).ok_or(bug("root index"))?;
+                for (i, h) in hunks.iter().enumerate() {
+                    if h.start > h.end {
+                        return Err(Refusal::BadHunks);
+                    }
+                    for off in [h.start, h.end] {
+                        check_offset(rt, off)?;
+                    }
+                    if let Some(n) = hunks.get(i + 1) {
+                        let same_spot = h.start == h.end && n.start == n.end && n.start == h.start;
+                        // (`n.start < h.start` implies `n.start < h.end`, as `h.start <= h.end`)
+                        if n.start < h.end || same_spot {
+                            return Err(Refusal::BadHunks);
+                        }
+                    }
+                }
+                if let Some(hook) = &self.config.hook {
+                    for (i, h) in hunks.iter().enumerate() {
+                        let past = Past {
+                            author: agent,
+                            event: EventId {
+                                agent,
+                                seq: Seq::new(seq),
+                            },
+                            origin: OpOrigin::Local,
+                        };
+                        if h.end > h.start {
+                            hook.check(i, OpView::Other { root: root_name }, &past)?;
+                        }
+                        if !h.insert.is_empty() {
+                            hook.check(
+                                i,
+                                OpView::TextInsert {
+                                    root: root_name,
+                                    text: &h.insert,
+                                },
+                                &past,
+                            )?;
+                        }
+                    }
+                }
+            }
+            let mut shift: i64 = 0;
+            for (hi, h) in hunks.iter().enumerate() {
+                let cur = (h.start as i64 + shift) as u64;
+                let del_bytes = (h.end - h.start) as u64;
+                // deletes: the live scalars of the range, left to right, one seq each
+                let del = phase_guard!(EditDelete);
+                let pieces = self
+                    .texts
+                    .roots
+                    .get(root)
+                    .ok_or(bug("root index"))?
+                    .live_pieces(cur, cur + del_bytes)?;
+                for p in pieces {
+                    let s = take(&mut seq, p.len)?;
+                    push_seg(
+                        &mut segs,
+                        agent,
+                        s,
+                        Segment::TextDelete(TextDelete {
+                            root: root32,
+                            target: IdRun {
+                                start: eid(p.id)?,
+                                len: p.len,
+                            },
+                        }),
+                    );
+                    if defer {
+                        hides.push((root, p.id, p.len));
+                    } else {
+                        self.hide(root, p.id, p.len, &mut t)?;
+                    }
+                }
+                drop(del);
+                // inserts (Algorithm 1 lines 23-28)
+                let n = h.insert.chars().count() as u64;
+                if n > 0 {
+                    let place = phase_guard!(EditPlace);
+                    let rt = self.texts.roots.get(root).ok_or(bug("root index"))?;
+                    let left = rt.live_before(cur)?;
+                    let ro = if planted!(self, RightOriginSkipsTombstones) {
+                        rt.live_at(cur)?
+                    } else {
+                        rt.next_after(left)?
+                    };
+                    let planted_aside = false;
+                    let (parent, side) = if rt.has_right_children(left) && !planted_aside {
+                        (
+                            Some(ro.ok_or(bug("a left child of the end (Thm 1)"))?),
+                            Side::Left,
+                        )
+                    } else {
+                        (left, Side::Right)
+                    };
+                    let first = take(&mut seq, n)?;
+                    let first_id = RawId::new(a, first);
+                    let roots = stamps.get(&(ei, hi));
+                    let mut pieces = Vec::new();
+                    let mut prov_pieces = Vec::new();
+                    match roots {
+                        None => pieces.push(Piece {
+                            len: n,
+                            text: Some(h.insert.clone()),
+                            prov: None,
+                        }),
+                        Some(rs) => {
+                            let mut rest: &str = &h.insert;
+                            for r in rs {
+                                let b = rest
+                                    .char_indices()
+                                    .nth(r.len as usize)
+                                    .map_or(rest.len(), |(i, _)| i);
+                                let (x, y) = rest.split_at(b);
+                                rest = y;
+                                pieces.push(Piece {
+                                    len: r.len,
+                                    text: Some(x.to_owned()),
+                                    prov: Some(raw(r.start)),
+                                });
+                                match prov_pieces.last_mut() {
+                                    Some(ProvPiece { root: Some(x), len })
+                                        if x.agent == r.start.agent
+                                            && x.seq.checked_add(*len) == Some(r.start.seq) =>
+                                    {
+                                        *len += r.len
+                                    }
+                                    _ => prov_pieces.push(ProvPiece {
+                                        root: Some(r.start),
+                                        len: r.len,
+                                    }),
+                                }
+                            }
+                        }
+                    }
+                    let seg = Seg {
+                        first: first_id,
+                        parent,
+                        side,
+                        ro,
+                        pieces,
+                    };
+                    drop(place);
+                    if defer {
+                        inserts.push((root, seg, first_id, n));
+                    } else {
+                        phase!(
+                            EditIntegrate,
+                            self.texts
+                                .roots
+                                .get_mut(root)
+                                .ok_or(bug("root index"))?
+                                .integrate(&seg)?
+                        );
+                        t.root(root).ins.push((first_id, n));
+                        t.note_new(first_id, n);
+                    }
+                    let to_e = |x: Option<RawId>| x.map(eid).transpose();
+                    let ins = TextInsert {
+                        root: root32,
+                        len: n,
+                        left: match to_e(left)? {
+                            Some(e) => LeftOrigin::Elem(e),
+                            None => LeftOrigin::Start,
+                        },
+                        right: match to_e(ro)? {
+                            Some(e) => RightOrigin::Elem(e),
+                            None => RightOrigin::End,
+                        },
+                        side: if side == Side::Left {
+                            CSide::Left
+                        } else {
+                            CSide::Right
+                        },
+                        provenance: prov_pieces,
+                        content: vec![ContentPiece::Text(h.insert.clone())],
+                    };
+                    push_seg(&mut segs, agent, first, Segment::TextInsert(ins));
+                }
+                shift += h.insert.len() as i64 - del_bytes as i64;
+            }
+        }
+        let len = seq - start;
+        if len == 0 {
+            return Ok(Change {
+                ids: Vec::new(),
+                at: self.store.graph.applied,
+                update: None,
+                record: None,
+                stable_record: None,
+                applied: Vec::new(),
+                group: opts.group,
+                work_units: 0,
+                merges: Vec::new(),
+                peer_signals: Vec::new(),
+                split_parts: Vec::new(),
+            });
+        }
+        let build = phase_guard!(EditBuildRun);
+        let meta = RunMeta {
+            group: opts.group.map(|g| g.0),
+            tags: opts.meta.0.clone(),
+        };
+        // the merges carry the change's group and tags: one change, one group (they have no op,
+        // so an undo of the group inverts nothing of theirs)
+        let merges = merge_runs(&plan, agent, &meta)?;
+        let first_parents = parents.iter().map(|p| eid(*p)).collect::<R<Vec<_>>>()?;
+        let runs = self.split_for_placement(agent, start, lamport, first_parents, segs, meta)?;
+        // debug and test builds: every run written here names at
+        // most one parent on each agent's line (`MPCE-E1000`)
+        #[cfg(debug_assertions)]
+        for r in merges.iter().chain(runs.as_slice()) {
+            crate::graph::check::assert_written_one_per_line(r);
+        }
+        let run_wires = runs.wire_forms();
+        let merge_wires: Vec<EventRun> = merges.iter().cloned().map(wire_form).collect();
+        drop(build);
+        // the local size check (E980): the update and its record are encoded under the decoders'
+        // own `Limits` before anything is written (the deferred writes below come after); the
+        // update is the WHOLE action as one frame (the host's log), the relay parts are `updates`
+        let units0 = self.store.graph.work_total;
+        let merge_ids: Vec<ChangeId> = merges
+            .iter()
+            .map(|m| ChangeId {
+                agent,
+                run: IdRun {
+                    start: EventId { agent, seq: m.seq },
+                    len: 1,
+                },
+            })
+            .collect();
+        // each run's events: up to the next run's first seq, the last to the action's end (a
+        // one-run action's id takes no `Vec` of firsts)
+        let (one_first, firsts): (Option<u64>, Vec<u64>) = match &runs {
+            Placed::One(r) => (Some(r.seq.get()), Vec::new()),
+            Placed::Many(v) => (None, v.iter().map(|r| r.seq.get()).collect()),
+        };
+        let run_id = |f: u64, next: u64| ChangeId {
+            agent,
+            run: IdRun {
+                start: EventId {
+                    agent,
+                    seq: Seq::new(f),
+                },
+                len: next - f,
+            },
+        };
+        // the whole action's wire runs, the update's body (the merges, then the runs): made only
+        // where they are read (the two encoders, the test builds' paired check, the cut)
+        let all_wires = || -> Vec<EventRun> {
+            merge_wires
+                .iter()
+                .cloned()
+                .chain(run_wires.as_slice().iter().cloned())
+                .collect()
+        };
+        let rb = phase!(
+            EditBodyOf,
+            body_of(&self.texts.names, merges.into_iter().chain(runs).collect())?
+        );
+        let limits = self.author_limits();
+        // encode once: an edit with default options has no group, tags or
+        // provenance, so its record body is the update's body and one pass makes both, as `apply`'s
+        // does. Anything else, and anything the paired encoder refuses, takes the two encoders
+        // below: the same bytes, and the refusal for what's too large (E980)
+        let tried_once = edit_encodes_once(opts);
+        let once = if tried_once {
+            self.store
+                .next_record()
+                .ok_or(Refusal::CounterOverflow)
+                .and_then(|(at, epoch)| {
+                    phase!(
+                        EditEncodeUpdate,
+                        self.store.encode_change(&rb, at, epoch, &limits, None)
+                    )
+                    .map(|(u, r)| (u, (at, epoch, r)))
+                })
+                .ok()
+        } else {
+            None
+        };
+        let (update, encoded) = match once {
+            Some((u, e)) => (u, Some(e)),
+            None => (
+                phase!(
+                    EditEncodeUpdate,
+                    encode::update(&body_of(&self.texts.names, all_wires())?, &limits)
+                        .map_err(|e| self.too_large(e))?
+                ),
+                None,
+            ),
+        };
+        let paired = encoded.is_some();
+        let split_parts = match &run_wires {
+            Placed::One(_) => Vec::new(),
+            Placed::Many(_) => cut_parts_keyed(
+                &self.texts.names,
+                all_wires(),
+                &self.config.limits,
+                &self.store.graph.pset_key,
+            )?,
+        };
+        // the append's undo log, for a commit fault's poisoned reads (`graph::undo`)
+        self.store.arm_undo();
+        let appended = phase!(EditAppend, self.store.append_change_encoded(rb, encoded));
+        if appended.is_err() {
+            self.store.disarm_undo();
+        }
+        let record = match appended {
+            Err(Refusal::Decode(e)) => return Err(self.too_large(e)),
+            other => other?,
+        };
+        // (the two encoders accepted what the paired one refused: a bug, in every debug build)
+        debug_assert!(
+            paired || !tried_once,
+            "the paired encoder refused an edit the two encoders took"
+        );
+        // the commit: the store has taken the change, so nothing below refuses (only an invariant
+        // failure, MPCE-E990, can: see `Doc::committed`)
+        let wires = if self.resident {
+            Some((merge_wires, run_wires))
+        } else {
+            None
+        };
+        let deferred = EditWrites {
+            hides,
+            inserts,
+            wires,
+            agent: a,
+        };
+        let (applied, stable_record) = self.committed(|d| {
+            let applied = if hunks {
+                d.edit_writes(deferred, t, &before)
+            } else {
+                d.edit_writes_quiet(deferred)
+            }?;
+            Ok((applied, d.sr_step(records)?))
+        })?;
+        // committed, so the undo log goes (a commit fault returned above and keeps it)
+        if !false {
+            self.store.disarm_undo();
+        }
+        let mut ids = merge_ids.clone();
+        match one_first {
+            Some(f) => ids.push(run_id(f, start + len)),
+            None => ids.extend(
+                firsts
+                    .iter()
+                    .enumerate()
+                    .map(|(k, f)| run_id(*f, firsts.get(k + 1).copied().unwrap_or(start + len))),
+            ),
+        }
+        Ok(Change {
+            ids,
+            at: self.store.graph.applied,
+            split_parts,
+            update: Some(update),
+            record: Some(record),
+            stable_record,
+            applied,
+            group: opts.group,
+            work_units: self.store.graph.work_total.saturating_sub(units0),
+            merges: merge_ids,
+            peer_signals: Vec::new(),
+        })
+    }
+}
+
+/// One log record as a history read sees it.
+struct Logged {
+    at: ApplyPos,
+    roots: Vec<String>,
+    runs: Vec<EventRun>,
+}
+
+/// Keep the first `k` seqs of `run` (a version can end inside a change).
+fn truncate_run(run: &EventRun, k: u64) -> EventRun {
+    let mut out = run.clone();
+    out.segments.clear();
+    let mut left = k;
+    for s in &run.segments {
+        if left == 0 {
+            break;
+        }
+        let n = s.len();
+        if n <= left {
+            out.segments.push(s.clone());
+            left -= n;
+            continue;
+        }
+        match s {
+            Segment::TextInsert(x) => {
+                let mut x = x.clone();
+                x.len = left;
+                let mut content = Vec::new();
+                let mut need = left;
+                for p in &x.content {
+                    if need == 0 {
+                        break;
+                    }
+                    let m = p.scalars().min(need);
+                    content.push(match p {
+                        ContentPiece::Text(t) => {
+                            ContentPiece::Text(t.chars().take(m as usize).collect())
+                        }
+                        ContentPiece::Purged(_) => ContentPiece::Purged(m),
+                    });
+                    need -= m;
+                }
+                x.content = content;
+                let mut prov = Vec::new();
+                let mut need = left;
+                for p in &x.provenance {
+                    if need == 0 {
+                        break;
+                    }
+                    let m = p.len.min(need);
+                    prov.push(ProvPiece {
+                        root: p.root,
+                        len: m,
+                    });
+                    need -= m;
+                }
+                x.provenance = prov;
+                out.segments.push(Segment::TextInsert(x));
+            }
+            Segment::TextDelete(x) => {
+                let mut x = *x;
+                x.target.len = left;
+                out.segments.push(Segment::TextDelete(x));
+            }
+            other => out.segments.push(other.clone()),
+        }
+        left = 0;
+    }
+    out
+}
+
+impl Doc {
+    /// The log records, in order, read back through the host's store (the records this
+    /// document took: `MPCE-E563` otherwise), with any purge not yet rewritten erased.
+    fn logged(&self, src: &dyn RecordSource) -> R<Vec<Logged>> {
+        self.logged_after(src, ApplyPos::ZERO)
+    }
+
+    /// [`Doc::logged`] for the log records after position `since` only: the first found by
+    /// binary search, none before it read.
+    fn logged_after(&self, src: &dyn RecordSource, since: ApplyPos) -> R<Vec<Logged>> {
+        bench_tag!("Doc::logged_after");
+        if src.len() != self.store.index().len() as u64 {
+            return Err(Refusal::LoadCheck {
+                record: RecordIndex(src.len().min(self.store.index().len() as u64)),
+            });
+        }
+        let pending = self.store.pending().clone();
+        let mut out = Vec::new();
+        for (j, at) in self.store.changes_after(since) {
+            let mut rec = phase!(CsRead, self.store.read(src, j.0 as usize)?);
+            if !pending.is_empty() && !planted!(self, IgnorePendingPurge) {
+                phase!(
+                    CsErase,
+                    crate::store::purge::erase_record(&mut rec, &pending)
+                );
+            }
+            let Some(body) = store::log_body(rec.body) else {
+                return Err(bug("a change position without its log record"));
+            };
+            out.push(Logged {
+                at,
+                roots: body.roots,
+                runs: body.runs,
+            });
+        }
+        Ok(out)
+    }
+
+    /// The position history starts from: the checkpoint's, if the store starts with one.
+    fn history_base(&self) -> ApplyPos {
+        self.store.checkpoint_at().unwrap_or(ApplyPos::ZERO)
+    }
+
+    /// A text layer at the history's base (the checkpoint's state, or empty), for a replay.
+    fn base_scratch(&self, src: &dyn RecordSource) -> R<Doc> {
+        let mut d = self.scratch()?;
+        if let Some((c, own)) = self.base_checkpoint(src)? {
+            d.texts = self.texts_from_checkpoint(&c, own.as_ref())?;
+        }
+        Ok(d)
+    }
+
+    /// An empty text layer on this schema, for a replay.
+    fn scratch(&self) -> R<Doc> {
+        let store = Store::new(
+            self.config.digest_key.clone(),
+            self.config.limits,
+            self.store.epoch(),
+            StoreHeader::new(),
+        )
+        .with_secret(&self.config.digest_key, self.config.store_secret.as_ref());
+        let mut d = Doc::fresh(
+            self.schema.clone(),
+            self.config.clone(),
+            (self.texts.names.to_vec(), self.texts.kinds.to_vec()),
+            store,
+        )?;
+        d.resident = false;
+        // a replay's structured integration asks happened-before of the graph: the copy
+        // asks this document's (which holds every event the replay meets)
+        d.store.graph = self.store.graph.fork();
+        Ok(d)
+    }
+
+    /// Replay the records in order, calling `f` with each record's shape once its position
+    /// passes `since`; `f` returns false to stop.
+    fn replay_shapes(
+        &self,
+        src: &dyn RecordSource,
+        since: ApplyPos,
+        f: &mut dyn FnMut(ChangeShape) -> bool,
+    ) -> R<()> {
+        if since < self.history_base() {
+            return Err(Refusal::HistoryCompacted);
+        }
+        let mut d = self.base_scratch(src)?;
+        for l in self.logged(src)? {
+            let refs: Vec<&EventRun> = l.runs.iter().collect();
+            let t = d.integrate_all(&l.roots, &refs)?;
+            if l.at <= since {
+                continue;
+            }
+            let (applied, deleted) = d.applied_with_deleted(t, &BTreeMap::new())?;
+            let mut ids = Vec::new();
+            for r in &l.runs {
+                let start = EventId {
+                    agent: r.agent,
+                    seq: r.seq,
+                };
+                ids.push(ChangeId {
+                    agent: r.agent,
+                    run: IdRun {
+                        start,
+                        len: r.len().ok_or(bug("run length"))?,
+                    },
+                });
+            }
+            let meta = l.runs.first().map(|r| r.meta.clone()).unwrap_or_default();
+            let shape = ChangeShape {
+                ids,
+                at: l.at,
+                applied,
+                deleted_text: deleted.into_iter().map(Some).collect(),
+                meta: crate::change::ChangeMeta(meta.tags),
+                group: meta.group.map(crate::change::GroupId),
+            };
+            if !f(shape) {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl History for Doc {
+    fn change(&self, id: &ChangeId, store: &dyn RecordSource) -> Result<ChangeShape, Refusal> {
+        self.alive()?;
+        let start = raw(id.run.start);
+        if self.store.graph.compacted(start) {
+            let mut found = None;
+            let mut other = false;
+            self.replay_shapes(store, self.history_base(), &mut |s| {
+                if s.ids.contains(id) {
+                    found = Some(s);
+                    return false;
+                }
+                other |= s.ids.iter().any(|c| {
+                    c.agent == id.agent
+                        && c.run.start.seq.get() < start.seq.saturating_add(id.run.len)
+                        && start.seq < c.run.start.seq.get().saturating_add(c.run.len)
+                });
+                true
+            })?;
+            return match (found, other) {
+                (Some(s), _) => Ok(s),
+                (None, true) => Err(Refusal::UnknownChange),
+                (None, false) => Err(Refusal::HistoryCompacted),
+            };
+        }
+        let e = self
+            .store
+            .graph
+            .entry_of(start)
+            .filter(|e| {
+                e.start == start.seq && e.len == id.run.len && id.agent == id.run.start.agent
+            })
+            .ok_or(Refusal::UnknownChange)?;
+        let at = e.at;
+        if at <= self.history_base() {
+            return Err(Refusal::HistoryCompacted);
+        }
+        let before = self.history_base();
+        let mut found = None;
+        self.replay_shapes(store, before, &mut |s| {
+            if s.at == at {
+                found = Some(s);
+                false
+            } else {
+                true
+            }
+        })?;
+        found.ok_or(bug("a held change's record"))
+    }
+
+    fn change_at(&self, at: u64, store: &dyn RecordSource) -> Result<ChangeShape, Refusal> {
+        self.alive()?;
+        let base = self.history_base();
+        if at <= base.get() {
+            return Err(Refusal::HistoryCompacted);
+        }
+        if at > self.store.graph.applied.get() {
+            return Err(Refusal::UnknownChange);
+        }
+        let mut found = None;
+        self.replay_shapes(store, base, &mut |s| {
+            if s.at.get() == at {
+                found = Some(s);
+                false
+            } else {
+                true
+            }
+        })?;
+        found.ok_or(Refusal::UnknownChange)
+    }
+
+    fn changes_since(
+        &self,
+        since: ApplyPos,
+        max: usize,
+        store: &dyn RecordSource,
+    ) -> Result<Vec<ChangeShape>, Refusal> {
+        self.alive()?;
+        if since > self.store.graph.applied {
+            return Err(Refusal::UnknownVersion);
+        }
+        // from before the cut, refused whatever `max` asks (an empty answer would claim nothing
+        // changed)
+        if since < self.history_base() {
+            return Err(Refusal::HistoryCompacted);
+        }
+        let mut out = Vec::new();
+        if max == 0 {
+            return Ok(out);
+        }
+        self.replay_shapes(store, since, &mut |s| {
+            out.push(s);
+            out.len() < max
+        })?;
+        Ok(out)
+    }
+
+    fn changed_since(
+        &self,
+        root: &str,
+        since: ApplyPos,
+        store: &dyn RecordSource,
+    ) -> Result<Ranges, Refusal> {
+        self.alive()?;
+        span!(CsTotal);
+        let ri = self.texts.index(root).ok_or_else(|| Refusal::NoRoot {
+            root: root.to_owned(),
+        })?;
+        self.texts.get(root)?;
+        let rt = self.texts.roots.get(ri).ok_or(bug("root index"))?;
+        if since > self.store.graph.applied {
+            return Err(Refusal::UnknownVersion);
+        }
+        // what changed between `since` and the cut is gone with it: never a partial answer
+        if since < self.history_base() && !planted!(self, ChangedSinceIgnoresCut) {
+            return Err(Refusal::HistoryCompacted);
+        }
+        let mut ranges: Vec<Range<u64>> = Vec::new();
+        for l in self.logged_after(store, since)? {
+            for run in &l.runs {
+                let mut seq = run.seq.get();
+                for s in &run.segments {
+                    let here = s
+                        .root()
+                        .and_then(|r| l.roots.get(r as usize))
+                        .is_some_and(|n| n == root);
+                    if here {
+                        let mut gone: Vec<(RawId, u64)> = Vec::new();
+                        let ins = phase_guard!(CsInsert);
+                        match s {
+                            Segment::TextInsert(x) => {
+                                for (_, _, live, start, bytes) in
+                                    rt.pieces_of(RawId::new(run.agent.get(), seq), x.len)?
+                                {
+                                    if live {
+                                        ranges.push(start..start + bytes);
+                                    }
+                                }
+                            }
+                            Segment::TextDelete(x) => {
+                                gone.push((raw(x.target.start), x.target.len))
+                            }
+                            Segment::TextPurge(x) => {
+                                gone.extend(x.targets.iter().map(|t| (raw(t.start), t.len)))
+                            }
+                            _ => {}
+                        }
+                        drop(ins);
+                        let _del = phase_guard!(CsDelete);
+                        // a deletion: the live scalars on each side of where it is now
+                        for (id, len) in gone {
+                            let around = rt.around_pieces(id, len)?;
+                            // debug builds: the element reads they stand for
+                            #[cfg(debug_assertions)]
+                            {
+                                let mut want = Vec::new();
+                                for (_, _, live, start, bytes) in rt.pieces_of(id, len)? {
+                                    let (a, b) = if live {
+                                        (start, start + bytes)
+                                    } else {
+                                        (start, start)
+                                    };
+                                    let lo = match rt.live_before(a)? {
+                                        Some(e) => rt.offset_of(e)?.unwrap_or(a),
+                                        None => a,
+                                    };
+                                    let hi = match rt.live_at(b)? {
+                                        Some(e) => {
+                                            b + rt.resolve(e, true)?.map_or(0, |end| end - b)
+                                        }
+                                        None => b,
+                                    };
+                                    want.push((lo, hi));
+                                }
+                                debug_assert_eq!(
+                                    around, want,
+                                    "changed_since: the scalars around a deletion"
+                                );
+                            }
+                            for (lo, hi) in around {
+                                if lo < hi {
+                                    ranges.push(lo..hi);
+                                }
+                            }
+                        }
+                    }
+                    seq += s.len();
+                }
+            }
+        }
+        span!(CsMerge);
+        ranges.sort_by_key(|r| (r.start, r.end));
+        let mut out: Ranges = Vec::new();
+        for r in ranges {
+            let r = (r.start as usize)..(r.end as usize);
+            match out.last_mut() {
+                Some(l) if r.start <= l.end => l.end = l.end.max(r.end),
+                _ => out.push(r),
+            }
+        }
+        Ok(out)
+    }
+
+    fn text_at(
+        &self,
+        root: &str,
+        at: &Version,
+        store: &dyn RecordSource,
+    ) -> Result<String, Refusal> {
+        self.doc_at(root, at, store)?.text(root)
+    }
+}
+
+impl Doc {
+    /// [`History::text_at`]'s route: a scratch document holding exactly the closure of `at`, read
+    /// from the history (the base checkpoint and the logged changes, purged spans removed), never
+    /// from resident state.
+    fn doc_at(&self, root: &str, at: &Version, store: &dyn RecordSource) -> R<Doc> {
+        self.alive()?;
+        self.texts.get(root)?;
+        let ids: Vec<RawId> = at.as_slice().iter().map(|e| raw(*e)).collect();
+        if !ids.iter().all(|i| self.store.graph.has(*i)) {
+            return Err(Refusal::UnknownVersion);
+        }
+        // the version's closure read from the history (history never reads
+        // resident state), not the graph, which may hold only a prefix below S. An agent's
+        // events are causally ordered, so a closure is a per-agent prefix: `hi[a]` is one past
+        // its highest event, raised by the parents of every logged run below it until nothing
+        // moves (each run's parents taken once)
+        let logged = self.logged(store)?;
+        let cp = self.base_checkpoint(store)?;
+        // every change with its parents: the logged ones, and the checkpoint's listed ones
+        let mut by_agent: BTreeMap<u64, Vec<(u64, &[EventId])>> = BTreeMap::new();
+        for l in &logged {
+            for r in &l.runs {
+                by_agent
+                    .entry(r.agent.get())
+                    .or_default()
+                    .push((r.seq.get(), &r.parents));
+            }
+        }
+        for ch in cp.iter().flat_map(|(c, _)| c.changes.iter()) {
+            by_agent
+                .entry(ch.agent.get())
+                .or_default()
+                .push((ch.seq.get(), &ch.parents));
+        }
+        for v in by_agent.values_mut() {
+            v.sort_by_key(|(s, _)| *s);
+        }
+        let mut hi: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut taken: BTreeMap<u64, usize> = BTreeMap::new();
+        let mut work: Vec<RawId> = ids.clone();
+        // a cut's compacted prefixes keep no parents: once the closure holds every maximal event
+        // of their part C (the tops marked so), it holds all of C (C is the closure of those)
+        let mut tops: Vec<(RawId, bool)> = cp
+            .iter()
+            .flat_map(|(c, _)| c.prefixes.iter())
+            .map(|p| {
+                (
+                    RawId::new(p.agent.get(), p.next - 1),
+                    p.top_in_compacted_frontier,
+                )
+            })
+            .collect();
+        // a tiered agent's top is in C, never one of its maximal events
+        tops.extend(
+            cp.iter()
+                .flat_map(|(c, _)| c.floor.agents.iter())
+                .map(|f| (RawId::new(f.agent.get(), f.next - 1), false)),
+        );
+        let mut c_done = tops.is_empty();
+        loop {
+            while let Some(x) = work.pop() {
+                let h = hi.entry(x.agent).or_insert(0);
+                if x.seq < *h {
+                    continue;
+                }
+                *h = x.seq + 1;
+                let h = *h;
+                let runs = by_agent.get(&x.agent).map(Vec::as_slice).unwrap_or(&[]);
+                let t = taken.entry(x.agent).or_insert(0);
+                while let Some((s, ps)) = runs.get(*t) {
+                    if *s >= h {
+                        break;
+                    }
+                    work.extend(ps.iter().map(|p| raw(*p)));
+                    *t += 1;
+                }
+            }
+            if c_done
+                || !tops
+                    .iter()
+                    .filter(|(_, m)| *m)
+                    .all(|(t, _)| hi.get(&t.agent).is_some_and(|h| t.seq < *h))
+            {
+                break;
+            }
+            c_done = true;
+            work.extend(tops.iter().map(|(t, _)| *t));
+        }
+        let in_past = |e: EventId| hi.get(&e.agent.get()).is_some_and(|h| e.seq.get() < *h);
+        // a version from before the cut, or one that lacks part of it, is gone with it: it must
+        // hold every event the checkpoint holds (its prefixes and changes)
+        if let Some((c, _)) = &cp {
+            let lacks = c.prefixes.iter().any(|p| {
+                !in_past(EventId {
+                    agent: p.agent,
+                    seq: Seq::new(p.next - 1),
+                })
+            }) || c.floor.agents.iter().any(|f| {
+                !in_past(EventId {
+                    agent: f.agent,
+                    seq: Seq::new(f.next - 1),
+                })
+            }) || c.changes.iter().any(|ch| {
+                !in_past(EventId {
+                    agent: ch.agent,
+                    seq: Seq::new(ch.seq.get() + ch.len - 1),
+                })
+            });
+            if lacks {
+                return Err(Refusal::HistoryCompacted);
+            }
+        }
+        let mut d = self.base_scratch(store)?;
+        for l in logged {
+            let mut keep = Vec::new();
+            for r in &l.runs {
+                if !in_past(EventId {
+                    agent: r.agent,
+                    seq: r.seq,
+                }) {
+                    continue;
+                }
+                let len = r.len().ok_or(bug("run length"))?;
+                let k = hi
+                    .get(&r.agent.get())
+                    .map_or(0, |h| h.saturating_sub(r.seq.get()))
+                    .min(len);
+                // the version ends inside this change (its own line is causal): its prefix
+                keep.push(if k == len {
+                    r.clone()
+                } else {
+                    truncate_run(r, k)
+                });
+            }
+            let refs: Vec<&EventRun> = keep.iter().collect();
+            d.integrate_all(&l.roots, &refs)?;
+        }
+        Ok(d)
+    }
+}
+
+/// Whether the single-replica writer is planted to leave the default version: never, outside
+/// tests.
+const fn sr_leaves_default() -> bool {
+    false
+}
+
+impl Doc {
+    fn checkpoint_body_at(
+        &self,
+        records: &dyn RecordSource,
+        exact: bool,
+        v: GraphVersion,
+    ) -> R<(Checkpoint, SettledDigests)> {
+        let (owed, read) = self.store.all_owed(records, exact)?;
+        let g = &self.store.graph;
+        if read > 0 {
+            g.deferred_units
+                .add(crate::graph::work::units(read, 0, g.charge_m()));
+        }
+        let body = match self.sr_compacted(records, &owed)? {
+            Some((w, units)) => {
+                g.ckpt_compaction.add(units);
+                w.checkpoint_body_of(&owed, v)?
+            }
+            None => self.checkpoint_body_of(&owed, v)?,
+        };
+        Ok((body, owed))
+    }
+
+    /// Single-replica mode's checkpoint form: the one the plain path with compaction on writes at
+    /// the same S. The live document stays
+    /// C-off per commit, so every checkpoint writer (`cut`, `checkpoint_cut`,
+    /// `checkpoint_parts`, `checkpoint`, through [`Doc::checkpoint_body`]) compacts a working copy:
+    /// a twin (copy-on-write, O(agents + roots)) on which the plain path's own S step runs with
+    /// compaction on, at the head's frontier (at S = the head nothing stays above it, so the plain
+    /// rule fires: `Graph::compaction_fires`).
+    /// `None` outside the mode, and when every change is compacted. A refusal refuses the
+    /// writer; this document is unchanged.
+    /// (Planted, tests only: never compacted, the form before the compacting cut.)
+    ///
+    /// The digests the compaction chains are `owed` ([`Doc::checkpoint_body`]'s, read once from
+    /// `records`), put into the copy before the step, so the step reads no record: a fork's cut
+    /// reads a source its parent may have written past (`exact` false), which a settle from the
+    /// records would refuse.
+    /// Returns the copy and the work units its step spent (the compaction's per-change charge).
+    fn sr_compacted(
+        &self,
+        records: &dyn RecordSource,
+        owed: &SettledDigests,
+    ) -> R<Option<Scratch>> {
+        let g = &self.store.graph;
+        let skip = false;
+        if !self.config.single_replica || skip || g.changes <= g.compacted {
+            return Ok(None);
+        }
+        let head: Vec<RawId> = g.frontier.iter().copied().collect();
+        let s_at_head = g.stable_frontier() == head;
+        let mut w = self.twin();
+        // (an owed one only: `Graph::settle_digest` leaves every other digest as it is)
+        for (&(a, seq), d) in owed {
+            w.store.graph.settle_digest(RawId::new(a, seq), *d);
+        }
+        let units0 = w.store.graph.work_total;
+        let moved = w.advance_stable_with(&head, records, true, false)?;
+        if s_at_head && !moved.is_empty() {
+            return Err(bug("a checkpoint's compaction moved S"));
+        }
+        // S moved on the copy only: its text follows, as the lift's step has it (`Doc::stable_step`)
+        if !moved.is_empty() {
+            w.texts.on_stable_advanced(&moved);
+        }
+        let units = w.store.graph.work_total.saturating_sub(units0);
+        Ok(Some((w, units)))
+    }
+
+    /// `cut`'s own records loaded in single-replica mode, in memory: the state an
+    /// idle adopt installs. It is also the cut's OWN LOAD CHECK,
+    /// in release, before any adoption: a cut whose records don't load, or load with
+    /// S behind the head, is an engine bug (the records were just made), refused typed
+    /// (`Refusal::Invariant`, named), nothing kept.
+    fn fplus_load(&self, cut: &Cut) -> R<Retained> {
+        let recs = cut.records().unwrap_or_default();
+        let loaded = if false {
+            let mut v: Vec<Vec<u8>> = recs.iter().map(|c| c.as_bytes().to_vec()).collect();
+            if let Some(b) = v.get_mut(1).and_then(|r| r.get_mut(20)) {
+                *b ^= 0x01;
+            }
+            Doc::load(
+                self.schema.clone(),
+                self.config.clone(),
+                &store::MemSource(v),
+            )
+        } else {
+            Doc::load(self.schema.clone(), self.config.clone(), &CutRecords(recs))
+        };
+        let (doc, rep) = loaded.map_err(|_| bug("a cut's own records don't load"))?;
+        if rep.stable_record.is_some() {
+            return Err(bug("a cut's own records load with S behind the head"));
+        }
+        Ok(Retained {
+            graph: doc.store.graph,
+            texts: doc.texts,
+        })
+    }
+
+    /// After
+    /// the store adopted `cut`, its compacted state replaces this document's graph and text roots
+    /// when the adopt is IDLE: nothing was taken since the fork (`done.kept_records == 0`), the
+    /// document is still in single-replica mode, and it stands where the fork did. The live-only
+    /// fields are carried over (`Graph::carry_live`, `RootText::carry_live`); the replaced state goes
+    /// into the `Cut`, for the host to drop off the edit path. Otherwise (a forced adopt) nothing
+    /// moves. O(agents + roots). Never refuses: every condition is read before anything moves.
+    fn fplus_swap(&mut self, cut: &mut Cut, done: &CutAdopted) {
+        let Some(held) = cut.compacted.as_ref() else {
+            return;
+        };
+        let busy_plant = false;
+        let idle = done.kept_records == 0 || busy_plant;
+        let at_fork = cut.at == self.store.graph.applied || busy_plant;
+        let mode = self.config.single_replica || false;
+        let roots = held.texts.roots.len() == self.texts.roots.len();
+        if !(idle && mode && roots && at_fork) {
+            if mode && !(idle && at_fork) {
+                self.fplus_forced_load(cut, done);
+            }
+            return;
+        }
+        let Some(st) = cut.compacted.take() else {
+            return;
+        };
+        let Retained {
+            mut graph,
+            mut texts,
+        } = *st;
+        // the live-only fields, the compaction meter included (the cut's units already added)
+        graph.carry_live(&self.store.graph);
+        for (rt, live) in texts.roots.iter_mut().zip(&self.texts.roots) {
+            rt.carry_live(live);
+        }
+        let graph = std::mem::replace(&mut self.store.graph, graph);
+        // test-only bug: the live text roots kept beside the compacted graph
+        let texts = if false {
+            texts
+        } else {
+            std::mem::replace(&mut self.texts, texts)
+        };
+        cut.retired = Some(Box::new(Retained { graph, texts }));
+        self.sr_check_kids_at_rest("the idle adopt's swap");
+    }
+
+    fn fplus_forced_load(&mut self, cut: &mut Cut, done: &CutAdopted) {
+        let recs = cut.records().unwrap_or_default();
+        let src = GenRecords(recs, &done.resealed);
+        let loaded = Doc::load(self.schema.clone(), self.config.clone(), &src);
+        let doc = match loaded {
+            Ok((doc, rep)) if rep.stable_record.is_none() => doc,
+            other => {
+                debug_assert!(
+                    false,
+                    "FORCED-ADOPT: a forced adopt's new generation doesn't load, or lifts S: {:?}",
+                    other.err()
+                );
+                return;
+            }
+        };
+        let mut graph = doc.store.graph;
+        let mut texts = doc.texts;
+        graph.carry_live(&self.store.graph);
+        for (i, rt) in texts.roots.iter_mut().enumerate() {
+            let live = texts.names.get(i).and_then(|n| self.texts.index(n));
+            if let Some(live) = live.and_then(|j| self.texts.roots.get(j)) {
+                rt.carry_live(live);
+            }
+        }
+        let graph = std::mem::replace(&mut self.store.graph, graph);
+        let texts = std::mem::replace(&mut self.texts, texts);
+        cut.retired = Some(Box::new(Retained { graph, texts }));
+        self.sr_check_kids_at_rest("the forced adopt's load");
+    }
+
+    /// Whether the checkpoint writer TIERS agent `a`:
+    /// writes its floor instead of its prefix, so a load (and the idle adopt's swap,
+    /// which is one) keeps only that. 'Nothing can still name its changes', from the code, in
+    /// single-replica mode's compacted form: its line is wholly compacted (no listed change of it,
+    /// and none listed at all), and its top is neither a maximal event of C (S on load, the cursor's
+    /// tops) nor in the frontier (what a local edit names); every sync entry point is `MPCE-E1008`.
+    /// Also a returning agent's floor with no compacted change of its own since (`Prefix::is_floor`),
+    /// in any mode: its floor again, its listed changes after it.
+    /// At the graph section's version 1 (a header without `CHECKPOINT_FLOOR`) there is no floor:
+    /// no agent is tiered, every prefix is written as a prefix.
+    fn tiers(&self, a: u64, log: &crate::graph::store::AgentLog, v: GraphVersion) -> bool {
+        if v == GraphVersion::V1 {
+            return false;
+        }
+        let Some(p) = log.pfx.as_deref() else {
+            return false;
+        };
+        if p.is_floor() {
+            return true;
+        }
+        let g = &self.store.graph;
+        self.config.single_replica
+            && log.entries.is_empty()
+            && !p.c_max
+            && !g
+                .frontier
+                .contains(&RawId::new(a, p.next.saturating_sub(1)))
+    }
+
+    /// The floor a checkpoint holds: the graph's tiered agents and those the writer tiers now
+    /// ([`Doc::tiers`]), in agent order, each its next and its top's lamport.
+    fn ckpt_floor(&self, v: GraphVersion, each: &mut dyn FnMut(CheckpointFloorEntry)) -> R<()> {
+        let g = &self.store.graph;
+        let now = g
+            .agents
+            .iter()
+            .filter(|(a, l)| self.tiers(**a, l, v))
+            .filter_map(|(a, l)| {
+                let p = l.pfx.as_deref()?;
+                Some((
+                    *a,
+                    crate::graph::compact::Floor {
+                        next: p.next,
+                        top_lamport: p.top_lamport,
+                    },
+                ))
+            });
+        let held = g.floor.iter().map(|(a, f)| (*a, *f));
+        // two ascending lists of disjoint agents, merged
+        let mut all: Vec<(u64, crate::graph::compact::Floor)> = now.chain(held).collect();
+        all.sort_unstable_by_key(|x| x.0);
+        for (a, f) in all {
+            each(CheckpointFloorEntry {
+                agent: AgentId::new(a).ok_or(bug("agent"))?,
+                next: f.next,
+                top_lamport: Lamport::new(f.top_lamport),
+            });
+        }
+        if let Some(a) = self.phantom_floor_agent(v) {
+            each(CheckpointFloorEntry {
+                agent: AgentId::new(a).ok_or(bug("agent"))?,
+                next: 1,
+                top_lamport: Lamport::new(0),
+            });
+        }
+        Ok(())
+    }
+
+    /// No agent beyond the graph's in the checkpoint's floor: `None`.
+    fn phantom_floor_agent(&self, _: GraphVersion) -> Option<u64> {
+        None
+    }
+
+    /// The changes the checkpoint's floor holds: the graph's floor's and those of the agents
+    /// the writer tiers now.
+    fn ckpt_floor_changes(&self, v: GraphVersion) -> u64 {
+        let g = &self.store.graph;
+        let now: u64 = g
+            .agents
+            .iter()
+            .filter(|(a, l)| self.tiers(**a, l, v))
+            .map(|(_, l)| l.prefix().changes)
+            .sum();
+        let phantom = u64::from(self.phantom_floor_agent(v).is_some());
+        g.floor_changes.saturating_add(now).saturating_add(phantom)
+    }
+
+    /// Each agent's compacted prefix as a checkpoint holds it, in agent order: the one builder of
+    /// [`Doc::checkpoint_body_of`]'s prefixes and the streamed writer's ([`BodyFeed`]). An agent
+    /// the writer tiers ([`Doc::tiers`]) is in the floor instead ([`Doc::ckpt_floor`]).
+    fn ckpt_prefixes(&self, v: GraphVersion, each: &mut dyn FnMut(CheckpointPrefix)) -> R<()> {
+        let g = &self.store.graph;
+        for (a, log) in g.agents.iter() {
+            let Some(p) = log.pfx.as_deref() else {
+                continue;
+            };
+            if self.tiers(*a, log, v) {
+                continue;
+            }
+            let top = RawId::new(*a, p.next.saturating_sub(1));
+            if false && g.stable.contains(&top) {
+                continue;
+            }
+            each(CheckpointPrefix {
+                agent: AgentId::new(*a).ok_or(bug("agent"))?,
+                next: p.next,
+                changes: if false {
+                    if p.changes < p.next {
+                        p.changes + 1
+                    } else {
+                        p.changes
+                            .saturating_sub(1)
+                            .max(p.recent.len() as u64)
+                            .max(1)
+                    }
+                } else {
+                    p.changes
+                },
+                max_at: p.max_at,
+                recent: p
+                    .recent
+                    .iter()
+                    .map(|(s, l)| (Seq::new(*s), Lamport::new(*l)))
+                    .collect(),
+                structure: p.structure,
+                content: p.content,
+                top_in_compacted_frontier: p.c_max,
+                top_in_frontier: g.frontier.contains(&top),
+            });
+        }
+        Ok(())
+    }
+
+    /// The changes above the prefixes as a checkpoint holds them, in (agent, seq) order, each owed
+    /// content digest from `owed`: the one builder of [`Doc::checkpoint_body_of`]'s changes and the
+    /// streamed writer's ([`BodyFeed`]).
+    fn ckpt_changes(&self, owed: &SettledDigests, each: &mut dyn FnMut(CheckpointChange)) -> R<()> {
+        let g = &self.store.graph;
+        let digest = |a: u64, e: &crate::graph::Entry| -> R<Option<[u8; 32]>> {
+            match e.content {
+                ContentDigest::Known(d) => Ok(Some(d)),
+                ContentDigest::Erased => Ok(None),
+                ContentDigest::Owed => owed
+                    .get(&(a, e.start))
+                    .copied()
+                    .ok_or(bug("an owed digest no record gave")),
+            }
+        };
+        for (a, log) in g.agents.iter() {
+            let agent = AgentId::new(*a).ok_or(bug("agent"))?;
+            for e in log.entries.iter() {
+                each(CheckpointChange {
+                    agent,
+                    seq: Seq::new(e.start),
+                    len: e.len,
+                    lamport: Lamport::new(e.lamport),
+                    parents: e.parents.iter().map(|p| eid(*p)).collect::<R<Vec<_>>>()?,
+                    at: e.at,
+                    content_digest: digest(*a, e)?,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// The checkpoint body of this document's graph and text roots as they stand, each owed
+    /// content digest taken from `owed` ([`Doc::checkpoint_body`]'s).
+    fn checkpoint_body_of(&self, owed: &SettledDigests, v: GraphVersion) -> R<Checkpoint> {
+        self.ckpt_holds_its_version(v)?;
+        let g = &self.store.graph;
+        let mut prefixes = Vec::new();
+        self.ckpt_prefixes(v, &mut |p| prefixes.push(p))?;
+        let mut changes = Vec::new();
+        self.ckpt_changes(owed, &mut |c| changes.push(c))?;
+        let mut roots = Vec::new();
+        for (i, rt) in self.texts.roots.iter().enumerate() {
+            if self.texts.is_text(i) {
+                roots.push(CheckpointRoot {
+                    name: self.texts.name(i)?.to_owned(),
+                    runs: export_root(rt)?,
+                });
+            }
+        }
+        // its text's content bytes; the writer adds its sections' (`with_sections`)
+        let bytes = crate::doc_bytes::text_roots_bytes(&roots);
+        let mut agents = Vec::new();
+        self.ckpt_floor(v, &mut |f| agents.push(f))?;
+        let floor = CheckpointFloor {
+            changes: self.ckpt_floor_changes(v),
+            agents,
+        };
+        // the version is set here, explicitly: never `Checkpoint::new`'s
+        // default, so a single-replica body holds version 3 as `ckpt_version` picked it
+        Ok(Checkpoint::new(g.applied, prefixes, changes, roots, bytes)
+            .with_floor(floor)
+            .with_graph_version(v))
+    }
+
+    /// A checkpoint at the graph section's version 1 holds no floor: a document whose graph holds
+    /// one (a tiered agent, or a returning agent's
+    /// floor) under a header without `CHECKPOINT_FLOOR` is an engine bug, refused typed. A floor is
+    /// only ever loaded from, or cut into, a store whose header carries the bit (a cut's header has
+    /// it, and an adopt installs that header with the cut's graph).
+    fn ckpt_holds_its_version(&self, v: GraphVersion) -> R<()> {
+        let g = &self.store.graph;
+        let floor = g.floor.len() > 0
+            || g.agents
+                .iter()
+                .any(|(_, l)| l.pfx.as_deref().is_some_and(|p| p.is_floor()));
+        if v == GraphVersion::V1 && floor {
+            return Err(bug("a floor under a header without CHECKPOINT_FLOOR"));
+        }
+        Ok(())
+    }
+
+    /// The graph section's version of a checkpoint sealed over [`Doc::ckpt_header`]`(cut)` (THE
+    /// RULE): version 2 (a multi-writer document's per-agent form) or 3 (the single-replica
+    /// compacted form) only under a header carrying `CHECKPOINT_FLOOR` (every cut's; every store
+    /// this build created), version 1 under one without it: a standalone checkpoint (`checkpoint`,
+    /// `checkpoint_parts`) of an older store until its first cut (version 1, not `MPCE-E567`),
+    /// which tiers no author ([`Doc::tiers`]). (Planted, tests only: version 2 whatever the header
+    /// says; the writer's assert, `store::assert_graph_version_rule`, catches it.)
+    fn ckpt_version(&self, cut: bool) -> GraphVersion {
+        if false {
+            return GraphVersion::V2;
+        }
+        if self.ckpt_header(cut).required & crate::codec::format::CHECKPOINT_FLOOR != 0 {
+            // single-replica mode writes its compacted form under tag 0x03 (version 3), a
+            // multi-writer document the per-agent form under 0x02 (tests only:
+            // [`SR_LEAVES_DEFAULT`] plants the writer that leaves version 2, the default, in
+            // single-replica mode; its row catches it)
+            if self.config.single_replica && !sr_leaves_default() {
+                GraphVersion::V3
+            } else {
+                GraphVersion::V2
+            }
+        } else {
+            GraphVersion::V1
+        }
+    }
+
+    /// Record 1 of a text-only document's checkpoint (no structured roots), by the STREAMED writer
+    /// and its verify (the streaming cut): the owed
+    /// digests read from `records` as [`Doc::checkpoint_body`] reads them, single-replica mode's
+    /// working-copy compaction the same, then [`Doc::stream_open`] on the document the body would have
+    /// come from. The open record, what the cut's index needs, and the owed digests.
+    fn checkpoint_streamed(
+        &self,
+        records: &dyn RecordSource,
+        exact: bool,
+        v: GraphVersion,
+    ) -> R<(Canonical, store::CutText, SettledDigests)> {
+        let (owed, read) = self.store.all_owed(records, exact)?;
+        let g = &self.store.graph;
+        if read > 0 {
+            g.deferred_units
+                .add(crate::graph::work::units(read, 0, g.charge_m()));
+        }
+        let (open, text) = match self.sr_compacted(records, &owed)? {
+            Some((w, units)) => {
+                g.ckpt_compaction.add(units);
+                w.stream_open(&owed, v)?
+            }
+            None => self.stream_open(&owed, v)?,
+        };
+        Ok((open, text, owed))
+    }
+
+    /// This document's record 1, streamed from its graph and text roots (each owed digest from
+    /// `owed`) and verified by the full decoder's own walk: a decode refusal is the struct writer's
+    /// decode-back's, typed as it types them (`MPCE-E1010` with the written bytes and the largest
+    /// piece; the rest as `Refusal::Decode`); a count pass the write pass doesn't land on is an
+    /// invariant. Test builds hold every call to the struct writer: the same bytes, or the same
+    /// refusal ([`STREAM_CHECKS`]).
+    fn stream_open(
+        &self,
+        owed: &SettledDigests,
+        v: GraphVersion,
+    ) -> R<(Canonical, store::CutText)> {
+        self.stream_open_verified(owed, v)
+    }
+
+    /// [`Doc::stream_open`]'s record, streamed and verified by the full decoder's own walk.
+    fn stream_open_verified(
+        &self,
+        owed: &SettledDigests,
+        v: GraphVersion,
+    ) -> R<(Canonical, store::CutText)> {
+        use crate::codec::engine_internal::ckpt_write::{checked, record, StreamError};
+        self.ckpt_holds_its_version(v)?;
+        let l = self.config.limits;
+        let part = l
+            .checkpoint_part_bytes
+            .max(min_part_bytes())
+            .min(l.record_bytes);
+        let lp = ckpt_write_limits(&l, part);
+        let epoch = self.store.epoch();
+        let feed = BodyFeed::new(self, owed, v);
+        let streamed = record(&feed, epoch).map_err(|e| match e {
+            StreamError::Feed(r) => r,
+            StreamError::SizePass { .. } => bug("the streamed checkpoint's size pass"),
+        });
+        streamed.and_then(|(bytes, plan)| {
+            let n = bytes.len();
+            let text = store::CutText {
+                at: self.store.graph.applied,
+                root_names: feed.root_names()?,
+                changes: plan.changes(),
+                doc_bytes: plan.doc_bytes,
+            };
+            let open = checked(bytes, &lp, epoch, plan.digest)
+                .map_err(|e| checkpoint_over_limit(e, n, plan.largest_piece, &l))?;
+            Ok((open, text))
+        })
+    }
+
+    /// Record 1 and its parts sealed under this store's key (`MPCE-E566` with no store secret),
+    /// in a stamped-log store over its link in the chain of the store the records open: the cut's
+    /// header is its record 0.
+    fn seal_open(&self, open: Vec<Canonical>, cut: bool) -> R<Vec<Canonical>> {
+        let l = self.config.limits;
+        let header = encode::record(
+            &Record::new(
+                self.store.epoch(),
+                RecordBody::Header(self.ckpt_header(cut)),
+            ),
+            &l,
+        )
+        .map_err(Refusal::Decode)?;
+        #[cfg(debug_assertions)]
+        for o in &open {
+            store::assert_graph_version_rule(self.ckpt_header(cut).required, o.as_bytes());
+        }
+        self.store.seal_records(open, header.as_bytes())
+    }
+
+    /// The structured roots' checkpoint sections, every list and map root in name order,
+    /// or none when every one is empty (a text checkpoint keeps its bytes). `E192` while
+    /// structured checkpoints are off ([`structured_checkpoints`]).
+    fn struct_sections(&self) -> R<Vec<crate::codec::engine_internal::ckpt::RootSection>> {
+        if self.structs.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !structured_checkpoints() {
+            return self.no_structured_state().map(|_| Vec::new());
+        }
+        sections_of(&self.structs, &self.texts)
+    }
+
+    /// A cut's header: this store's, with the required bit exactly when the cut holds list or map
+    /// sections, and always `CHECKPOINT_FLOOR` (its checkpoint is the graph
+    /// section's version 2, which a reader of version 1 alone refuses at record 0, `MPCE-E560`).
+    fn cut_header(&self) -> StoreHeader {
+        self.ckpt_header(true)
+    }
+
+    /// The header a checkpoint's records are sealed over (their MAC covers its link): a cut's
+    /// ([`Doc::cut_header`], `cut`: with `CHECKPOINT_FLOOR`), or for `checkpoint` and
+    /// `checkpoint_parts` the store's own header, the one
+    /// [`Engine::checkpoint_header`] writes: for a store this build created it has the bit
+    /// already, so `checkpoint_parts` is the cut without its header; an older store's lacks it
+    /// until its first cut (a version 1 reader then refuses record 1 at its section tag). Either
+    /// carries the cut generation's tag (END THE REUSE), except uncut in the exempt state
+    /// ([`Store::ckpt_is_own_record1`]), where it is this store's record 0 as it is.
+    fn ckpt_header(&self, cut: bool) -> StoreHeader {
+        let bit = crate::codec::engine_internal::ckpt::CHECKPOINT_LIST_MAP;
+        let h = self.store.header().clone();
+        let required = if self.structs.is_empty() {
+            h.required & !bit
+        } else {
+            h.required | bit
+        };
+        // every cut's checkpoint is the graph section's version 2
+        let floor = if cut {
+            crate::codec::format::CHECKPOINT_FLOOR
+        } else {
+            0
+        };
+        let h = h.with_required(required | floor);
+        if !cut && self.store.ckpt_is_own_record1() {
+            return h;
+        }
+        // END THE REUSE: the cut generation's tag over this
+        // store's record 0 and the checkpoint's position, cut or not, so no record this store
+        // sealed verifies in the store the checkpoint opens
+        self.store.with_gen_tag(h, self.store.graph.applied.get())
+    }
+
+    /// The checkpoint's records (record 1, then its parts): a text-only document's records come
+    /// from the streamed writer, otherwise from [`Doc::checkpoint_records_with`], cut greedily at the
+    /// configured part size, within [`min_part_bytes`] and `record_bytes`.
+    fn checkpoint_records(&self, records: &dyn RecordSource, cut: bool) -> R<Vec<Canonical>> {
+        // a text-only document: the streamed writer (the streaming cut); structured roots take
+        // the struct writer whole (its scope)
+        let v = self.ckpt_version(cut);
+        if self.structs.is_empty() {
+            let (open, _, _) = self.checkpoint_streamed(records, true, v)?;
+            return self.seal_open(vec![open], cut);
+        }
+        let (text, roots) = self.with_sections(self.checkpoint_body_at(records, true, v)?.0)?;
+        self.checkpoint_records_with(text, roots, cut)
+    }
+
+    fn with_sections(
+        &self,
+        mut text: Checkpoint,
+    ) -> R<(
+        Checkpoint,
+        Vec<crate::codec::engine_internal::ckpt::RootSection>,
+    )> {
+        let roots = self.struct_sections()?;
+        text.doc_bytes = crate::doc_bytes::text_checkpoint_bytes(&text)
+            .saturating_add(crate::doc_bytes::sections_bytes(&roots));
+        Ok((text, roots))
+    }
+
+    /// Record 1 and its parts for text part `text` (its `doc_bytes` set) and sections `roots`.
+    fn checkpoint_records_with(
+        &self,
+        text: Checkpoint,
+        roots: Vec<crate::codec::engine_internal::ckpt::RootSection>,
+        cut: bool,
+    ) -> R<Vec<Canonical>> {
+        let l = self.config.limits;
+        let part = l
+            .checkpoint_part_bytes
+            .max(min_part_bytes())
+            .min(l.record_bytes);
+        // over a limit in force, typed
+        let piece = largest_piece(&text);
+        let lp = ckpt_write_limits(&l, part);
+        let epoch = self.store.epoch();
+        use crate::codec::engine_internal::ckpt::checkpoint_records_sized;
+        let open = checkpoint_records_sized(text, roots, epoch, &lp, self.ckpt_version(cut));
+        let open = open.map_err(|(e, bytes)| checkpoint_over_limit(e, bytes, piece, &l))?;
+        // sealed, one MAC per record, under this store's key
+        self.seal_open(open, cut)
+    }
+
+    /// The structured roots a checkpoint's records describe (record 1 `first` with its epoch,
+    /// then its parts with their byte lengths and epochs), and its text part:
+    /// the framing checked, never recomputed ([`check_framing`]); every section imported
+    /// and checked against the graph; the imported state, written back, must be the joined
+    /// sections exactly.
+    fn structs_from_checkpoint(
+        &self,
+        first: RecordBody,
+        epoch: crate::codec::id::Epoch,
+        parts: Vec<(RecordBody, usize, crate::codec::id::Epoch)>,
+    ) -> R<(Checkpoint, Structs)> {
+        let bad = || Refusal::LoadCheck {
+            record: RecordIndex(1),
+        };
+        let (text, sections) = check_framing(first, epoch, parts, &self.config.limits)?;
+        if !sections.is_empty() && !structured_checkpoints() {
+            return Err(bad());
+        }
+        let g = &self.store.graph;
+        let mut structs = Structs::new(&self.texts.kinds);
+        for sec in &sections {
+            let i = self.texts.index(&sec.name).ok_or_else(bad)?;
+            let r = match (&sec.body, self.texts.kinds.get(i)) {
+                (
+                    crate::codec::engine_internal::ckpt::SectionBody::List(l),
+                    Some(RootKind::MovableList),
+                ) => {
+                    let root = crate::lists::ListRoot::import(l, g)?;
+                    crate::lists::SRoot::List(Arc::new(root))
+                }
+                (crate::codec::engine_internal::ckpt::SectionBody::Map(m), Some(RootKind::Map)) => {
+                    crate::lists::SRoot::Map(Arc::new(crate::lists::MapRoot::import(m, g)?))
+                }
+                // a section of another kind than its root's: E192 at the section, E563 here
+                _ => return Err(bad()),
+            };
+            structs.roots.insert(i, r);
+        }
+        // written back, it must be the checkpoint's sections exactly: every root
+        // there, none twice, in the canonical form this engine writes (none when all are empty)
+        let back = if structs.is_empty() {
+            Vec::new()
+        } else {
+            sections_of(&structs, &self.texts)?
+        };
+        if back != sections {
+            return Err(bad());
+        }
+        Ok((text, structs))
+    }
+
+    /// `fork` at an older version of a document whose structured roots hold anything is still
+    /// `MPCE-E192` (its closure replay of structured state isn't built), never a fork that
+    /// loses them; checkpoints have their own switch ([`structured_checkpoints`]).
+    fn no_structured_state(&self) -> R<()> {
+        if self.structs.is_empty() {
+            return Ok(());
+        }
+        let i = self.structs.roots.keys().next().copied().unwrap_or(0);
+        Err(Refusal::WrongKind {
+            root: self.texts.name(i)?.to_owned(),
+        })
+    }
+}
+
+/// The structured roots' sections, every list and map root in name order.
+fn sections_of(
+    structs: &Structs,
+    texts: &Texts,
+) -> R<Vec<crate::codec::engine_internal::ckpt::RootSection>> {
+    let mut out = Vec::with_capacity(structs.roots.len());
+    for (i, r) in &structs.roots {
+        let body = match r {
+            crate::lists::SRoot::List(l) => {
+                crate::codec::engine_internal::ckpt::SectionBody::List(l.export()?)
+            }
+            crate::lists::SRoot::Map(m) => {
+                crate::codec::engine_internal::ckpt::SectionBody::Map(m.export()?)
+            }
+        };
+        out.push(crate::codec::engine_internal::ckpt::RootSection::new(
+            texts.name(*i)?.to_owned(),
+            body,
+        ));
+    }
+    Ok(out)
+}
+
+/// Whether checkpoints carry list and map roots: on; `E192` is lifted for lists and maps (list
+/// and map roots are not opened in this release: `MPCE-E1003`). Tree roots keep `E192`: this
+/// build has no tree section (kind `0x04` is `E165`) and no
+/// `CHECKPOINT_TREE` bit.
+pub(crate) fn structured_checkpoints() -> bool {
+    true
+}
+
+pub(crate) fn min_part_bytes() -> usize {
+    1 << 20
+}
+
+/// A checkpoint's division into records is framing, checked and never
+/// recomputed. Every failure is `E563` at record 1:
+/// - section `0x04`'s part count and starts match the parts exactly (`join_cut`: the number,
+///   the order, strictly increasing starts each where its part really begins, no empty piece);
+/// - the stored part size is within [[`min_part_bytes`], `record_bytes`], and every part
+///   after record 1 is at most it (record 1 holds the text part, which a purge rewrites);
+/// - every part was written in record 1's epoch.
+///
+/// Returns the text part and the joined sections; the caller checks they re-encode from the
+/// state they build.
+fn check_framing(
+    first: RecordBody,
+    epoch: crate::codec::id::Epoch,
+    parts: Vec<(RecordBody, usize, crate::codec::id::Epoch)>,
+    limits: &crate::codec::Limits,
+) -> R<(
+    Checkpoint,
+    Vec<crate::codec::engine_internal::ckpt::RootSection>,
+)> {
+    let bad = || Refusal::LoadCheck {
+        record: RecordIndex(1),
+    };
+    if let RecordBody::StructuredCheckpoint(c) = &first {
+        if let Some(p) = &c.parts {
+            let pb = usize::try_from(p.part_bytes).map_err(|_| bad())?;
+            if pb < min_part_bytes() || pb > limits.record_bytes {
+                return Err(bad());
+            }
+            if parts.iter().any(|(_, n, e)| *n > pb || *e != epoch) {
+                return Err(bad());
+            }
+        }
+    }
+    let mut ps = Vec::with_capacity(parts.len());
+    for (b, _, _) in parts {
+        match b {
+            RecordBody::CheckpointPart(p) => ps.push(p),
+            _ => return Err(bad()),
+        }
+    }
+    let (text, sections, _layout) =
+        crate::codec::engine_internal::ckpt::join_cut(first, ps).ok_or_else(bad)?;
+    Ok((text, sections))
+}
+
+fn same_bytes(rec: &Record, entry: &[u8]) -> bool {
+    crate::codec::engine_internal::ckpt::same_record_bytes(rec, entry)
+}
+
+/// An order of a root's checkpoint runs in which each comes after the runs holding the
+/// elements it names (its parent, or for an implicit run the element before it, and its right
+/// origin): Kahn's algorithm, smallest first ID first. `None` on a cycle (a broken checkpoint).
+/// A name outside the root is left to the integration's own check.
+fn tree_order(runs: &[&CheckpointRun]) -> Option<Vec<usize>> {
+    let by_first: BTreeMap<RawId, (u64, usize)> = runs
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (raw(r.start), (r.len, i)))
+        .collect();
+    let holder = |e: RawId| -> Option<usize> {
+        let (k, (len, i)) = by_first.range(..=e).next_back()?;
+        (k.agent == e.agent && e.seq < k.seq.saturating_add(*len)).then_some(*i)
+    };
+    let mut deps: Vec<Vec<usize>> = vec![Vec::new(); runs.len()];
+    let mut left: Vec<usize> = vec![0; runs.len()];
+    for (i, r) in runs.iter().enumerate() {
+        let first = raw(r.start);
+        let mut names: Vec<RawId> = Vec::new();
+        match r.place {
+            Some(p) => names.extend(p.parent.map(raw)),
+            None => names.extend(first.seq.checked_sub(1).map(|s| RawId::new(first.agent, s))),
+        }
+        if let RightOrigin::Elem(e) = r.right {
+            names.push(raw(e));
+        }
+        let mut ds: Vec<usize> = names
+            .into_iter()
+            .filter_map(&holder)
+            .filter(|&j| j != i)
+            .collect();
+        ds.sort_unstable();
+        ds.dedup();
+        *left.get_mut(i)? = ds.len();
+        for j in ds {
+            deps.get_mut(j)?.push(i);
+        }
+    }
+    let key = |i: usize| {
+        runs.get(i)
+            .map(|r| (r.start.agent.get(), r.start.seq.get(), i))
+    };
+    let mut ready: BTreeSet<(u64, u64, usize)> = (0..runs.len())
+        .filter(|&i| left.get(i) == Some(&0))
+        .filter_map(key)
+        .collect();
+    let mut out = Vec::with_capacity(runs.len());
+    while let Some((_, _, i)) = ready.pop_first() {
+        out.push(i);
+        for &k in deps.get(i)? {
+            let n = left.get_mut(k)?;
+            *n -= 1;
+            if *n == 0 {
+                ready.insert(key(k)?);
+            }
+        }
+    }
+    (out.len() == runs.len()).then_some(out)
+}
+
+/// The limits a checkpoint writer checks its record under: the stored part size `part`, and the
+/// record measured against `record_bytes`, never `frame_bytes`: records, not frames.
+/// Under a test-only plant (never shipped)
+/// the record is measured against `frame_bytes` instead, the look-alike bug, and
+/// `parts_tests::record_bytes_bounds_records_not_frames` reads red at its checkpoint line.
+pub(crate) fn ckpt_write_limits(l: &Limits, part: usize) -> Limits {
+    let record = if false { l.frame_bytes } else { l.record_bytes };
+    l.with_checkpoint_part_bytes(part).with_record_bytes(record)
+}
+
+/// A root's list as a checkpoint's runs.
+/// `MPCE-E1010`: a checkpoint writer's refusal, typed when it is over a
+/// limit in force: one run's text over `string_bytes_per_op` (`piece`, the largest live run's UTF-8
+/// bytes), or the record over `record_bytes` (`bytes`, as written). Any other is the decode refusal
+/// as it is.
+pub(crate) fn checkpoint_over_limit(
+    e: crate::codec::DecodeRefusal,
+    bytes: usize,
+    piece: usize,
+    l: &Limits,
+) -> Refusal {
+    use crate::refusal::CheckpointLimit;
+    let (spo, rb) = (l.string_bytes_per_op, l.record_bytes);
+    let cause = match e {
+        crate::codec::DecodeRefusal::CountOverBound {
+            bound: "string_bytes_per_op",
+        } if piece > spo => CheckpointLimit::PieceBytes {
+            bytes: piece as u64,
+            limit: spo as u64,
+        },
+        crate::codec::DecodeRefusal::FrameTooLarge if bytes > rb => CheckpointLimit::RecordBytes {
+            bytes: bytes as u64,
+            limit: rb as u64,
+        },
+        e => return Refusal::Decode(e),
+    };
+    Refusal::CheckpointOverLimit { cause }
+}
+
+/// The largest live run's text of checkpoint `c`, in UTF-8 bytes.
+pub(crate) fn largest_piece(c: &Checkpoint) -> usize {
+    let runs = c.roots.iter().flat_map(|r| &r.runs);
+    let texts = runs.filter_map(|r| r.text.as_ref());
+    texts.map(String::len).max().unwrap_or(0)
+}
+
+fn export_root(rt: &RootText) -> R<Vec<CheckpointRun>> {
+    let mut runs = Vec::with_capacity(usize::try_from(rt.runs()).map_err(|_| bug("run count"))?);
+    rt.export_each(|r| {
+        runs.push(export_run(r)?);
+        Ok(())
+    })?;
+    Ok(runs)
+}
+
+pub(crate) struct BodyFeed<'a> {
+    doc: &'a Doc,
+    owed: &'a SettledDigests,
+    /// The graph section's version it writes (THE RULE: [`Doc::ckpt_version`]).
+    v: GraphVersion,
+    /// The text roots' indexes, in name order (the struct body's `roots`).
+    roots: Vec<usize>,
+}
+
+impl<'a> BodyFeed<'a> {
+    pub(crate) fn new(doc: &'a Doc, owed: &'a SettledDigests, v: GraphVersion) -> BodyFeed<'a> {
+        let roots = (0..doc.texts.roots.len())
+            .filter(|&i| doc.texts.is_text(i))
+            .collect();
+        BodyFeed {
+            doc,
+            owed,
+            v,
+            roots,
+        }
+    }
+
+    /// The text roots' names, in the record's order (what a cut's index needs: `store::CutText`).
+    fn root_names(&self) -> R<Vec<String>> {
+        self.roots
+            .iter()
+            .map(|&k| self.doc.texts.name(k).map(str::to_owned))
+            .collect()
+    }
+}
+
+impl crate::codec::engine_internal::ckpt_write::CkptFeed for BodyFeed<'_> {
+    type Error = Refusal;
+
+    fn at(&self) -> ApplyPos {
+        self.doc.store.graph.applied
+    }
+
+    fn prefixes(&self, each: &mut dyn FnMut(&CheckpointPrefix)) -> R<()> {
+        self.doc.ckpt_prefixes(self.v, &mut |p| each(&p))
+    }
+
+    fn floor_changes(&self) -> u64 {
+        self.doc.ckpt_floor_changes(self.v)
+    }
+
+    fn floor(&self, each: &mut dyn FnMut(&CheckpointFloorEntry)) -> R<()> {
+        self.doc.ckpt_floor(self.v, &mut |f| each(&f))
+    }
+
+    fn graph_version(&self) -> GraphVersion {
+        self.v
+    }
+
+    fn changes(&self, each: &mut dyn FnMut(&CheckpointChange)) -> R<()> {
+        self.doc.ckpt_changes(self.owed, &mut |c| each(&c))
+    }
+
+    fn roots(&self) -> usize {
+        self.roots.len()
+    }
+
+    fn root_name(&self, i: usize) -> R<&str> {
+        self.doc
+            .texts
+            .name(*self.roots.get(i).ok_or(bug("a feed's root"))?)
+    }
+
+    fn runs(&self, i: usize, each: &mut dyn FnMut(&CheckpointRun)) -> R<()> {
+        let k = *self.roots.get(i).ok_or(bug("a feed's root"))?;
+        let rt = self.doc.texts.roots.get(k).ok_or(bug("a feed's root"))?;
+        rt.export_each(|r| {
+            each(&export_run(r)?);
+            Ok(())
+        })
+    }
+}
+
+/// One run as a checkpoint holds it.
+fn export_run(r: crate::rope::ExportRun) -> R<CheckpointRun> {
+    Ok(CheckpointRun {
+        start: eid(r.first)?,
+        len: r.len,
+        place: export_place(r.place)?,
+        right: export_right(r.ro)?,
+        prov: export_prov(r.prov, r.col)?,
+        text: r.text,
+        collapsed: r.col & COL != 0,
+        left_child: r.col & COL_LEFT != 0,
+        right_child: r.col & COL_RIGHT != 0,
+    })
+}
+
+/// A run's explicit placement as a checkpoint holds it.
+fn export_place(p: Option<crate::rope::Place>) -> R<Option<Placement>> {
+    match p {
+        Some(p) => Ok(Some(Placement {
+            parent: p.parent.map(eid).transpose()?,
+            side: if p.side == Side::Left {
+                CSide::Left
+            } else {
+                CSide::Right
+            },
+        })),
+        None => Ok(None),
+    }
+}
+
+/// A run's right origin as a checkpoint holds it.
+fn export_right(ro: Option<RawId>) -> R<RightOrigin> {
+    match ro {
+        Some(e) => Ok(RightOrigin::Elem(eid(e)?)),
+        None => Ok(RightOrigin::End),
+    }
+}
+
+/// A run's provenance root (`col`: its flags) as a checkpoint holds it.
+fn export_prov(prov: Option<RawId>, col: u8) -> R<Option<EventId>> {
+    let _ = col;
+    prov.map(eid).transpose()
+}
+
+/// The checkpoint run [`writes_back_with`] is matching: the run, its length and flags so far, the
+/// bytes of its text matched so far.
+type WbUnderWay<'r> = (RunView<'r>, u64, u8, usize);
+
+/// A resident run of a streaming build: its place in the list, the run, and the collapsed run
+/// before it in the list (its index and last element).
+type Resident = (usize, CheckpointRun, Option<(usize, RawId)>);
+
+/// Whether root `rt`, rebuilt by a load, writes back exactly as `runs`, the checkpoint's list:
+/// the runs [`RootText::export_each`] would write, compared as
+/// [`RootText::export_scan`] walks the stored runs, with nothing built. A stored run starting a
+/// checkpoint run is held to the next of `runs` on every field `export_run` writes from its first
+/// piece (start, placement, right origin, provenance, collapsed and left bits, liveness); its text,
+/// and each joined run's, to that run's text from where the last piece ended; at the run's end,
+/// the length and the right bit of the run so far and the whole text consumed; and at the end, the
+/// count. `Err` only where `export_run` would refuse a field.
+fn writes_back(rt: &RootText, runs: &[CheckpointRun]) -> R<bool> {
+    let mut it = runs.iter().map(view_of);
+    writes_back_with(rt, || Ok(it.next()))
+}
+
+/// A checkpoint run viewed as the streaming reader gives one.
+fn view_of(x: &CheckpointRun) -> RunView<'_> {
+    RunView {
+        start: x.start,
+        len: x.len,
+        place: x.place,
+        right: x.right,
+        prov: x.prov,
+        text: x.text.as_deref(),
+        collapsed: x.collapsed,
+        left_child: x.left_child,
+        right_child: x.right_child,
+    }
+}
+
+fn writes_back_with<'r>(
+    rt: &RootText,
+    mut pull: impl FnMut() -> R<Option<RunView<'r>>>,
+) -> R<bool> {
+    // the run being matched, its length and flags so far, the bytes of its text matched so far
+    let mut cur: Option<WbUnderWay<'r>> = None;
+    let ends = |c: &Option<WbUnderWay<'r>>| -> bool {
+        c.as_ref().is_none_or(|(x, len, col, off)| {
+            x.len == *len
+                && x.right_child == (col & COL_RIGHT != 0)
+                && x.text.map_or(0, str::len) == *off
+        })
+    };
+    let mut ok = true;
+    rt.export_scan(|s| {
+        if !ok {
+            return Ok(());
+        }
+        let mut joined = false;
+        if s.joins {
+            if let Some((_, len, col, _)) = cur.as_mut() {
+                *len += s.len;
+                if s.col & COL != 0 {
+                    *col = COL | (*col & COL_LEFT) | (s.col & COL_RIGHT);
+                }
+                joined = true;
+            }
+        }
+        if !joined {
+            if !ends(&cur) {
+                ok = false;
+                return Ok(());
+            }
+            let Some(x) = pull()? else {
+                ok = false;
+                return Ok(());
+            };
+            let (start, place, right, prov) = (
+                eid(s.first)?,
+                export_place(s.place)?,
+                export_right(s.ro)?,
+                export_prov(s.prov, s.col)?,
+            );
+            let left = s.col & COL_LEFT != 0;
+            if x.start != start
+                || x.place != place
+                || x.right != right
+                || x.prov != prov
+                || x.collapsed != (s.col & COL != 0)
+                || x.left_child != left
+                || x.text.is_some() != s.text.is_some()
+            {
+                ok = false;
+                return Ok(());
+            }
+            cur = Some((x, s.len, s.col, 0));
+        }
+        if let (Some(t), Some((x, _, _, off))) = (s.text, cur.as_mut()) {
+            match x.text.and_then(|y| y.get(*off..)) {
+                Some(rest) if rest.starts_with(t) => *off += t.len(),
+                _ => ok = false,
+            }
+        }
+        Ok(())
+    })?;
+    Ok(ok && ends(&cur) && pull()?.is_none())
+}
+
+/// Whether the debug builds' cross-check is skipped ([`set_o3_alone`]); never outside test builds.
+fn o3_alone() -> bool {
+    {
+        false
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum O3Pass {
+    /// J: no two consecutive runs of a root are ones the export would join (the runs are
+    /// maximal), held in the build's own parse.
+    Join,
+    /// P: each resident run's first element follows, in the list, the last element of the run
+    /// before it in the checkpoint.
+    Pred,
+    /// F: each resident run starts its own stored run, whose entry and liveness are the run's.
+    Head,
+}
+
+/// Whether `pass` is skipped (test builds: a test-only bug; otherwise never).
+fn o3_skipped(pass: O3Pass) -> bool {
+    {
+        let _ = pass;
+        false
+    }
+}
+
+/// The skipped passes and (test builds) the bulk build's test-only bug, named, for the
+/// cross-check's message.
+fn o3_plants_named() -> String {
+    let names: Vec<String> = [
+        (O3Pass::Join, "planted-o3-skip-join"),
+        (O3Pass::Pred, "planted-o3-skip-pred"),
+        (O3Pass::Head, "planted-o3-skip-head"),
+    ]
+    .iter()
+    .filter(|(p, _)| o3_skipped(*p))
+    .map(|(_, n)| (*n).to_owned())
+    .collect();
+    names.join(",")
+}
+
+/// Whether any test-only bug a load can meet is on (test builds: the in-stream passes', the bulk build's,
+/// provenance's, the full write-back check's; otherwise never).
+fn test_plant_on() -> bool {
+    {
+        false
+    }
+}
+
+/// Whether the in-stream check decides this load (test builds with the full write-back check set as the
+/// oracle: the full write-back check decides instead, alone).
+fn o3_decides() -> bool {
+    {
+        true
+    }
+}
+
+static WRITEBACK_SAMPLES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WRITEBACK_DISAGREEMENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BUILD_CHECK_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The load checks' meter of this process ([`load_check_meter`]). Any
+/// nonzero `writeback_disagreements` or `build_check_failures` is an engine bug: the load
+/// refused (fail closed), and the host reports it.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LoadCheckMeter {
+    /// Streaming text loads that ran the full write-back check beside the in-stream one
+    /// ([`crate::api::Config::writeback_sample`]). Release builds only: debug builds (debug
+    /// assertions on) cross-check every load, which short-circuits the sample, so this stays at
+    /// 0 there whatever the rate (a zero in a debug build does not mean sampling is off).
+    pub writeback_samples: u64,
+    /// Of those (and, in debug builds, of every streaming load's cross-check), the loads where
+    /// the two disagreed (each refused `MPCE-E563`).
+    pub writeback_disagreements: u64,
+    /// Streaming text loads refused (`MPCE-E563`) because the bulk build's self-check found a
+    /// collapsed run laid out unlike the checkpoint's run (an engine bug, never the data's).
+    pub build_check_failures: u64,
+}
+
+/// The load checks' meter of this process (see [`LoadCheckMeter`]).
+pub fn load_check_meter() -> LoadCheckMeter {
+    use std::sync::atomic::Ordering::Relaxed;
+    LoadCheckMeter {
+        writeback_samples: WRITEBACK_SAMPLES.load(Relaxed),
+        writeback_disagreements: WRITEBACK_DISAGREEMENTS.load(Relaxed),
+        build_check_failures: BUILD_CHECK_FAILURES.load(Relaxed),
+    }
+}
+
+/// Whether this streaming text load is one the sample runs the full write-back check on (`every`:
+/// [`crate::api::Config::writeback_sample`], `0` off). The choice is keyed by the store, never by
+/// the process: the nonce's first 8 bytes (little-endian) plus the
+/// store's record count, mod `every`. So one store at one length is sampled on every load or on
+/// none, and of one store's loads at `every` consecutive lengths exactly one is. The sample is a
+/// check on the engine (the in-stream check against the old one), not a defence against a
+/// hostile store.
+fn writeback_sampled(every: u32, nonce: &[u8; 16], records: u64) -> bool {
+    if every == 0 {
+        return false;
+    }
+    let mut low = [0u8; 8];
+    low.copy_from_slice(&nonce[..8]);
+    let n = u64::from_le_bytes(low).wrapping_add(records);
+    if n.is_multiple_of(u64::from(every)) {
+        writeback_sample_counted();
+        return true;
+    }
+    false
+}
+
+/// A sampled disagreement noted (fail closed follows).
+fn writeback_disagreed() {
+    WRITEBACK_DISAGREEMENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A write-back sample counted (the process's meter; test builds, this thread's too).
+fn writeback_sample_counted() {
+    WRITEBACK_SAMPLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the forced disagreement is armed (test builds; otherwise never).
+fn writeback_disagree_armed() -> bool {
+    {
+        false
+    }
+}
+
+/// The forced disagreement taken, disarmed (one-shot): whether it was armed.
+fn take_writeback_disagree() -> bool {
+    {
+        false
+    }
+}
+
+/// With the forced disagreement armed, this load samples the full write-back check (counted as a sample, as
+/// [`writeback_sampled`] counts one), whatever the rate: reached only when neither the debug
+/// builds' cross-check nor the rate already runs it.
+fn writeback_disagree_samples() -> bool {
+    if writeback_disagree_armed() {
+        writeback_sample_counted();
+        return true;
+    }
+    false
+}
+
+/// A bulk build's self-check failure noted (the load refuses).
+pub(crate) fn build_check_failed() {
+    BUILD_CHECK_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The run before, as pass J holds it: what export's join rule reads of the run so far.
+#[derive(Clone, Copy, Debug)]
+struct JoinPrev {
+    first: RawId,
+    len: u64,
+    prov: Option<RawId>,
+    right: RightOrigin,
+    collapsed: bool,
+    right_child: bool,
+    live: bool,
+}
+
+impl JoinPrev {
+    fn of(run: &RunView<'_>) -> JoinPrev {
+        JoinPrev {
+            first: raw(run.start),
+            len: run.len,
+            prov: run.prov.map(raw),
+            right: run.right,
+            collapsed: run.collapsed,
+            right_child: run.right_child,
+            live: run.text.is_some(),
+        }
+    }
+
+    /// Whether export would join run `y` to this one ([`RootText::export_scan`]'s rule on the
+    /// checkpoint's fields): consecutive IDs, continuing provenance, the same liveness, and a
+    /// collapsed run after a collapsed one ending in a right child below C, or a resident
+    /// implicit continuation after a resident run with the same right origin.
+    fn joins(&self, y: &RunView<'_>) -> bool {
+        let first = raw(y.start);
+        let ids_go_on = self.first.agent == first.agent
+            && self.first.seq.checked_add(self.len) == Some(first.seq);
+        let prov_goes_on = match (self.prov, y.prov.map(raw)) {
+            (None, None) => true,
+            (Some(x), Some(z)) => x.agent == z.agent && x.seq.checked_add(self.len) == Some(z.seq),
+            _ => false,
+        };
+        let rule = if y.collapsed {
+            self.collapsed && self.right_child
+        } else {
+            !self.collapsed && y.place.is_none() && y.right == self.right
+        };
+        ids_go_on && prov_goes_on && rule && self.live == y.text.is_some()
+    }
+}
+
+/// The write-back check of one root: [`writes_back`], or in test builds with the oracle set, the
+/// old way.
+fn root_writes_back(rt: &RootText, runs: &[CheckpointRun]) -> R<bool> {
+    writes_back(rt, runs)
+}
+
+/// Notes root `name`'s in-stream check verdict: the load's first failing pass kept; test builds recording
+/// (the lemma's row) keep each root's.
+fn note_o3_root(name: &str, fail: Option<O3Pass>, first: &mut Option<O3Pass>) {
+    if first.is_none() {
+        *first = fail;
+    }
+    let _ = name;
+}
+
+/// The in-stream check's passes P and F over a root's resident runs (ascending by list index, each with the
+/// collapsed run before it), the root laid out: each one's first element follows the last
+/// element of the run before it in the checkpoint (P), and starts its own stored run whose
+/// entry and liveness are the run's (F). The first pass failing, if any. O(resident × log n).
+fn o3_residents(rt: &RootText, residents: &[Resident]) -> R<Option<O3Pass>> {
+    let mut fail: Option<O3Pass> = None;
+    for (k, (i, run, before)) in residents.iter().enumerate() {
+        let first = raw(run.start);
+        // the last element of the run before it in the checkpoint (`None`: it is first)
+        let want = if *i == 0 {
+            None
+        } else if let Some(p) = k
+            .checked_sub(1)
+            .and_then(|j| residents.get(j))
+            .filter(|p| p.0 + 1 == *i)
+        {
+            Some(RawId::new(
+                raw(p.1.start).agent,
+                raw(p.1.start).seq + p.1.len - 1,
+            ))
+        } else {
+            match before {
+                Some((c, cl)) if c + 1 == *i => Some(*cl),
+                _ => return Ok(Some(O3Pass::Pred)),
+            }
+        };
+        let at = rt.elem_at(first)?;
+        if at.before != want && !o3_skipped(O3Pass::Pred) {
+            fail = fail.or(Some(O3Pass::Pred));
+        }
+        let place = run.place.map(|p| crate::rope::Place {
+            parent: p.parent.map(raw),
+            side: if p.side == CSide::Left {
+                Side::Left
+            } else {
+                Side::Right
+            },
+        });
+        let ro = match run.right {
+            RightOrigin::Elem(e) => Some(raw(e)),
+            RightOrigin::End => None,
+        };
+        let head = at.live == run.text.is_some()
+            && at.own.is_some_and(|e| {
+                e.col & COL == 0 && e.place == place && e.ro == ro && e.prov == run.prov.map(raw)
+            });
+        if !head && !o3_skipped(O3Pass::Head) {
+            fail = fail.or(Some(O3Pass::Head));
+        }
+    }
+    Ok(fail)
+}
+
+/// The full write-back check of a streaming load:
+/// every root's runs pulled again from `entry` and matched against the root as built
+/// ([`writes_back_with`]; test builds with the oracle set: every run built and compared,
+/// [`writes_back_oracle`]). `Ok(false)`: a root doesn't write back.
+fn old_writes_back(
+    texts: &Texts,
+    entry: &[u8],
+    limits: &Limits,
+    head: &CheckpointHead,
+) -> Result<bool, StreamFail> {
+    let bad = || {
+        StreamFail::Check(Refusal::LoadCheck {
+            record: RecordIndex(1),
+        })
+    };
+    let mut cur = open_stream(entry, limits, head)?;
+    while let Some((name, _)) = cur.next_root().map_err(StreamFail::Decode)? {
+        let ri = texts.index(name).ok_or_else(bad)?;
+        let rt = texts.roots.get(ri).ok_or_else(bad)?;
+        let mut refused: Option<DecodeRefusal> = None;
+        let ok = writes_back_with(rt, || match cur.next_run() {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                refused = Some(e);
+                Err(bug("the write-back's parse refused"))
+            }
+        });
+        if let Some(e) = refused {
+            return Err(StreamFail::Decode(e));
+        }
+        if !ok.map_err(StreamFail::Check)? {
+            return Ok(false);
+        }
+    }
+    Ok(cur.finish().map_err(StreamFail::Decode)? == CursorEnd::Plain)
+}
+
+/// What a streaming text build refused with: a check of the build (as
+/// [`Doc::texts_from_checkpoint`]'s), or the cursor's decode refusal of record 1.
+#[derive(Debug)]
+enum StreamFail {
+    /// A check: `LoadCheck` at record 1, `E566`, or an invariant.
+    Check(Refusal),
+    /// The cursor refused the record's bytes.
+    Decode(DecodeRefusal),
+}
+
+/// A cursor over record 1's `entry` (its checksum checked by the replay's read), its graph section
+/// the validated head's (one parse of the streaming build: counted).
+fn open_stream<'a>(
+    entry: &'a [u8],
+    limits: &Limits,
+    head: &CheckpointHead,
+) -> Result<CheckpointCursor<'a>, StreamFail> {
+    bench_count!(LoadCkptParse, 1u64);
+    match CheckpointCursor::open(StreamEntry::after_checksum(Untrusted(entry)), limits) {
+        Ok(Some((cur, graph))) if graph == head.graph => Ok(cur),
+        Ok(_) => Err(StreamFail::Check(Refusal::LoadCheck {
+            record: RecordIndex(1),
+        })),
+        Err(e) => Err(StreamFail::Decode(e)),
+    }
+}
+
+/// Whether no element is in two roots (a load's duplicate check across roots): a merge over
+/// the roots' indexes, each ascending by first ID, every run's end against
+/// the next one's start. O(runs × roots), no extra buffer.
+fn roots_disjoint(roots: &[RootText]) -> bool {
+    let mut its: Vec<_> = roots.iter().map(|r| r.id_runs().peekable()).collect();
+    if its.len() < 2 {
+        return true;
+    }
+    let mut last: Option<(RawId, u64)> = None;
+    loop {
+        let mut best: Option<(usize, RawId)> = None;
+        for (k, it) in its.iter_mut().enumerate() {
+            if let Some((id, _)) = it
+                .peek()
+                .filter(|(id, _)| best.is_none_or(|(_, b)| *id < b))
+            {
+                best = Some((k, *id));
+            }
+        }
+        let Some((k, _)) = best else { return true };
+        let Some((id, len)) = its.get_mut(k).and_then(Iterator::next) else {
+            return true;
+        };
+        if last.is_some_and(|(l, n)| l.agent == id.agent && l.seq.saturating_add(n) > id.seq) {
+            return false;
+        }
+        last = Some((id, len));
+    }
+}
+
+fn note_spill(_: crate::spill::SpillStats) {}
+
+#[inline(always)]
+fn frees_now() -> u64 {
+    0
+}
+
+#[inline(always)]
+fn frees_since(_: usize, _: u64) {}
+
+impl Doc {
+    /// The text roots a checkpoint describes, rebuilt by integrating its runs in a causal
+    /// order (by their first element's lamport) and then checked against the checkpoint's own
+    /// list: so a checkpoint whose list isn't the FugueMax order of its tree is refused, and a
+    /// well-formed one gives exactly the tree it was taken from. Every element must be an
+    /// event of the restored graph, in one root once; every reference an element of its root.
+    /// With a store secret configured, a checkpoint from elsewhere never gets here. A checkpoint
+    /// with no collapsed run is rebuilt and checked whole, so it takes these checks alone with no
+    /// proof (`None`).
+    fn texts_from_checkpoint(&self, c: &Checkpoint, own: Option<&OwnStore>) -> R<Texts> {
+        if own.is_none() && c.roots.iter().any(|r| r.runs.iter().any(|x| x.collapsed)) {
+            return Err(Refusal::StoreSecretMissing);
+        }
+        let mut texts = Texts {
+            names: self.texts.names.clone(),
+            kinds: self.texts.kinds.clone(),
+            roots: self
+                .texts
+                .names
+                .iter()
+                .map(|_| RootText::default())
+                .collect(),
+        };
+        let bad = || Refusal::LoadCheck {
+            record: RecordIndex(1),
+        };
+        let text_names: Vec<&String> = texts
+            .names
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| texts.is_text(*i))
+            .map(|(_, n)| n)
+            .collect();
+        if c.roots.len() != text_names.len()
+            || c.roots
+                .iter()
+                .zip(text_names.iter())
+                .any(|(r, n)| r.name != **n)
+        {
+            return Err(bad());
+        }
+        let g = &self.store.graph;
+        // the checkpoint's own compacted part C (a history replay reads an older checkpoint
+        // than the graph's current C)
+        let mut cs: Vec<(u64, u64)> = c.prefixes.iter().map(|p| (p.agent.get(), p.next)).collect();
+        // and its floor (the tiered agents' lines are wholly in C)
+        cs.extend(c.floor.agents.iter().map(|f| (f.agent.get(), f.next)));
+        cs.sort_unstable();
+        let in_c = |id: RawId| {
+            cs.binary_search_by_key(&id.agent, |x| x.0)
+                .ok()
+                .and_then(|i| cs.get(i))
+                .is_some_and(|x| id.seq < x.1)
+        };
+        // no element twice, in any root: sorted, every run's end against the next one's start (a run
+        // of this list a word or three, against a map's node per run: a load's peak follows runs)
+        {
+            lp_span!(TxSeen);
+            let mut seen: Vec<(u64, u64, u64)> =
+                Vec::with_capacity(c.roots.iter().map(|r| r.runs.len()).sum());
+            for run in c.roots.iter().flat_map(|r| &r.runs) {
+                let first = raw(run.start);
+                seen.push((
+                    first.agent,
+                    first.seq,
+                    first.seq.checked_add(run.len).ok_or_else(bad)?,
+                ));
+            }
+            seen.sort_unstable();
+            if seen
+                .windows(2)
+                .any(|w| matches!(w, [x, y] if x.0 == y.0 && x.2 > y.1))
+            {
+                return Err(bad());
+            }
+            drop(seen);
+        }
+        for root in &c.roots {
+            let ri = texts.index(&root.name).ok_or_else(bad)?;
+            if !texts.is_text(ri) {
+                return Err(bad());
+            }
+            let mut runs: Vec<&CheckpointRun> = Vec::new();
+            let mut collapsed: Vec<&CheckpointRun> = Vec::new();
+            {
+                lp_span!(TxClassify);
+                for run in &root.runs {
+                    let first = raw(run.start);
+                    let last = RawId::new(
+                        first.agent,
+                        first.seq.saturating_add(run.len.saturating_sub(1)),
+                    );
+                    if run.collapsed != in_c(last) || in_c(first) != in_c(last) {
+                        return Err(bad());
+                    }
+                    let end = first.seq.checked_add(run.len).ok_or_else(bad)?;
+                    if end > g.next_seq(first.agent) {
+                        return Err(bad());
+                    }
+                    if run.collapsed {
+                        collapsed.push(run);
+                    } else {
+                        runs.push(run);
+                    }
+                }
+            }
+            lp_count!(CCkptRuns, root.runs.len());
+            lp_count!(CCkptRunsCollapsed, collapsed.len());
+            lp_count!(CCkptRunsResident, runs.len());
+            // integrated in an order where every run comes after the runs holding what
+            // it names (its parent, explicit or implicit, and its right origin): a causal order
+            // of the tree, which the lamports gave before but a compacted prefix no longer keeps.
+            // The tree doesn't depend on which such order (FugueMax), and the write-back below
+            // checks the result is the checkpoint.
+            let order = lp!(TxTreeOrder, tree_order(&runs)).ok_or_else(bad)?;
+            let rt = texts.roots.get_mut(ri).ok_or_else(bad)?;
+            // the collapsed runs first, in list
+            // order as they are (nothing to rebuild below C); then the resident runs are
+            // integrated in a causal order and the list checked against the checkpoint's. A run
+            // whose parent is collapsed (or the root while anything is) may have collapsed
+            // siblings from before C grew past them, which are gone: it goes at its position in
+            // the checkpoint's list. Every other resident run is placed by FugueMax among its
+            // (resident) siblings, so those subtrees keep the tree check.
+            // Laid out in one pass, the
+            // leaves packed and the ID index built once (`bulk_collapsed`); test builds can take the
+            // old way instead, one run at a time and a repack, as its oracle (`rope::set_load_oracle`)
+            if !collapsed.is_empty() {
+                lp_span!(TxCollapsed);
+                let pieces = collapsed.iter().map(|run| {
+                    (
+                        raw(run.start),
+                        run.len,
+                        run.text.as_deref(),
+                        run.prov.map(raw),
+                        COL | if run.left_child { COL_LEFT } else { 0 }
+                            | if run.right_child { COL_RIGHT } else { 0 },
+                    )
+                });
+                {
+                    rt.bulk_collapsed(pieces)?;
+                }
+            }
+            drop(collapsed);
+            // where each resident run sits in the checkpoint's list, and what's been placed before
+            // it: the collapsed runs, ascending, and the resident ones so far
+            let (index, collapsed_at) = lp!(TxIndex, {
+                let index: BTreeMap<RawId, usize> = root
+                    .runs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| !r.collapsed)
+                    .map(|(i, r)| (raw(r.start), i))
+                    .collect();
+                let collapsed_at: Vec<usize> = if runs.is_empty() {
+                    Vec::new()
+                } else {
+                    root.runs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, r)| r.collapsed)
+                        .map(|(i, _)| i)
+                        .collect()
+                };
+                (index, collapsed_at)
+            });
+            let mut present: BTreeSet<usize> = BTreeSet::new();
+            rt.set_collapsed_upto(&cs);
+            {
+                lp_span!(TxResident);
+                for run in order.into_iter().filter_map(|i| runs.get(i).copied()) {
+                    let first = raw(run.start);
+                    let (parent, side) = match run.place {
+                        Some(p) => (
+                            p.parent.map(raw),
+                            if p.side == CSide::Left {
+                                Side::Left
+                            } else {
+                                Side::Right
+                            },
+                        ),
+                        None => (
+                            Some(RawId::new(
+                                first.agent,
+                                first.seq.checked_sub(1).ok_or_else(bad)?,
+                            )),
+                            Side::Right,
+                        ),
+                    };
+                    let ro = match run.right {
+                        RightOrigin::Elem(e) => Some(raw(e)),
+                        RightOrigin::End => None,
+                    };
+                    if parent.is_some_and(|p| !rt.has(p))
+                        || ro.is_some_and(|r| !rt.has(r))
+                        || (side == Side::Left && parent.is_none())
+                    {
+                        return Err(bad());
+                    }
+                    let seg = Seg {
+                        first,
+                        parent,
+                        side,
+                        ro,
+                        pieces: vec![Piece {
+                            len: run.len,
+                            text: run.text.clone(),
+                            prov: run.prov.map(raw),
+                        }],
+                    };
+                    let touches_c = run.place.is_some()
+                        && rt.collapsed_elems() > 0
+                        && parent.is_none_or(|p| rt.is_collapsed(p));
+                    let i = *index.get(&first).ok_or_else(bad)?;
+                    if touches_c {
+                        let after = present
+                            .range(..i)
+                            .next_back()
+                            .copied()
+                            .max(
+                                collapsed_at
+                                    .partition_point(|x| *x < i)
+                                    .checked_sub(1)
+                                    .and_then(|k| collapsed_at.get(k).copied()),
+                            )
+                            .and_then(|j| root.runs.get(j))
+                            .map(|r| RawId::new(raw(r.start).agent, raw(r.start).seq + r.len - 1));
+                        lp_count!(CIntegrateAfter, 1);
+                        lp!(TxIntegrateAfter, rt.integrate_after(&seg, after))?;
+                    } else {
+                        lp_count!(CIntegrate, 1);
+                        phase!(LoadPartialCheck, lp!(TxIntegrate, rt.integrate(&seg))?);
+                    }
+                    present.insert(i);
+                    // an implicit run must be the implicit child it claims to be
+                    if run.place.is_none()
+                        && rt
+                            .ent_of(first)
+                            .is_some_and(|(k, e)| k == first && e.place.is_some())
+                    {
+                        return Err(bad());
+                    }
+                }
+            }
+            if crate::rope::load_oracle() || !runs.is_empty() {
+                lp!(TxRepack, rt.repack())?;
+            }
+        }
+        // the rebuilt tree, written back, must be the checkpoint as given (its list order, its
+        // runs and placements: the canonical form this engine writes)
+        lp_span!(TxWriteback);
+        let write_back = || -> R<()> {
+            for root in &c.roots {
+                let ri = texts.index(&root.name).ok_or_else(bad)?;
+                // run by run, with nothing built (`writes_back`)
+                if !root_writes_back(texts.roots.get(ri).ok_or_else(bad)?, &root.runs)? {
+                    return Err(bad());
+                }
+            }
+            Ok(())
+        };
+        write_back()?;
+        Ok(texts)
+    }
+
+    /// [`Doc::texts_from_checkpoint`] streamed: record 1 validated by the store's pass with no run
+    /// built (`head`), its
+    /// runs read here from `entry` through a [`CheckpointCursor`] and never materialised. Two
+    /// parses of `entry` (the store's validation was the first):
+    ///
+    /// - **the build**: each run classified as there; a collapsed run laid out at once (its text
+    ///   copied into its leaf, nothing else kept: [`crate::rope::CollapsedBuild`]); a resident run
+    ///   owned (O(resident)), with where it sits in the list and the collapsed run before it;
+    /// - **the write-back check**: in-stream, with no third parse and
+    ///   no walk of the stored runs ([`O3Pass`]): J held run by run in the build's parse, P and
+    ///   F per resident run once the root is laid out (O(resident × log n)). The full write-back check
+    ///   ([`writes_back_with`] pulling the runs again) runs only as the test builds' oracle, the
+    ///   debug builds' cross-check and `Config::writeback_sample`'s sample.
+    ///
+    /// The duplicate-element check runs after the build, as merges over sorted IDs: a root's
+    /// collapsed pieces in its index's merge, its resident runs against each other and against the
+    /// pieces before they are integrated, and the roots against each other at the end. Every
+    /// failure is `LoadCheck` at record 1; `E566` stays first. The cursor re-enforces every
+    /// bound (it trusts no earlier pass): its refusal is the record's decode refusal
+    /// ([`StreamFail::Decode`]), which never happens after a passing validation (a debug assertion
+    /// in the replay). Structured checkpoints materialise their runs; the peak bound covers
+    /// text only.
+    fn texts_from_stream(
+        &self,
+        head: &CheckpointHead,
+        entry: &[u8],
+        own: Option<&OwnStore>,
+        records: u64,
+    ) -> Result<Texts, StreamFail> {
+        let bad = || {
+            StreamFail::Check(Refusal::LoadCheck {
+                record: RecordIndex(1),
+            })
+        };
+        // fail closed before anything (texts_from_checkpoint's first check), from validation's counts;
+        // each collapsed run is held to it again below
+        if own.is_none() && head.any_collapsed() {
+            return Err(StreamFail::Check(Refusal::StoreSecretMissing));
+        }
+        let mut texts = Texts {
+            names: self.texts.names.clone(),
+            kinds: self.texts.kinds.clone(),
+            roots: self
+                .texts
+                .names
+                .iter()
+                .map(|_| RootText::default())
+                .collect(),
+        };
+        // the canonical root set (texts_from_checkpoint's roots rule), from the head
+        let text_names: Vec<String> = texts
+            .names
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| texts.is_text(*i))
+            .map(|(_, n)| n.clone())
+            .collect();
+        if head.roots.len() != text_names.len()
+            || head
+                .roots
+                .iter()
+                .zip(text_names.iter())
+                .any(|(r, n)| r.name != *n)
+        {
+            return Err(bad());
+        }
+        let g = &self.store.graph;
+        let mut cs: Vec<(u64, u64)> = head
+            .graph
+            .prefixes
+            .iter()
+            .map(|p| (p.agent.get(), p.next))
+            .collect();
+        // and its floor (the tiered agents' lines are wholly in C)
+        cs.extend(
+            head.graph
+                .floor
+                .agents
+                .iter()
+                .map(|f| (f.agent.get(), f.next)),
+        );
+        cs.sort_unstable();
+        let in_c = |id: RawId| {
+            cs.binary_search_by_key(&id.agent, |x| x.0)
+                .ok()
+                .and_then(|i| cs.get(i))
+                .is_some_and(|x| id.seq < x.1)
+        };
+        let limits = *self.store.limits();
+        // parse 2: the build
+        let mut cur = open_stream(entry, &limits, head)?;
+        let mut text_bytes = 0u64;
+        let mut roots_read = 0usize;
+        let mut spilled = crate::spill::SpillStats::default();
+        // the in-stream write-back check's first failing pass, if any
+        // (refused at the end, where the full write-back check refuses, so every other refusal stays first)
+        let mut o3_fail: Option<O3Pass> = None;
+        while let Some((name, _)) = cur.next_root().map_err(StreamFail::Decode)? {
+            if text_names.get(roots_read).is_none_or(|n| n != name) {
+                return Err(bad());
+            }
+            roots_read += 1;
+            let ri = texts.index(name).ok_or_else(bad)?;
+            if !texts.is_text(ri) {
+                return Err(bad());
+            }
+            let rt = texts.roots.get_mut(ri).ok_or_else(bad)?;
+            let mut build = rt.collapsed_build().map_err(StreamFail::Check)?;
+            // each resident run: its place in the list, the run, and the collapsed run before it
+            // in the list (its index and last element)
+            let mut residents: Vec<Resident> = Vec::new();
+            let mut prev_collapsed: Option<(usize, RawId)> = None;
+            let (mut i, mut ncol) = (0usize, 0usize);
+            // The in-stream check's pass J: the run before, as export's join rule reads it; this root's first failing pass
+            let mut prev: Option<JoinPrev> = None;
+            let mut root_fail: Option<O3Pass> = None;
+            let t_build = frees_now();
+            {
+                lp_span!(TxCollapsed);
+                while let Some(run) = cur.next_run().map_err(StreamFail::Decode)? {
+                    let first = raw(run.start);
+                    let last = RawId::new(
+                        first.agent,
+                        first.seq.saturating_add(run.len.saturating_sub(1)),
+                    );
+                    if run.collapsed != in_c(last) || in_c(first) != in_c(last) {
+                        return Err(bad());
+                    }
+                    let end = first.seq.checked_add(run.len).ok_or_else(bad)?;
+                    if end > g.next_seq(first.agent) {
+                        return Err(bad());
+                    }
+                    text_bytes = text_bytes.saturating_add(run.text.map_or(0, |t| t.len() as u64));
+                    // The in-stream check's pass J: the runs are maximal (export would join none of them)
+                    if o3_decides() {
+                        if root_fail.is_none()
+                            && prev.is_some_and(|p| p.joins(&run))
+                            && !o3_skipped(O3Pass::Join)
+                        {
+                            root_fail = Some(O3Pass::Join);
+                        }
+                        prev = Some(JoinPrev::of(&run));
+                    }
+                    if run.collapsed {
+                        if own.is_none() {
+                            return Err(StreamFail::Check(Refusal::StoreSecretMissing));
+                        }
+                        let col = COL
+                            | if run.left_child { COL_LEFT } else { 0 }
+                            | if run.right_child { COL_RIGHT } else { 0 };
+                        build
+                            .push(rt, first, run.len, run.text, run.prov.map(raw), col)
+                            .map_err(StreamFail::Check)?;
+                        // the build's self-check: a piece laid out unlike its run is
+                        // an engine bug; refused at once and counted
+                        if build.self_check_failed() {
+                            build_check_failed();
+                            return Err(bad());
+                        }
+                        prev_collapsed = Some((i, last));
+                        ncol += 1;
+                    } else {
+                        residents.push((i, run.to_run(), prev_collapsed));
+                    }
+                    i += 1;
+                }
+            }
+            frees_since(2, t_build);
+            lp_count!(CCkptRuns, i);
+            lp_count!(CCkptRunsCollapsed, ncol);
+            lp_count!(CCkptRunsResident, residents.len());
+            let t_merge = frees_now();
+            if ncol > 0 && !crate::rope::load_oracle() {
+                lp_span!(TxIndex);
+                let (ok, st) = build.finish(rt).map_err(StreamFail::Check)?;
+                spilled = spilled.plus(st);
+                // the duplicate check, collapsed pieces: adjacent in the index's merge
+                if !ok {
+                    return Err(bad());
+                }
+            }
+            frees_since(3, t_merge);
+            let t_res = frees_now();
+            rt.set_collapsed_upto(&cs);
+            if residents.is_empty() {
+                if crate::rope::load_oracle() {
+                    lp!(TxRepack, rt.repack()).map_err(StreamFail::Check)?;
+                }
+                note_o3_root(name, root_fail, &mut o3_fail);
+                continue;
+            }
+            // the duplicate check, resident runs: none twice among them (sorted, O(resident)), none
+            // on an element laid out already
+            {
+                lp_span!(TxSeen);
+                let mut ranges: Vec<(RawId, u64)> = residents
+                    .iter()
+                    .map(|(_, r, _)| (raw(r.start), r.len))
+                    .collect();
+                ranges.sort_unstable();
+                if ranges.windows(2).any(|w| matches!(w, [x, y] if x.0.agent == y.0.agent && x.0.seq.saturating_add(x.1) > y.0.seq)) {
+                    return Err(bad());
+                }
+                if ranges.iter().any(|(id, len)| rt.overlaps(*id, *len)) {
+                    return Err(bad());
+                }
+            }
+            let runs: Vec<&CheckpointRun> = residents.iter().map(|(_, r, _)| r).collect();
+            let order = lp!(TxTreeOrder, tree_order(&runs)).ok_or_else(bad)?;
+            // a resident run's list index → its place in `residents` (ascending by list index)
+            let last_of = |j: usize| -> Option<RawId> {
+                let k = residents.binary_search_by_key(&j, |x| x.0).ok()?;
+                let r = &residents.get(k)?.1;
+                Some(RawId::new(raw(r.start).agent, raw(r.start).seq + r.len - 1))
+            };
+            let mut present: BTreeSet<usize> = BTreeSet::new();
+            {
+                lp_span!(TxResident);
+                for k in order {
+                    let Some((i, run, before)) = residents.get(k) else {
+                        return Err(bad());
+                    };
+                    let (i, before) = (*i, *before);
+                    let first = raw(run.start);
+                    let (parent, side) = match run.place {
+                        Some(p) => (
+                            p.parent.map(raw),
+                            if p.side == CSide::Left {
+                                Side::Left
+                            } else {
+                                Side::Right
+                            },
+                        ),
+                        None => (
+                            Some(RawId::new(
+                                first.agent,
+                                first.seq.checked_sub(1).ok_or_else(bad)?,
+                            )),
+                            Side::Right,
+                        ),
+                    };
+                    let ro = match run.right {
+                        RightOrigin::Elem(e) => Some(raw(e)),
+                        RightOrigin::End => None,
+                    };
+                    if parent.is_some_and(|p| !rt.has(p))
+                        || ro.is_some_and(|r| !rt.has(r))
+                        || (side == Side::Left && parent.is_none())
+                    {
+                        return Err(bad());
+                    }
+                    let seg = Seg {
+                        first,
+                        parent,
+                        side,
+                        ro,
+                        pieces: vec![Piece {
+                            len: run.len,
+                            text: run.text.clone(),
+                            prov: run.prov.map(raw),
+                        }],
+                    };
+                    let touches_c = run.place.is_some()
+                        && rt.collapsed_elems() > 0
+                        && parent.is_none_or(|p| rt.is_collapsed(p));
+                    if touches_c {
+                        // what's been placed before it in the list: the resident runs so far and the
+                        // collapsed run before it, whichever is later
+                        let r = present.range(..i).next_back().copied();
+                        let after = match (r, before) {
+                            (Some(j), Some((c, cl))) => {
+                                if j > c {
+                                    last_of(j)
+                                } else {
+                                    Some(cl)
+                                }
+                            }
+                            (Some(j), None) => last_of(j),
+                            (None, Some((_, cl))) => Some(cl),
+                            (None, None) => None,
+                        };
+                        lp_count!(CIntegrateAfter, 1);
+                        lp!(TxIntegrateAfter, rt.integrate_after(&seg, after))
+                            .map_err(StreamFail::Check)?;
+                    } else {
+                        lp_count!(CIntegrate, 1);
+                        phase!(
+                            LoadPartialCheck,
+                            lp!(TxIntegrate, rt.integrate(&seg)).map_err(StreamFail::Check)?
+                        );
+                    }
+                    present.insert(i);
+                    if run.place.is_none()
+                        && rt
+                            .ent_of(first)
+                            .is_some_and(|(k, e)| k == first && e.place.is_some())
+                    {
+                        return Err(bad());
+                    }
+                }
+            }
+            lp!(TxRepack, rt.repack()).map_err(StreamFail::Check)?;
+            // The in-stream check's passes P and F over the resident runs, the root laid out
+            if o3_decides() && root_fail.is_none() {
+                lp_span!(TxWriteback);
+                let r = o3_residents(rt, &residents);
+                root_fail = r.map_err(StreamFail::Check)?;
+            }
+            note_o3_root(name, root_fail, &mut o3_fail);
+            frees_since(4, t_res);
+        }
+        let t_checks = frees_now();
+        if cur.finish().map_err(StreamFail::Decode)? != CursorEnd::Plain
+            || roots_read != text_names.len()
+        {
+            return Err(bad());
+        }
+        // the content bytes, held to the graph section again (validation's check, re-enforced)
+        if text_bytes != head.graph.doc_bytes {
+            return Err(bad());
+        }
+        // the duplicate check across roots: a merge over the roots' sorted indexes
+        {
+            lp_span!(TxSeen);
+            if !roots_disjoint(&texts.roots) {
+                return Err(bad());
+            }
+        }
+        note_spill(spilled);
+        frees_since(5, t_checks);
+        let t_wb = frees_now();
+        // the in-stream check decided each root (passes J, P, F). The full write-back check (parse 3: every
+        // root's runs pulled again and walked) runs only as the test builds' oracle (deciding
+        // alone), as the debug builds' cross-check, and as `Config::writeback_sample`'s sample;
+        // the last two must agree with the in-stream check (a disagreement fails closed)
+        let o3_ok = o3_fail.is_none();
+        if !o3_decides()
+            || (cfg!(debug_assertions) && !o3_alone())
+            || writeback_sampled(
+                self.config.writeback_sample,
+                &self.store.header().nonce,
+                records,
+            )
+            || writeback_disagree_samples()
+        {
+            lp_span!(TxWriteback);
+            let old_ok = old_writes_back(&texts, entry, &limits, head)?;
+            // test-only: the verdict forced, the full write-back check's taken as the
+            // opposite of the in-stream check's (one-shot), so the comparison below disagrees
+            let forced = o3_decides() && take_writeback_disagree();
+            let old_ok = if forced { !o3_ok } else { old_ok };
+            if !o3_decides() {
+                if !old_ok {
+                    return Err(bad());
+                }
+            } else if old_ok != o3_ok {
+                writeback_disagreed();
+                // debug builds panic on a real disagreement; with a test-only bug on (test builds)
+                // or the verdict forced it fails closed, as a release
+                // build would
+                if cfg!(debug_assertions) && !test_plant_on() && !forced {
+                    panic!("the in-stream write-back check disagrees with the full write-back check: in-stream {o3_fail:?}, full check accepts: {old_ok}; plants [{}]", o3_plants_named());
+                }
+                return Err(bad());
+            }
+        }
+        if !o3_ok {
+            return Err(bad());
+        }
+        frees_since(6, t_wb);
+        Ok(texts)
+    }
+
+    /// The checkpoint this document's store starts from, read back (`None`: none).
+    fn base_checkpoint(&self, src: &dyn RecordSource) -> R<Option<(Checkpoint, Option<OwnStore>)>> {
+        if self.store.checkpoint_at().is_none() {
+            return Ok(None);
+        }
+        // its MAC verified under this store's key first (the proof, if a secret is set), then,
+        // as every read, no
+        // purged content: every purge this store knows of is erased from it in memory
+        let (c, own) = self.store.read_checkpoint(src, 1)?;
+        let pending = self.store.pending();
+        if pending.is_empty() || planted!(self, IgnorePendingPurge) {
+            return Ok(Some((c, own)));
+        }
+        let mut rec = Record::new(self.store.epoch(), RecordBody::Checkpoint(c));
+        crate::store::purge::erase_record(&mut rec, pending);
+        match rec.body {
+            RecordBody::Checkpoint(c) => Ok(Some((c, own))),
+            _ => Err(bug("record 1 is the checkpoint")),
+        }
+    }
+}
+
+impl Doc {
+    /// An owed digest from the resident op log, with no store at hand: the same bytes as its
+    /// record (a payload doesn't depend on the body or the provenance). `None`: its content is
+    /// purged there.
+    fn digest_from_op(&self, agent: u64, e: &crate::graph::Entry) -> R<Option<[u8; 32]>> {
+        let op = self
+            .ops
+            .get(&RawId::new(agent, e.start))
+            .ok_or(bug("a resident change"))?;
+        let body = body_of(&self.texts.names, vec![(**op).clone()])?;
+        let run = body.runs.first().ok_or(bug("a change's run"))?;
+        let purged = run.segments.iter().any(|s| matches!(s, Segment::TextInsert(x) if x.content.iter().any(|p| matches!(p, ContentPiece::Purged(_)))));
+        if purged {
+            return Ok(None);
+        }
+        let payload = run_payload(&body, run, &self.config.limits)?;
+        let decoded = crate::graph::DecodedRun {
+            agent,
+            start: e.start,
+            len: e.len,
+            lamport: e.lamport,
+            parents: e.parents.clone(),
+            payload: Some(payload),
+            inserts: false,
+            provenance: false,
+            purged: false,
+            merge: false,
+        };
+        Ok(Some(crate::graph::digest::content_digest_keyed(
+            &self.store.graph.keyed,
+            &decoded,
+        )))
+    }
+
+    /// `fork(None)`: a writable twin at this document's state, **sharing its store** (the same
+    /// records index and graph, copy on write; no store of its own, so no nonce).
+    fn twin(&self) -> Doc {
+        Doc {
+            schema: self.schema.clone(),
+            config: self.config.clone(),
+            texts: self.texts.clone(),
+            structs: self.structs.clone(),
+            store: self.store.fork(),
+            ops: self.ops.clone(),
+            resident: self.resident,
+            live: Arc::new(()),
+            list_walk: crate::lists::PlaceWalk::default(),
+            refusals: self.refusals.clone(),
+            poisoned: None,
+        }
+    }
+
+    /// A fork at the earlier version `v` (`Engine::fork`): a replica holding
+    /// exactly the closure of `v`, **continuing this document's apply positions** (its
+    /// next change takes `applied_through() + 1` here). Its store starts with a checkpoint of
+    /// that state at this document's position; the host writes `header_record()` and
+    /// `checkpoint()` of the fork as its records 0 and 1. The closure's text needs the
+    /// history (deleted content), so this is `MPCE-E263` once the history isn't resident.
+    /// A version that ends inside a change is `MPCE-E260` (a branch keeps whole changes).
+    /// In single-replica mode its S is unset until its first commit or a load in the mode:
+    /// the checkpoint has no compacted prefix (compaction off), so no S.
+    fn fork_at(&self, v: &Version, nonce: [u8; 16]) -> R<Doc> {
+        // No MPCE-E580 check: a fork at `v` writes its own new store (header
+        // and checkpoint), so it reads no host store and takes nothing into this one.
+        if !self.resident {
+            return Err(Refusal::HistoryNotResident);
+        }
+        if self.store.graph.is_compacted() && !false {
+            return Err(Refusal::HistoryCompacted);
+        }
+        self.no_structured_state()?;
+        let ids: Vec<RawId> = v.as_slice().iter().map(|e| raw(*e)).collect();
+        if !ids.iter().all(|i| self.store.graph.has(*i)) {
+            return Err(Refusal::UnknownVersion);
+        }
+        let crossed = match View::of(&self.store.graph).only_in(&ids, &[], &|_, _| false) {
+            Some(Walk::Done { crossed, .. }) => crossed,
+            _ => return Err(bug("closure walk")),
+        };
+        // whole changes only
+        for id in &ids {
+            let e = self
+                .store
+                .graph
+                .entry_of(*id)
+                .ok_or(bug("a held event's change"))?;
+            if id.seq + 1 != e.end() {
+                return Err(Refusal::UnknownVersion);
+            }
+        }
+        let keys: BTreeSet<RawId> = crossed.into_iter().map(|(a, s)| RawId::new(a, s)).collect();
+        // the closure's text: its runs replayed in a causal order (lamport, then ID)
+        let mut d = self.scratch()?;
+        let mut runs: Vec<EventRun> = Vec::new();
+        for k in &keys {
+            runs.push((**self.ops.get(k).ok_or(bug("a resident change"))?).clone());
+        }
+        runs.sort_by_key(|r| (r.lamport, r.agent, r.seq));
+        let names = self.texts.names.to_vec();
+        let refs: Vec<&EventRun> = runs.iter().collect();
+        d.integrate_all(&names, &refs)?;
+        // the closure's graph, at this document's position
+        let g = &self.store.graph;
+        let mut changes = Vec::new();
+        for (a, log) in g.agents.iter() {
+            let agent = AgentId::new(*a).ok_or(bug("agent"))?;
+            for e in log
+                .entries
+                .iter()
+                .filter(|e| keys.contains(&RawId::new(*a, e.start)))
+            {
+                changes.push(CheckpointChange {
+                    agent,
+                    seq: Seq::new(e.start),
+                    len: e.len,
+                    lamport: Lamport::new(e.lamport),
+                    parents: e.parents.iter().map(|p| eid(*p)).collect::<R<Vec<_>>>()?,
+                    at: e.at,
+                    content_digest: match e.content {
+                        ContentDigest::Known(d) => Some(d),
+                        ContentDigest::Erased => None,
+                        // resident (checked above): the op log holds what its record holds
+                        ContentDigest::Owed => self.digest_from_op(*a, e)?,
+                    },
+                });
+            }
+        }
+        let mut roots = Vec::new();
+        for (i, rt) in d.texts.roots.iter().enumerate() {
+            if d.texts.is_text(i) {
+                roots.push(CheckpointRoot {
+                    name: d.texts.name(i)?.to_owned(),
+                    runs: export_root(rt)?,
+                });
+            }
+        }
+        // a fork at an older version holds text only (structured state there is E192)
+        let bytes = crate::doc_bytes::text_roots_bytes(&roots);
+        // single-replica mode writes version 3, a multi-writer document version 2 (its header
+        // carries `CHECKPOINT_FLOOR`, below), set explicitly, never `Checkpoint::new`'s default
+        let v = if self.config.single_replica {
+            GraphVersion::V3
+        } else {
+            GraphVersion::V2
+        };
+        let cp =
+            Checkpoint::new(g.applied, Vec::new(), changes, roots, bytes).with_graph_version(v);
+        let header = self.store.header().clone();
+        let required = header.required | crate::codec::format::CHECKPOINT_FLOOR;
+        let header = header.with_required(required);
+        let header = if header.required & crate::codec::format::FEATURE_REQUIRED_STAMPED_LOG != 0 {
+            header.with_nonce(nonce)
+        } else {
+            header
+        };
+        let new_store = || {
+            Store::new(
+                self.config.digest_key.clone(),
+                self.config.limits,
+                self.store.epoch(),
+                header.clone(),
+            )
+            .with_secret(&self.config.digest_key, self.config.store_secret.as_ref())
+        };
+        let mut store = new_store();
+        // single-replica mode: the fork's LIVE graph is built from `cp` (every change listed, S
+        // unset), and only its STORED record 1 is the S = head form its `checkpoint` writes (a load
+        // in the mode lifts S and re-takes that form; a listed change isn't canonical under 0x03).
+        // The form comes from this fork's own writer, on a scratch store holding `cp`'s graph
+        // (never sealed); record 1 is then taken from `cp` with that form's sealed bytes
+        let live = if self.config.single_replica {
+            store.restore_unsealed(&cp)?;
+            Some(cp)
+        } else {
+            store.take_checkpoint(cp)?;
+            None
+        };
+        let mut ops = OpLog::default();
+        runs.into_iter().for_each(|r| {
+            ops.insert(RawId::new(r.agent.get(), r.seq.get()), Arc::new(r));
+        });
+        let mut f = Doc {
+            schema: self.schema.clone(),
+            config: self.config.clone(),
+            texts: d.texts,
+            structs: d.structs,
+            store,
+            ops,
+            resident: true,
+            live: Arc::new(()),
+            list_walk: crate::lists::PlaceWalk::default(),
+            refusals: self.refusals.clone(),
+            poisoned: None,
+        };
+        if let Some(cp) = live {
+            let (stored, _) = f.checkpoint_body_at(&store::MemSource(Vec::new()), false, v)?;
+            let mut store = new_store();
+            let rec1 = store.take_checkpoint_stored(cp, stored)?;
+            f.store = store;
+            drop(rec1);
+        }
+        Ok(f)
+    }
+}
+
+/// `c` without its change list: the load's text rebuild reads
+/// only the roots and the prefixes (the store's restore took the changes), so the changes and
+/// their parents vectors are freed before it, not held through it.
+fn without_changes(mut c: Checkpoint) -> Checkpoint {
+    c.changes = Vec::new();
+    c
+}

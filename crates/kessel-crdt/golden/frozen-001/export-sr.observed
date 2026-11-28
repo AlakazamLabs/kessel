@@ -1,0 +1,11 @@
+bytes 225
+roots 1
+root 74
+run 2 0 0 parents [] segments 1
+run 3 0 14 parents [2.13] segments 1
+run 4 0 41 parents [3.26] segments 1
+run 2 14 70 parents [4.28] segments 1
+run 3 27 76 parents [2.19] segments 1
+run 4 29 78 parents [3.28] segments 1
+run 2 20 79 parents [4.29] segments 1
+runs 7 segments 7
