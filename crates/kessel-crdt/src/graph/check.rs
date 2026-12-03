@@ -1192,7 +1192,7 @@ impl Graph {
                     );
                     if *o != full {
                         // unstable-verify-shortcuts: the reused order disagreeing with the full
-                        // sort is an engine bug, never an honest input (stale1): it panics
+                        // sort is an engine bug, never an honest input: it panics
                         #[cfg(feature = "unstable-verify-shortcuts")]
                         {
                             let skip = check_skipped!(Step6MapsByRank);
@@ -1751,7 +1751,7 @@ impl Graph {
         if let Some(s) = reused {
             if (d, walk, &debits, d_hat) != (s.d, s.walk, &s.debits, s.d_hat) {
                 // unstable-verify-shortcuts: the reused step-9 result disagreeing with the walk is
-                // an engine bug, never an honest input (stale1): it panics. The plant lives in the
+                // an engine bug, never an honest input: it panics. The plant lives in the
                 // engine (`Step9ReusesStale`), which tells this site through `verify_site`
                 #[cfg(feature = "unstable-verify-shortcuts")]
                 {

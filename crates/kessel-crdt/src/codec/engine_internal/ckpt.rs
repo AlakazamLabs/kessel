@@ -41,8 +41,8 @@ pub const SECTION_VERSION: u64 = 1;
 /// every version; never reused for another meaning. A store carrying its old sections is
 /// refused, typed: structured roots are bit 5's ([`crate::codec::engine_internal::STRUCTURED_ROOTS`]).
 pub const CHECKPOINT_LIST_MAP: u64 = 1 << 0;
-/// Required feature bit 1 (reserved for the tree builder): the checkpoint holds tree sections
-/// (kind `0x04`). Not known to this build. Engine-internal: out of the public API; the format
+/// Required feature bit 1: reserved for other root kinds. Not known to this build, which refuses
+/// a store that sets it at record 0. Engine-internal: out of the public API; the format
 /// reserves it, never for another meaning.
 pub const CHECKPOINT_TREE: u64 = 1 << 1;
 /// Record 1's section of structured roots (`0x10`, under required bit 5,
@@ -1587,7 +1587,7 @@ fn read_section(
     let kat = r.offset();
     let kind = r.u8()?;
     if kind != SECTION_LIST && kind != SECTION_MAP {
-        // text in this frame, trees, and anything else: never skipped
+        // text in this frame, and every other kind: never skipped
         return Err(DecodeRefusal::UnknownField { at: kat });
     }
     let vat = r.offset();

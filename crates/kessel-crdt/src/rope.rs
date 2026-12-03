@@ -635,7 +635,7 @@ impl CollapsedBuild {
                         let same = piece_is_source_slice(w, off, x);
                         #[cfg(debug_assertions)]
                         fb1_bytes_agree(w, off, x, same);
-                        // unstable-verify-shortcuts in a release build: the same byte compare (S12), added beside it
+                        // unstable-verify-shortcuts in a release build: the same byte compare, added beside it
                         #[cfg(all(feature = "unstable-verify-shortcuts", not(debug_assertions)))]
                         if same
                             && off.checked_add(x.len()).and_then(|end| w.get(off..end)) != Some(x)

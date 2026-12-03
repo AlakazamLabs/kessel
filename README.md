@@ -69,8 +69,8 @@ assert_eq!(doc.text("t").expect("the text"), "hello");
 - **Stable refusals.** Every refusal carries a stable code (for example `MPCE-E571`: one prefix
   on every code, then its number) and a help text. A `Refusal` displays as its code and help
   text, and `Refusal::code()` gives the code alone. A failed load returns a `LoadFailure`, whose
-  `refusal` field holds the refusal (the example shows both). `LoadFailure` and `Code` have no
-  `Display` in this release.
+  `refusal` field holds the refusal (the example under Save and load shows both). `LoadFailure`
+  and `Code` have no `Display` in this release.
 - **Erasure.** A purge removes content, not only hides it. Purged content leaves the store in the
   same write as the purge. Copies already sent to peers or exported aren't recalled.
 
@@ -91,8 +91,10 @@ The refusal codes are part of the API.
 - In single-replica mode a checkpoint keeps no per-change history: reads at an earlier version,
   and the history listing, reach back to the most recent checkpoint. Blame is kept.
 - A store is only as trusted as whoever holds its keys (see Keys).
-- In 0.0.1 a store written with the feature on opens in the default build, in single-replica mode,
-  and may load slower.
+- Since 0.0.1, a store written with `unstable-multi-writer` on opens in the default build, in
+  single-replica mode, and may load slower. The other way round is refused: a store whose
+  checkpoint is in the single-replica form 0.0.2 introduced can't be opened with single-replica
+  mode off (`MPCE-E1040`).
 
 ## Save and load
 
@@ -281,9 +283,9 @@ Rust 1.94 or later (`rust-version`). Tested on Linux x86_64.
 
 `cargo test` runs the documentation's examples.
 
-We fuzz the decoder, store load and checkpoint paths against the default build (eight targets),
-and the multi-writer paths with the feature (five more); the fuzz harness isn't published with
-this release.
+We fuzz the default build with nine targets, eight of them the decoder, store load and checkpoint
+paths, and the multi-writer paths with the feature (five more); the fuzz harness isn't published
+with this release.
 
 ## Security
 

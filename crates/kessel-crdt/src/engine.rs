@@ -360,7 +360,7 @@ struct Texts {
 /// The per-agent changes of one S advance: `(agent, old_mark, new_mark)`, ascending by agent, each
 /// with `old_mark < new_mark` (seqs `0 .. mark` are in S; an agent new to S has `old_mark` 0). The
 /// S step reads what moved from its own marks; this diff is the debug builds' cross-check
-/// (and `unstable-verify-shortcuts`' S10 in a release build).
+/// (and, in a release build, `unstable-verify-shortcuts`' check of the same step).
 #[cfg(any(debug_assertions, feature = "unstable-verify-shortcuts"))]
 pub(crate) fn stable_advance_of(
     before: &[(u64, u64)],
@@ -2053,7 +2053,7 @@ fn origin_of(a: Admission) -> OpOrigin {
 
 /// Everything an edit or an apply writes before its commit, held as one value: copy on
 /// write, so staging is O(1) per field and a restore puts back exactly what was there.
-/// **The one list**: a new kind of root (trees, rich text) adds its state here and
+/// **The one list**: a new kind of root adds its state here and
 /// nowhere else, and both `edit_as` and `apply` stage and restore through it.
 struct Staged {
     texts: Texts,
@@ -3747,7 +3747,7 @@ impl Doc {
         let plan = phase!(SsGraph, self.store.graph.plan_stable(ids, compaction)?);
         #[cfg(debug_assertions)]
         let marks_before = self.store.graph.stable_marks();
-        // unstable-verify-shortcuts in a release build: the same check (S10), added beside it
+        // unstable-verify-shortcuts in a release build: the same check, added beside it
         #[cfg(all(feature = "unstable-verify-shortcuts", not(debug_assertions)))]
         let marks_before_v = self.store.graph.stable_marks();
         let mut moved = crate::graph::stable::Moved::new();
@@ -4048,7 +4048,7 @@ impl Doc {
     }
 }
 
-/// unstable-verify-shortcuts in a release build (S14): the element reads `RootText::around_pieces`
+/// unstable-verify-shortcuts in a release build: the element reads `RootText::around_pieces`
 /// stands for, as `changed_since`'s debug builds walk them.
 #[cfg(all(feature = "unstable-verify-shortcuts", not(debug_assertions)))]
 fn around_walked(rt: &RootText, id: RawId, len: u64) -> R<Vec<(u64, u64)>> {
@@ -6393,7 +6393,7 @@ impl Engine for Doc {
                 "the op log's kept heap differs from a walk of its ops"
             );
         }
-        // unstable-verify-shortcuts in a release build: the same walk (S13), added beside it
+        // unstable-verify-shortcuts in a release build: the same walk, added beside it
         #[cfg(all(feature = "unstable-verify-shortcuts", not(debug_assertions)))]
         if self.resident {
             let walked = self.ops.map.heap_bytes() as u64
@@ -7533,11 +7533,13 @@ impl Doc {
         self.store.checkpoint_at().unwrap_or(ApplyPos::ZERO)
     }
 
-    /// A text layer at the history's base (the checkpoint's state, or empty), for a replay.
+    /// A document at the history's base (the checkpoint's state, its text and structured roots,
+    /// or empty), for a replay.
     fn base_scratch(&self, src: &dyn RecordSource) -> R<Doc> {
         let mut d = self.scratch()?;
-        if let Some((c, own)) = self.base_checkpoint(src)? {
-            d.texts = self.texts_from_checkpoint(&c, own.as_ref())?;
+        if let Some(b) = self.base_checkpoint(src)? {
+            d.texts = self.texts_from_checkpoint(&b.text, b.own.as_ref())?;
+            d.structs = b.structs;
         }
         Ok(d)
     }
@@ -7792,7 +7794,7 @@ impl History for Doc {
                                     "changed_since: the scalars around a deletion"
                                 );
                             }
-                            // unstable-verify-shortcuts in a release build: the same reads (S14), added beside it;
+                            // unstable-verify-shortcuts in a release build: the same reads (`around_walked`), added beside it;
                             // a refusal of the walk is a disagreement
                             #[cfg(all(
                                 feature = "unstable-verify-shortcuts",
@@ -7867,7 +7869,7 @@ impl Doc {
                     .push((r.seq.get(), &r.parents));
             }
         }
-        for ch in cp.iter().flat_map(|(c, _)| c.changes.iter()) {
+        for ch in cp.iter().flat_map(|b| b.text.changes.iter()) {
             by_agent
                 .entry(ch.agent.get())
                 .or_default()
@@ -7883,7 +7885,7 @@ impl Doc {
         // of their part C (the tops marked so), it holds all of C (C is the closure of those)
         let mut tops: Vec<(RawId, bool)> = cp
             .iter()
-            .flat_map(|(c, _)| c.prefixes.iter())
+            .flat_map(|b| b.text.prefixes.iter())
             .map(|p| {
                 (
                     RawId::new(p.agent.get(), p.next - 1),
@@ -7894,7 +7896,7 @@ impl Doc {
         // a tiered agent's top: one of C's maximal events when it is at the head (graph section
         // version 4's flag; versions 2 and 3 read it false, their tiered tops never are).
         let planted = false;
-        tops.extend(cp.iter().flat_map(|(c, _)| c.floor.agents.iter()).map(|f| {
+        tops.extend(cp.iter().flat_map(|b| b.text.floor.agents.iter()).map(|f| {
             (
                 RawId::new(f.agent.get(), f.next - 1),
                 f.top_at_head && !planted,
@@ -7933,7 +7935,7 @@ impl Doc {
         let in_past = |e: EventId| hi.get(&e.agent.get()).is_some_and(|h| e.seq.get() < *h);
         // a version from before the cut, or one that lacks part of it, is gone with it: it must
         // hold every event the checkpoint holds (its prefixes and changes)
-        if let Some((c, _)) = &cp {
+        if let Some(HistoryBase { text: c, .. }) = &cp {
             let lacks = c.prefixes.iter().any(|p| {
                 !in_past(EventId {
                     agent: p.agent,
@@ -8661,7 +8663,9 @@ impl Doc {
                 (crate::codec::engine_internal::ckpt::SectionBody::Map(m), Some(RootKind::Map)) => {
                     crate::lists::SRoot::Map(Arc::new(crate::lists::MapRoot::import(m, g)?))
                 }
-                // a section of another kind than its root's: E192 at the section, E563 here
+                // each root kind's section imports here, one arm per kind: the load and every
+                // history base (`Doc::base_checkpoint`) share this import. A section of another
+                // kind than its root's: E192 at the section, E563 here
                 _ => return Err(bad()),
             };
             structs.roots.insert(i, r);
@@ -8716,10 +8720,9 @@ fn sections_of(
     Ok(out)
 }
 
-/// Whether checkpoints carry list and map roots: on; `E192` is lifted for lists and maps. Tree
-/// roots keep `E192`: this
-/// build has no tree section (kind `0x04` is `E165`) and no
-/// `CHECKPOINT_TREE` bit.
+/// Whether checkpoints carry list and map roots: on; `E192` is lifted for lists and maps. Other
+/// root kinds keep `E192`: this build reads list and map sections only, and knows no required
+/// feature bit for another kind.
 pub(crate) fn structured_checkpoints() -> bool {
     true
 }
@@ -10089,7 +10092,7 @@ impl Doc {
         // alone), as the debug builds' cross-check, and as `Config::writeback_sample`'s sample;
         // the last two must agree with the in-stream check (a disagreement fails closed)
         let o3_ok = o3_fail.is_none();
-        // unstable-verify-shortcuts in a release build (S11): whether the full write-back check ran below
+        // unstable-verify-shortcuts in a release build: whether the full write-back check ran below
         #[cfg(all(feature = "unstable-verify-shortcuts", not(debug_assertions)))]
         let mut wb_ran = false;
         if !o3_decides()
@@ -10126,7 +10129,7 @@ impl Doc {
                 return Err(bad());
             }
         }
-        // unstable-verify-shortcuts in a release build: the full write-back check (S11), run when the gate
+        // unstable-verify-shortcuts in a release build: the full write-back check, run when the gate
         // above didn't; it must agree with the in-stream check (its own refusal is a disagreement)
         #[cfg(all(feature = "unstable-verify-shortcuts", not(debug_assertions)))]
         if !wb_ran {
@@ -10145,26 +10148,61 @@ impl Doc {
         Ok(texts)
     }
 
-    /// The checkpoint this document's store starts from, read back (`None`: none).
-    fn base_checkpoint(&self, src: &dyn RecordSource) -> R<Option<(Checkpoint, Option<OwnStore>)>> {
+    /// The checkpoint this document's store starts from, read back (`None`: none): record 1 and
+    /// its parts through the load's import ([`Doc::structs_from_checkpoint`]), one path for every
+    /// root kind; a text checkpoint is one with no sections.
+    fn base_checkpoint(&self, src: &dyn RecordSource) -> R<Option<HistoryBase>> {
         if self.store.checkpoint_at().is_none() {
             return Ok(None);
         }
-        // its MAC verified under this store's key first (the proof, if a secret is set), then,
-        // as every read, no
-        // purged content: every purge this store knows of is erased from it in memory
-        let (c, own) = self.store.read_checkpoint(src, 1)?;
+        // record 1, its MAC verified under this store's key first (the proof, if a secret is
+        // set); then its parts, each read as every history read takes a record
+        let (first, own) = self.store.read_checkpoint(src, 1)?;
+        let mut parts = Vec::new();
+        for k in 2..=self.store.checkpoint_records() {
+            let at = usize::try_from(k).map_err(|_| bug("a checkpoint part's index"))?;
+            let (p, n) = self.store.read_sized(src, at)?;
+            parts.push((p.body, n, p.header.epoch));
+        }
+        let (mut text, structs) =
+            self.structs_from_checkpoint(first.body, first.header.epoch, parts)?;
+        let structs = if false {
+            Structs::new(&self.texts.kinds)
+        } else {
+            structs
+        };
+        // sections below a compacted prefix are read on trust in part, as collapsed text is:
+        // fail closed with no proof, as the load does (`Doc::replay`)
+        if own.is_none()
+            && !structs.is_empty()
+            && (!text.prefixes.is_empty() || !text.floor.agents.is_empty())
+        {
+            return Err(Refusal::StoreSecretMissing);
+        }
+        // as every read, no purged content: every purge this store knows of is erased from the
+        // text part in memory (a purge erases text only)
         let pending = self.store.pending();
-        if pending.is_empty() || planted!(self, IgnorePendingPurge) {
-            return Ok(Some((c, own)));
+        if !pending.is_empty() && !planted!(self, IgnorePendingPurge) {
+            let mut rec = Record::new(self.store.epoch(), RecordBody::Checkpoint(text));
+            crate::store::purge::erase_record(&mut rec, pending);
+            text = match rec.body {
+                RecordBody::Checkpoint(c) => c,
+                _ => return Err(bug("record 1 is the checkpoint")),
+            };
         }
-        let mut rec = Record::new(self.store.epoch(), RecordBody::Checkpoint(c));
-        crate::store::purge::erase_record(&mut rec, pending);
-        match rec.body {
-            RecordBody::Checkpoint(c) => Ok(Some((c, own))),
-            _ => Err(bug("record 1 is the checkpoint")),
-        }
+        Ok(Some(HistoryBase { text, structs, own }))
     }
+}
+
+/// The state a history replay starts from: the store's checkpoint, read back
+/// ([`Doc::base_checkpoint`]).
+struct HistoryBase {
+    /// The text part, every purge this store knows of erased from it.
+    text: Checkpoint,
+    /// The structured roots, each section imported as a load imports it.
+    structs: Structs,
+    /// Record 1's proof under this store's key (`None`: no store secret).
+    own: Option<OwnStore>,
 }
 
 impl Doc {

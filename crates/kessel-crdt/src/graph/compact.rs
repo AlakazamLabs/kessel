@@ -579,6 +579,12 @@ impl Graph {
             // version 4's flags, as a prefix's (below): M puts the top in S and the frontier, F in
             // the frontier
             let top = RawId::new(a, f.next - 1);
+            // F => M: a top in the frontier is one of C's maximal events (no change covers it), so
+            // a checkpoint naming one in the frontier but not maximal contradicts itself (the
+            // writer never writes it): the load check, `MPCE-E563` at record 1, nothing opened
+            if top_in_frontier && !f.c_max() {
+                return None;
+            }
             if f.c_max() {
                 g.stable.insert(top);
                 g.frontier.insert(top);
@@ -623,6 +629,11 @@ impl Graph {
                 .checked_add(p.next - 1 - start)
                 .filter(|l| *l <= super::COUNTER_MAX)?;
             let top = RawId::new(a, p.next - 1);
+            // F => M, as a floor's (above): a prefix top in the frontier not marked C-maximal is
+            // the load check, `MPCE-E563` at record 1, nothing opened
+            if top_in_frontier && !p.c_max {
+                return None;
+            }
             if p.c_max {
                 g.stable.insert(top);
                 g.frontier.insert(top);

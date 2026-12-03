@@ -1,7 +1,7 @@
 [package]
 name = "kessel-crdt"
 edition = "2021"
-version = "0.0.2"
+version = "0.0.3"
 description = "A CRDT engine for shared text, built for untrusted input: bounded, checked decoding and stable refusal codes. One replica per document in this release."
 license = "MIT OR Apache-2.0"
 keywords = ["crdt", "collaboration", "text-editing", "editor"]

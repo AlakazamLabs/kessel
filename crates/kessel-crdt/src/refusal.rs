@@ -22,7 +22,7 @@
 //! | `E560–E599` | store | records, formats, load checks |
 //! | `E660–E699` | erasure | purge |
 //! | `E860–E879` | structured | list and map ops |
-//! | `E880–E899` | structured | reserved: rich text and tree |
+//! | `E880–E899` | structured | reserved for other root kinds |
 //! | `E960–E989` | limits | budgets, caps, purge preconditions (E961: a client's update past the size budget; E963: a client's update past the resident cap, client admission only; E965–E979: the sync block; E980: a local change past a decoder bound; E982: an outbound single frame over `frame_bytes` or the door's causal limits; E983–E985: the version-vector parts and the limits floor; E986: a malformed request of parts; E987: a part size below the largest checkpoint entry; E970: a structured restore's cover, declared with the structured ops) |
 //! | `E1000–` | four digits | new limit and class codes, in blocks the registry records; E1000: a change naming two parents on one agent's line; E1003: a schema with a list or map root, which 0.0.1 doesn't open (not produced since) |
 //! | `E990–E999` | limits | internal: an invariant broke, or a walk passed its proven bound (a bug; nothing applied); E995: a merge run that doesn't fold; E997: a causal-past check over its per-update limits, K, L_T, L_E and P, the limit named |
@@ -801,7 +801,9 @@ pub enum Refusal {
     UnknownChange,
     /// `MPCE-E262`.
     HistoryCompacted,
-    /// `MPCE-E263`: the history isn't resident; use the `_from` form.
+    /// `MPCE-E263`: the history isn't resident in memory. An encode's `_from` form reads the
+    /// host's store instead; a fork at an earlier version has no `_from` form. A snapshot keeps
+    /// no history: its history reads go to the document, with the host's store.
     HistoryNotResident,
     /// `MPCE-E264`: a relayed update whose base lacks part of the stability frontier S. Not a legal
     /// update on any replica, whether it has compacted or not, so an answer never depends on how S got
@@ -1289,7 +1291,7 @@ impl Refusal {
             Refusal::UnknownVersion => Some("Nothing was read or changed: this replica doesn't hold that version or event. Sync it first, or ask a replica that holds it."),
             Refusal::UnknownChange => Some("Nothing was read or changed: this replica doesn't hold that change. Sync it first, or ask with a change it holds."),
             Refusal::HistoryCompacted => Some("Nothing was read or sent: the history before that point was compacted away. Send a state transfer (encode_state) instead of a diff from there."),
-            Refusal::HistoryNotResident => Some("Nothing was read: the history isn't resident in memory. Call the _from form with the host's store."),
+            Refusal::HistoryNotResident => Some("Nothing was read or made: the history isn't resident in memory. An encode has a _from form: call it with the host's store. A fork at an earlier version has none: fork at the current version, or from a document whose history is still resident. A snapshot keeps no history: read it from the document, with the host's store."),
             Refusal::StableRegress => Some("Nothing changed: the stable point was asked to move backwards. Pass a version at or above the current stable point."),
             Refusal::WrongReplica => Some("Nothing was applied: the checked update belongs to another replica. Apply a check's token only on the replica that made it."),
             Refusal::BadOffset { .. } => Some("Nothing changed: an offset is off a scalar boundary or past the end. Fix the call: pass offsets on scalar boundaries within the text."),

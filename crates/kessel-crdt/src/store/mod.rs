@@ -2098,13 +2098,14 @@ impl Store {
     }
 
     /// Checkpoint record `j` read back through the host's store, its MAC verified under this
-    /// store's key (`MPCE-E567` otherwise): the checkpoint, and the proof a trusting load takes.
-    /// With no store secret the MAC can't be checked: the checkpoint, and no proof.
+    /// store's key (`MPCE-E567` otherwise): the record (a text checkpoint, or a structured one
+    /// whose parts follow it), and the proof a trusting load takes. With no store secret the MAC
+    /// can't be checked: the record, and no proof.
     pub(crate) fn read_checkpoint(
         &self,
         src: &dyn RecordSource,
         j: usize,
-    ) -> Result<(crate::codec::Checkpoint, Option<OwnStore>), Refusal> {
+    ) -> Result<(Record, Option<OwnStore>), Refusal> {
         bench_tag!("Store::read_checkpoint");
         let record = RecordIndex(j as u64);
         let rec = lp!(RpCkptDecode, self.read(src, j))?;
@@ -2112,7 +2113,7 @@ impl Store {
         lp_count!(CMacRec1, u8::from(j == 1));
         let proof = lp!(RpCkptMac, self.verify_mac(record, &entry))?;
         match rec.body {
-            RecordBody::Checkpoint(c) => Ok((c, proof)),
+            RecordBody::Checkpoint(_) | RecordBody::StructuredCheckpoint(_) => Ok((rec, proof)),
             _ => Err(Refusal::LoadCheck { record }),
         }
     }

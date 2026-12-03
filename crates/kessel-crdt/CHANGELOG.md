@@ -4,6 +4,32 @@ Every 0.0.x may still break the API; each one lists its API and refusal-code cha
 Stores written by 0.0.1 stay readable by every later 0.0.x. Any change to that is listed under
 Breaking, with how to migrate.
 
+## 0.0.3
+
+### Fixed
+
+- **History reads after a compaction cut no longer refuse a store that has list or map roots.**
+  Before, once a document whose schema has a movable-list or map root was cut, every history
+  read on it (the change listing, one change by its ID or position, text and blame at a
+  version) was refused as `MPCE-E563` `load_check` at record 1, on its text roots too. Each now
+  answers as the same document never cut would. No public API changed.
+- Load now refuses a self-contradicting checkpoint (`MPCE-E563`) where it used to load it and then
+  refuse every cut.
+
+### Changed
+
+- `MPCE-E263`'s next step fits both places that raise it: an encode has a `_from` form to call
+  with the host's store; a fork at an earlier version has none, so fork at the current version
+  or from a document whose history is still resident. It also says that a snapshot keeps no
+  history: read it from the document, with the host's store. Only the text changed.
+- Docs: the README's Limits say that a store written with `unstable-multi-writer` on has opened
+  in the default build since 0.0.1, and that the other way round is refused (`MPCE-E1040`).
+- Docs: the README's Tests section counts nine fuzz targets on the default build, eight of them
+  the decoder, store load and checkpoint paths.
+- Docs: 0.0.2's list of the stores 0.0.1 refuses also names a plain store that 0.0.2 created in
+  single-replica mode, once it holds its first checkpoint.
+- Docs: ten source comments that carried internal labels say what they meant in plain words.
+
 ## 0.0.2
 
 ### Breaking
@@ -25,9 +51,11 @@ Breaking, with how to migrate.
   `EventRun`, `RunMeta`, `Body` and `ProvPiece`. Code that builds them with struct literals or
   matches them exhaustively needs a wildcard arm or the constructor.
 - Stores written by 0.0.2 that 0.0.1 refuses, each typed as `MPCE-E560`: a store cut in
-  single-replica mode (its checkpoint: at record 1) and a store with a list or map root, in one
-  record or in parts (at record 0). Downgrading a cut store isn't possible: once 0.0.2 has cut a
-  single-replica store, only 0.0.2 or later opens it.
+  single-replica mode, and a plain store (text roots only) that 0.0.2 created in single-replica
+  mode, once it holds its first checkpoint, even if it was never cut (both at record 1, the
+  checkpoint); and a store with a list or map root, in one record or in parts (at record 0).
+  Downgrading either single-replica store isn't possible: once 0.0.2 has cut a single-replica
+  store, or written a checkpoint of one it created, only 0.0.2 or later opens it.
 
 ### Changed
 
