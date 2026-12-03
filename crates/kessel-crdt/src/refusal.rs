@@ -191,11 +191,18 @@ pub mod codes {
     // E560–E599: store
     /// A newer store format than this build reads.
     pub const STORE_NEWER: Code = Code("MPCE-E560");
-    /// A record failed its checksum or structure: quarantine.
+    /// A record failed its checksum or structure: quarantine (after a host's crash part-way
+    /// through writing a purge, open the copy of the store from before the purge and run the purge
+    /// again).
     pub const STORE_CORRUPT: Code = Code("MPCE-E561");
-    /// The last record is torn: the prefix before it is valid.
+    /// The last record is incomplete: the records before it are valid. After a host's crash
+    /// part-way through writing a purge, open the copy of the store from before the purge and run
+    /// the purge again (truncating could drop a record written before the purge); after a crash
+    /// while appending that record, truncate the store there; otherwise restore it.
     pub const STORE_TORN: Code = Code("MPCE-E562");
-    /// Records decode but break a load-time invariant: quarantine.
+    /// Records decode but break a load-time invariant. After a host's crash part-way through
+    /// writing a purge, open the copy of the store from before the purge and run the purge again;
+    /// otherwise quarantine.
     pub const LOAD_CHECK: Code = Code("MPCE-E563");
     /// A restored checkpoint change's lamport exceeds every value its parents allow: the readable
     /// parents' lamports + 1 and, for a parent compacted below its prefix's kept changes, the
@@ -290,9 +297,12 @@ pub mod codes {
     /// MAC_j = HMAC(key, record_j ‖ link_{j-1}); a purge re-seals only the records it rewrote),
     /// or a compaction marker's MAC or un-purge list, doesn't verify under the store's key, or the
     /// S record a log record names is missing: an edited, removed or reordered record inside the
-    /// log, or one taken back from before a purge. Nothing is loaded past it. A dropped tail is
-    /// undetectable without an external anchor. Next step: quarantine the store, resync from a
-    /// peer, or check the store secret.
+    /// log, or one taken back from before a purge; or a host's crash part-way through writing a
+    /// purge whose record, rewrites and marker it didn't write as one atomic step. Nothing is loaded
+    /// past it. A dropped tail is undetectable without an external anchor. Next step: if the host
+    /// crashed part-way through writing a purge, open the copy of the store from before the purge
+    /// and run the purge again; otherwise check the store secret, quarantine the store, or resync
+    /// from a peer.
     pub const RECORD_MAC: Code = Code("MPCE-E575");
     /// An S record whose frontier doesn't cover the previous S record's (S went backwards),
     /// under a valid MAC: checked at write and at load; nothing is written or loaded past it.
@@ -1241,7 +1251,7 @@ impl Refusal {
             Refusal::RefNotInPast { .. } => Some("Nothing was applied: the update references an event outside its own past, so it is malformed or forged. Drop it; if a peer keeps sending such updates, close it as hostile and resync from the host."),
             // E1002
             Refusal::CheckpointLamportAboveCeiling { .. } => Some("Nothing was restored: a checkpoint record's lamport is above the ceiling its deep compacted parent allows. Restore the checkpoint record, or restore it from another copy of the document: the host's state, for a replica; for the host's own store, a peer replica, a backup, or another copy the host keeps, in any format."),
-            Refusal::StoreCorrupt { .. } => Some("Nothing was opened past this record: it fails the load's checks. If this host lowered its limits, raise them again; if it releases records, check that it settled their digests first; otherwise restore it from another copy of the document: the host's state, for a replica; for the host's own store, a peer replica, a backup, or another copy the host keeps, in any format."),
+            Refusal::StoreCorrupt { .. } => Some("Nothing was opened past this record: it fails the load's checks. If this host lowered its limits, raise them again; if it releases records, check that it settled their digests first; if the host crashed part-way through writing a purge, open the copy of the store from before the purge and run the purge again; otherwise restore it from another copy of the document: the host's state, for a replica; for the host's own store, a peer replica, a backup, or another copy the host keeps, in any format."),
             Refusal::StoreSecretMissing => {
                 Some("Nothing was created or opened: the store's secret is missing. Restore it from where the store came from; never create a new one for an existing store.")
             }
@@ -1251,7 +1261,7 @@ impl Refusal {
             Refusal::AppendFailsLoadRules { .. } => Some(
                 "Nothing was applied or written: the update passed admission but not the store's own check of the record it makes, an internal-consistency failure (an engine bug), not the sender's budget (that is MPCE-E960, the user-facing refusal). Refuse the update, keep the store, report it; resync the sender from state.",
             ),
-            Refusal::RecordMac { .. } => Some("Nothing was opened past this record: its MAC doesn't verify, a security signal (the record was changed, or the store secret is wrong). Check the store secret; otherwise keep the store aside for inspection, report it, and restore it from another copy of the document: the host's state, for a replica; for the host's own store, a peer replica, a backup, or another copy the host keeps, in any format. Never rebuild or repair over it automatically."),
+            Refusal::RecordMac { .. } => Some("Nothing was opened past this record: its MAC doesn't verify. If the host crashed part-way through writing a purge (a purge's record, rewrites and marker must be written as one atomic step), open the copy of the store from before the purge and run the purge again. Otherwise it is a security signal (the record was changed, or the store secret is wrong): check the store secret; otherwise keep the store aside for inspection, report it, and restore it from another copy of the document: the host's state, for a replica; for the host's own store, a peer replica, a backup, or another copy the host keeps, in any format. Never rebuild or repair over it automatically."),
             Refusal::StableRecordRegressed { .. } => Some("Nothing was opened past this record: the store's S went backwards. Quarantine the store and restore it from another copy of the document: the host's state, for a replica; for the host's own store, a peer replica, a backup, or another copy the host keeps, in any format."),
             Refusal::RecordKindMismatch { .. } => Some("Nothing was opened past this record: the store's records don't match its header. Quarantine it and restore it from another copy of the document: the host's state, for a replica; for the host's own store, a peer replica, a backup, or another copy the host keeps, in any format."),
             Refusal::UnstampedStoreRefused => Some("Nothing was opened: this store was made by a test or pre-release build. Never repair it: recreate it, or restore it from another copy of the document: the host's state, for a replica; for the host's own store, a peer replica, a backup, or another copy the host keeps, in any format."),
@@ -1316,8 +1326,8 @@ impl Refusal {
             Refusal::PurgeUnknown => Some("Nothing was purged: a span names elements this replica doesn't hold. Purge only held elements (sync first)."),
             Refusal::StoreNewer { .. } => Some("Nothing was opened: this store was written by a newer engine version. Open it with that version or newer; don't rebuild it."),
             Refusal::StoreNewerFeatures { .. } => Some("Nothing was opened: this store was written by a newer engine version (it needs feature bits this build lacks, named). Open it with that version or newer; don't rebuild it."),
-            Refusal::StoreTorn { .. } => Some("Nothing past the torn record was opened: the store's last record was cut off mid-write; the records before it are valid. Truncate the store at that record, then sync from the host to get back what it held (a local edit that never reached the host is lost); or restore it from another copy of the document: the host's state, for a replica; for the host's own store, a peer replica, a backup, or another copy the host keeps, in any format."),
-            Refusal::LoadCheck { .. } => Some("Nothing was opened: the records decode but break a load-time invariant. Quarantine the store, report it, and restore it from another copy of the document: the host's state, for a replica; for the host's own store, a peer replica, a backup, or another copy the host keeps, in any format."),
+            Refusal::StoreTorn { .. } => Some("Nothing past the last record was opened: it is incomplete; the records before it are valid. If the host crashed part-way through writing a purge, open the copy of the store from before the purge and run the purge again; truncating here could drop a record written before the purge. If the host crashed while appending this record, truncate the store at that record; a replica then syncs from its host to get back what it held (a local edit that never reached the host is lost). Otherwise (damage, a rewrite in place, or you can't tell), restore it from another copy of the document: the host's state, for a replica; for the host's own store, a peer replica, a backup, or another copy the host keeps, in any format."),
+            Refusal::LoadCheck { .. } => Some("Nothing was opened: the records decode but break a load-time invariant. If the host crashed part-way through writing a purge, open the copy of the store from before the purge and run the purge again. Otherwise quarantine the store, report it, and restore it from another copy of the document: the host's state, for a replica; for the host's own store, a peer replica, a backup, or another copy the host keeps, in any format."),
             Refusal::WrongEngine => Some("Nothing was opened: another engine wrote this store. Open it with the engine that wrote it, or restore it from another copy of the document: the host's state, for a replica; for the host's own store, a peer replica, a backup, or another copy the host keeps, in any format."),
             Refusal::CheckpointIncomplete { .. } => Some("Nothing past the header was opened: a checkpoint's records are incomplete or out of order. Quarantine the store and restore it from another copy of the document: the host's state, for a replica; for the host's own store, a peer replica, a backup, or another copy the host keeps, in any format."),
             Refusal::CheckpointMac { .. } => Some("Nothing was opened past it: a checkpoint's MAC doesn't verify under this store's key, so it was changed or copied in from another store, a security signal. Keep the store aside for inspection, report it, and restore it from another copy of the document: the host's state, for a replica; for the host's own store, a peer replica, a backup, or another copy the host keeps, in any format. Never rebuild or repair over it automatically."),

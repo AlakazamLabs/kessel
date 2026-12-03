@@ -72,7 +72,8 @@ assert_eq!(doc.text("t").expect("the text"), "hello");
   `refusal` field holds the refusal (the example under Save and load shows both). `LoadFailure`
   and `Code` have no `Display` in this release.
 - **Erasure.** A purge removes content, not only hides it. Purged content leaves the store in the
-  same write as the purge. Copies already sent to peers or exported aren't recalled.
+  same write as the purge, which the host applies as one atomic step (see Limits). Copies already
+  sent to peers or exported aren't recalled.
 
 The refusal codes are part of the API.
 
@@ -86,11 +87,26 @@ The refusal codes are part of the API.
 - Between cuts (`Engine::cut`, then `Engine::adopt_cut`) a document's memory rises above the
   budget set in `Limits`. A cut writes the document as a new store without its deleted text, which
   the host swaps in for the old one.
+- A cut's new store must replace the old one as one atomic step: after a crash the store is the
+  old one or the new one, whole. A host on files writes the new store under a new name, fsyncs
+  that file, renames it over the old store, then fsyncs the directory, and at startup removes any
+  leftover new store before it opens the store. Records the document takes after
+  `Engine::adopt_cut` are durable only once that directory fsync returns. A host on a
+  transactional database may write the new store in one transaction instead. While the new store
+  is written, the host needs up to about twice the store's size on disk.
 - In single-replica mode a checkpoint, or a reload of an uncut store, doesn't lower a document's
   memory.
 - In single-replica mode a checkpoint keeps no per-change history: reads at an earlier version,
   and the history listing, reach back to the most recent checkpoint. Blame is kept.
 - A store is only as trusted as whoever holds its keys (see Keys).
+- A purge's rewrites must be applied atomically by the host: `Engine::purge` returns the purge's
+  record, the earlier records it rewrites and a marker, and the store moves from its state before
+  the purge to its state after it as one atomic step. A host on files does it as for a cut (a new
+  store under a new name, renamed over the old one; the same steps and disk need); a host on a
+  transactional database may write them in place, in one transaction. A crash part-way through a
+  non-atomic purge can leave a store that refuses to open (`MPCE-E575`, `MPCE-E561`, `MPCE-E562`
+  or `MPCE-E563`), or may open with the content erased and no purge in its history. Keep the copy
+  from before the purge until it completes: that copy opens, and the purge can be run again on it.
 - Since 0.0.1, a store written with `unstable-multi-writer` on opens in the default build, in
   single-replica mode, and may load slower. The other way round is refused: a store whose
   checkpoint is in the single-replica form 0.0.2 introduced can't be opened with single-replica
@@ -202,7 +218,7 @@ nonces it is refused (`MPCE-E575`).
 - **Checkpoint.** `Engine::checkpoint` writes the document's state as a record, so a load starts
   there instead of at record 0.
 - **Cut.** `Engine::cut` writes the document as a new store without its deleted text, which the
-  host swaps in with `Engine::adopt_cut`.
+  host swaps in with `Engine::adopt_cut`, as one atomic step (see Limits).
 - **Purge.** `Engine::purge` removes content from the store in the same write, not only from
   view.
 

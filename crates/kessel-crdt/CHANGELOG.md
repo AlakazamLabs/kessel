@@ -4,6 +4,34 @@ Every 0.0.x may still break the API; each one lists its API and refusal-code cha
 Stores written by 0.0.1 stay readable by every later 0.0.x. Any change to that is listed under
 Breaking, with how to migrate.
 
+## 0.0.4
+
+Documentation and refusal text only: no API, format or behaviour change.
+
+### Changed
+
+- **Known limit: a purge must be written as one atomic step.** A purge's rewrites must be applied
+  atomically by the host: the store moves from its state before the purge to its state after it
+  (the purge's record, the earlier records it rewrites and its marker) as one atomic step. A host on
+  files does it as for a cut, below; a host on a transactional database may write them in place, in
+  one transaction. A crash part-way through a non-atomic purge can leave a store that refuses to
+  open (`MPCE-E575`, `MPCE-E561`, `MPCE-E562` or `MPCE-E563`), or may open with the content erased
+  and no purge in its history. Keep the copy from before the purge until it completes: that copy
+  opens, and the purge can be run again on it. The README's Limits, the crate docs and
+  `Engine::purge` now say so, and no longer describe an ordered, non-atomic way to write a purge.
+- **A cut's host steps are required.** The store moves to a cut's new store as one atomic step. A
+  host on files writes it under a new name, fsyncs that file, renames it over the old store, then
+  fsyncs the directory: records taken after `Engine::adopt_cut` are durable only once that returns.
+  At startup it removes any leftover new store. A host on a transactional database may do it in one
+  transaction. While the new store is written the host needs up to about twice the store's size on
+  disk. `Engine::adopt_cut`, `Engine::checkpoint_cut` and the README's Limits now say so.
+- `MPCE-E575`'s next step no longer reads a MAC that doesn't verify only as a security signal: if the
+  host crashed part-way through writing a purge, open the copy of the store from before the purge and
+  run the purge again. `MPCE-E561`'s and `MPCE-E563`'s next steps gain the same step.
+  `MPCE-E562`'s next step is reworded: it no longer assumes the last record was cut off
+  mid-write, and it advises truncating only when the host crashed while appending that record,
+  never after a crash during a purge. Only the text changed.
+
 ## 0.0.3
 
 ### Fixed

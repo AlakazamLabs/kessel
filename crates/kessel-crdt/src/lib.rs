@@ -20,9 +20,14 @@
 //!   checkpoint plus the records after it loads to the same state as every record from the
 //!   start ([`api::Engine::checkpoint`]).
 //! - **Cut**: [`api::Engine::cut`] writes the document as a new store without its deleted text,
-//!   which the host swaps in for the old one ([`api::Engine::adopt_cut`]).
+//!   which the host swaps in for the old one ([`api::Engine::adopt_cut`]) as one atomic step
+//!   (see Limits, above).
 //! - **Purge**: [`api::Engine::purge`] removes content, not only hides it: purged content
-//!   leaves the store in the same write as the purge.
+//!   leaves the store in the same write as the purge. The host applies that write (the purge's
+//!   record, its rewrites and its marker) as one atomic step, as for a cut; a crash part-way
+//!   through a non-atomic purge can leave a store that refuses to open (`MPCE-E575`,
+//!   `MPCE-E561`, `MPCE-E562` or `MPCE-E563`), or may open with the content erased and no purge in
+//!   its history, so keep the copy from before the purge until it completes (see Limits, above).
 //! - **Door**: the one way bytes come in. Every input arrives as [`Untrusted`] and passes the
 //!   codec's checks ([`codec::Door`]) before anything is applied.
 //! - **Relay**: with `unstable-multi-writer`, an update the host forwards from another replica

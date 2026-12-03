@@ -48,8 +48,9 @@ pub struct Purged {
     /// it is relayed to. Its update holds IDs only, never content.
     pub change: Change,
     /// Store records that held erased content and must be **rewritten** (not marked free),
-    /// with their new canonical bytes. The host replaces them in one store
-    /// transaction; backups and OS copies are the host's.
+    /// with their new canonical bytes. The store takes them with the purge's record and its
+    /// marker as one atomic step (a new store renamed over the old one, or one store
+    /// transaction; see `Engine::purge`); backups and OS copies are the host's.
     pub rewrite: Vec<(RecordIndex, crate::Canonical)>,
 }
 

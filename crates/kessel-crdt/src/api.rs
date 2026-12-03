@@ -994,9 +994,11 @@ pub trait Engine: ReadText + Sized + Send {
     /// always the engine's greedy split. In a
     /// stamped-log store whose S has moved, then its latest S record, sealed for its index there
     /// (the same records [`Engine::cut`] writes), so a reload of the new
-    /// store holds S's record and setting S again writes none. The host writes it as a new store,
-    /// fsyncs it, and swaps it in by an atomic rename (a torn
-    /// new store is discarded: a prefix that ends inside a checkpoint loads as `MPCE-E565`).
+    /// store holds S's record and setting S again writes none. The store moves to it as ONE
+    /// atomic step, by the host steps of [`Engine::adopt_cut`]'s flow (steps 4 and 5: a new name,
+    /// fsync the file, rename it over the store, fsync the directory, a leftover removed at
+    /// startup; up to about twice the store's size on disk meanwhile). A torn
+    /// new store is discarded: a prefix that ends inside a checkpoint loads as `MPCE-E565`.
     /// [`Engine::header_record`] stays this store's, independent of content. The default body is
     /// [`Engine::checkpoint_header`] then [`Engine::checkpoint_parts`].
     fn checkpoint_cut(&self, records: &dyn RecordSource) -> Result<Vec<Canonical>, Refusal> {
@@ -1036,12 +1038,23 @@ pub trait Engine: ReadText + Sized + Send {
     /// 3. On the edit path: `let adopted = doc.adopt_cut(&mut cut, &old_generation)?`.
     /// 4. Write the new generation: [`Cut::records`], then `adopted.resealed`, in order, then every
     ///    record the document takes from here on (they are the new generation's, sealed for its
-    ///    indices: never append them to the old one). Make all of it durable (fsync).
-    /// 5. Only then switch generations (an atomic rename). A crash at any point before the switch
-    ///    leaves the old generation intact, and it loads to the document as it was before step 3:
-    ///    a record taken after step 3 is durable only once the switch is. If the host can't finish
-    ///    step 4 (an I/O error), the document's index is already the new generation's: drop the
-    ///    document and load the old generation.
+    ///    indices: never append them to the old one). The store moves from the old generation to
+    ///    the new one as ONE atomic step: after a crash it is one of them, whole. A host on files
+    ///    MUST write the new generation under a NEW name (never over the store, never into a
+    ///    leftover one) and fsync that file.
+    /// 5. Only then switch generations. A host on files MUST rename the new file over the store,
+    ///    then fsync the directory: the switch is durable only once that fsync returns. At startup,
+    ///    before it opens the store, it MUST remove any leftover new generation (a crash before
+    ///    the rename leaves one; it is never the store). A host on a transactional database may
+    ///    instead write the new generation and drop the old one inside one transaction. Either
+    ///    way the host needs up to about twice the store's size on disk while the new generation
+    ///    is written. A crash before the rename leaves the old generation intact, and it loads to
+    ///    the document as it was before step 3; a crash after it, before the directory's fsync,
+    ///    leaves either generation whole: a record taken after step 3 is durable only once the
+    ///    switch is. If the host can't finish step 4 (an I/O error), the document's index is
+    ///    already the new generation's: drop the document and load the old generation. What a
+    ///    host that skips one of these steps gets after a crash: a store that may refuse to open,
+    ///    or open without records it took as durable.
     /// 6. Off the edit path, on a refusal too: drop the fork and the `Cut`. Holding the fork until
     ///    step 3 returns keeps the old index's free off the edit path, and the `Cut` holds the sealed
     ///    records, the expensive free; a fork kept longer only costs memory.
@@ -1106,13 +1119,21 @@ pub trait Engine: ReadText + Sized + Send {
     ///   its new bytes, in index order, then the compaction marker at n + 1 (no position, no
     ///   seq, never a change); in a stamped-log store a sealed one, listing each rewritten
     ///   record's new MAC tag, and several consecutive markers when one would pass the record
-    ///   limit. The host writes the record, the rewrites and the marker, with
-    ///   its own rows, in one transaction, or under the store's host durability contract: in
-    ///   that order, the rewrites durable before the marker is appended.
-    ///   On a stamped store a crash between the rewrites and the marker loads the state after
-    ///   the purge; the marker without its rewrites is refused `MPCE-E575` (an un-purge's
-    ///   bytes); the record alone is refused `MPCE-E563` at it, its valid prefix the state before
-    ///   the purge.
+    ///   limit. The store MUST move from its state before the purge to its state after it (the
+    ///   record, the rewrites and the marker, with the host's own rows) as ONE atomic step: after
+    ///   a crash it holds all of them or none. A host on files does it as a cut does
+    ///   ([`Engine::adopt_cut`]'s steps 4 and 5: the new state under a new name, fsync the file,
+    ///   rename it over the store, fsync the directory, a leftover removed at startup; up to about
+    ///   twice the store's size on disk meanwhile), and a record the document takes after the purge
+    ///   is durable only once that switch is. A host on a transactional database may instead write
+    ///   them in place inside one transaction. Until the purge completes, a host that can't do
+    ///   either keeps the copy of its store from before the purge. What a host that broke this
+    ///   gets after a crash part-way through writing a purge: the store may load to the state
+    ///   after the purge, or before it (the purge undone), or load with the content erased and no
+    ///   purge in its history, with no refusal; or be refused (`MPCE-E575`, `MPCE-E561`,
+    ///   `MPCE-E562` at a rewrite written by truncating and rewriting, then cut off, or
+    ///   `MPCE-E563` at the purge's record), with no recovery through this API: open the copy of
+    ///   the store from before the purge and run the purge again.
     /// - **Refused while read snapshots of this instance are live** (`MPCE-E964`): a
     ///   snapshot would still hold the erased content in memory. The host drops them
     ///   and retries; snapshots are never revoked mid-read. Forks and other instances don't
@@ -1146,8 +1167,8 @@ pub trait Engine: ReadText + Sized + Send {
     /// marker naming them (an append; no position, no seq, never a change). The host writes
     /// the list **in the same transaction as the apply's record**; until it does, the next
     /// load refuses the store (S7, `MPCE-E563`). The store backend must make the record, its
-    /// rewrites and the marker atomic; a backend that can't is out of contract. Empty when
-    /// nothing is pending.
+    /// rewrites and the marker ONE atomic step, by either means [`Engine::purge`] names; a backend
+    /// that can't is out of contract. Empty when nothing is pending.
     ///
     /// The purged content leaves memory when the change is applied; this call only rewrites the bytes. It
     /// refuses with `MPCE-E561` (a record the source can't give, or the door refuses) or

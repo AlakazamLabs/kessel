@@ -10,36 +10,67 @@
 //! passes the door alone (magic, format, engine, kind, length, CRC-32C, canonical body), and:
 //! - **S7** a purge's targets are inserts of their roots in earlier records, and
 //!   no earlier record still holds their content (the host rewrote every record the purge
-//!   named in the same transaction as the purge). The host writes the transaction under the
-//!   **host durability contract** below.
+//!   named in the same transaction as the purge). The store takes that transaction as ONE
+//!   atomic step: the **host durability contract** below.
 //!
-//! **Host durability contract**. A purge's
-//! transaction is its record, its rewrites (earlier records, in place) and its marker(s). A host
-//! writes the three atomically (one transaction, as a redb host does), or, if it can't, in that
-//! order with the rewrites durable (ideally one atomic write) BEFORE it appends the marker: a
-//! barrier. The marker on disk is the purge's commit. On a stamped store a load tells:
+//! **Host durability contract**.
+//! One contract for a cut and a purge: **the store moves from G to
+//! G' as ONE atomic step**, so that after a crash it is G whole or G' whole. For a cut, G' is the
+//! new generation (`Engine::adopt_cut`'s flow). For a purge, G' is G with the purge's transaction
+//! applied: its record, its rewrites (earlier records, new bytes) and its marker(s). Two means
+//! give the same bytes, so the engine can't tell them apart and needn't:
+//! - **a host on files** writes G' under a NEW name, fsyncs that file, renames it over the store,
+//!   then fsyncs the directory (the switch is durable only once that returns), and at startup,
+//!   before it opens the store, removes any leftover G' (a crash before the rename leaves one; it
+//!   is never the store). Each step is REQUIRED: written over the store, or renamed before its
+//!   own fsync, a crash can leave neither G nor G' whole; without the directory's fsync a crash
+//!   can bring G back after the host took the switch as done; a leftover opened, or written into
+//!   again, is a torn or mixed store. It needs up to about twice the store's size on disk while
+//!   G' is written;
+//! - **a transactional host** (a redb host, say) may write G' in place inside ONE transaction: a
+//!   purge's record, rewrites and marker(s), or a cut's new generation with the old one dropped.
+//!
+//! A record the document takes after the cut's adopt, or after the purge, belongs to G', and is
+//! durable only once the switch is. No ordered, non-atomic way of writing a purge's transaction in
+//! place is safe: a rewrite in place that a crash cuts short breaks the store whatever the order,
+//! and the ordered fallback this contract once allowed is withdrawn. A
+//! host that can't move the store in one atomic step keeps the copy of the store from before the
+//! purge until the purge completes. The marker on disk is the purge's commit. On a stamped store a
+//! load tells:
 //! - **committed** (its marker on disk): a record the marker names (its latest) that doesn't
 //!   carry the tag it lists is an un-purge or tamper, `MPCE-E575` at that record; so is a marker
-//!   whose rewrites are missing (the same bytes as an un-purge);
-//! - **rewrites durable, marker missing** (a crash between them): the store loads, to the state
-//!   after the purge (its content was erased in place; the host, which never got "done", runs the
-//!   purge again and finds it erased). The records that purge may have rewritten (those holding
-//!   an insert of a target no committed purge erased before it) aren't held to an earlier
-//!   marker's tags. A purge that targets nothing else (a no-op, such as a re-run of a committed
-//!   purge) excuses nothing: a record an earlier committed marker names stays `MPCE-E575` when
-//!   tampered;
+//!   whose rewrites are missing (the same bytes as an un-purge).
+//!
+//! **What a host that broke the contract gets** (it wrote part of a purge's transaction in place,
+//! then crashed). None of these is a state the contract allows, and none has a recovery through the
+//! public API: the host opens the copy of the store from before the purge and runs the purge again
+//! (`MPCE-E575`'s, `MPCE-E561`'s, `MPCE-E562`'s and `MPCE-E563`'s next steps say so). Not every
+//! such store is refused (the last item):
+//! - **every rewrite whole, no marker**: the store loads, to the state after the purge (its
+//!   content was erased in place). The records that purge may have rewritten (those holding an
+//!   insert of a target no committed purge erased before it) aren't held to an earlier marker's
+//!   tags. A purge that targets nothing else (a no-op, such as a re-run of a committed purge)
+//!   excuses nothing: a record an earlier committed marker names stays `MPCE-E575` when tampered;
 //! - **the purge's record alone** (a crash before its rewrites): `MPCE-E563` at the purge's
 //!   record (S7: an earlier record still holds its content), the valid prefix there, which loads
 //!   to the state before the purge;
-//! - **partly rewritten, no marker**: what a host that breaks the contract gets: `MPCE-E563` at
-//!   the purge's record (S7), or `MPCE-E575` at an earlier record a committed marker names (the
-//!   reported valid prefix always loads). A valid prefix that ends at the purge's record then
-//!   holds content erased with no purge in its log, a state no transaction committed.
+//! - **a rewrite cut short** (a torn in-place rewrite): `MPCE-E561` at that record, whatever was
+//!   written before it; nothing past it is opened, so the valid prefix can be the header alone;
+//! - **a purge rewrite written by truncating and rewriting, then cut off**: when that record is
+//!   the store's last (the purge's record not on disk), `MPCE-E562` at it, whose truncate advice
+//!   would drop a record written before the purge (its next step says so); otherwise as above;
+//! - **partly rewritten, no marker**: `MPCE-E563` at the purge's record (S7), or `MPCE-E575` at an
+//!   earlier record a committed marker names (the reported valid prefix always loads). A valid
+//!   prefix that ends at the purge's record then holds content erased with no purge in its log, a
+//!   state no transaction committed;
+//! - **a store that OPENS with the content erased and no purge in its log**, with no refusal: the
+//!   load can't tell it from a committed state, so a broken purge isn't always caught.
 //!
 //! **The valid prefix an `MPCE-E563` reports is NOT a committed state**.
-//! After a crash before the rewrites it is the state before a purge the host asked for and never
-//! saw done; from a host that broke the contract it holds content erased with no purge in its
-//! log. A host must not adopt it as the document without its own recovery.
+//! After a crash before the rewrites (a host that broke the contract) it is the state before a
+//! purge the host asked for and never saw done; after a crash part-way through the rewrites it
+//! holds content erased with no purge in its log. A host must not adopt it as the document: it
+//! opens the copy of the store from before the purge and runs the purge again.
 //!
 //! **The excuse's reach**. With the last sealed marker
 //! at `m`, the purges after `m` are open. The load waives ONE check, the tag the latest committed
@@ -75,8 +106,9 @@
 //! Appends (log, S and marker records) sign only the next index; `Store::reseal_tail` signs
 //! nothing (it keeps the last record's seal in memory). Test-only re-seals are not in a build.
 //!
-//! A two-phase purge (an intent marker before the rewrites, a commit record after them) would let
-//! a non-atomic host write without the barrier: a later format item, not the Beta's.
+//! This format has no safe way for a host to write a purge other than moving the store from G to
+//! G' in one atomic step (either means of the host durability contract): a host that can't keeps
+//! the copy of the store from before the purge until the purge completes.
 //!
 //! Every rule looks only backwards, so **every prefix of a valid sequence is valid**, and the
 //! empty sequence is valid (the empty document). The **valid prefix** of any sequence is its
@@ -4900,11 +4932,11 @@ fn purge_targets_of(body: &RecordBody) -> Option<purge::Targets> {
     }
 }
 
-/// The host durability contract: the records the
-/// purges in the first `k` records that no sealed marker follows there may have rewritten.
-/// Such a purge isn't committed: its rewrites are durable and its marker isn't, so a record it
-/// rewrote may carry another tag than an earlier marker lists, and loads as the purge left it
-/// (the state after the purge: its content was erased in place). It can only have rewritten a
+/// What a host that broke the host durability contract
+/// may leave: the records the purges in the first `k` records that no sealed marker
+/// follows there may have rewritten. Such a purge isn't committed: its rewrites are on disk and
+/// its marker isn't, so a record it rewrote may carry another tag than an earlier marker lists,
+/// and loads as the purge left it (the state after the purge: its content was erased in place). It can only have rewritten a
 /// record holding an insert of a target that no committed purge (one before the last sealed
 /// marker) erased before it, so a purge that targets nothing else excuses nothing:
 /// a no-op purge (a re-run of a committed one) can't excuse a record an earlier

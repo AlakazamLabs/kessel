@@ -136,7 +136,8 @@ impl Cut {
     /// records. They stay readable after [`crate::api::Engine::adopt_cut`], which doesn't take them. The
     /// host's order ([`crate::api::Engine::adopt_cut`]'s flow): adopt, write these
     /// records, then the re-sealed ones, then every later record, make all of it durable, and only
-    /// then switch generations; drop the `Cut` after. `None` is kept for a cut streamed to a sink
+    /// then switch generations, the store moving to the new one as one atomic step (that flow's
+    /// steps 4 and 5); drop the `Cut` after. `None` is kept for a cut streamed to a sink
     /// (not built yet), whose records are the ones the sink took; until then no cut is records-less.
     pub fn records(&self) -> Option<&[crate::Canonical]> {
         Some(&self.records)
@@ -171,7 +172,8 @@ pub struct Settled {
 /// What [`crate::api::Engine::adopt_cut`]
 /// did to the store's index, and the records the host still has to write: the new generation is
 /// [`Cut::records`] then [`CutAdopted::resealed`], in order, then every record the document takes
-/// after the adoption. Dropping it unwritten leaves a document whose store doesn't exist.
+/// after the adoption, and the store moves to it as one atomic step (the flow's steps 4 and 5).
+/// Dropping it unwritten leaves a document whose store doesn't exist.
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 #[must_use = "the re-sealed records are the new generation's: write them after the cut's records, make them durable, then switch"]
