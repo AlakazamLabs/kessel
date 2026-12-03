@@ -10,9 +10,9 @@
 //! list_delete = 0x13 | root varint | elem id | flags u8 | [restores id]
 //! list_undel  = 0x14 | root varint | elem id | flags u8 | [restores id]
 //! list_drop   = 0x15 | root varint | elem id | flags u8 | [restores id]
-//! map_set     = 0x18 | root varint | key str(1..=256) | flags u8 | [lww delta] | [nested id] | [restores id]
-//! map_delete  = 0x19 | root varint | key str(1..=256) | flags u8 | [lww delta] | [nested id] | [restores id]
-//! map_root = 0x1A | root varint | key str(1..=256) | flags u8 | [lww delta] | [restores id]
+//! map_set     = 0x18 | root varint | key str(0..=256) | flags u8 | [lww delta] | [nested id] | [restores id]
+//! map_delete  = 0x19 | root varint | key str(0..=256) | flags u8 | [lww delta] | [nested id] | [restores id]
+//! map_root = 0x1A | root varint | key str(0..=256) | flags u8 | [lww delta] | [restores id]
 //! flags       = 0x01 left is an element | 0x02 right is an element | 0x04 side Left
 //!             | 0x08 restores present | 0x10 anchored (a move made "after element e": e is
 //!               the left origin's element) | 0x20 nested (map_set and
@@ -185,7 +185,7 @@ pub struct ListElemOp {
 pub struct MapWrite {
     /// Index into the body's root table.
     pub root: u32,
-    /// The map key (1..=256 bytes; the engine checks it has no NUL).
+    /// The map key (0..=256 bytes; the engine checks it has no NUL).
     pub key: String,
     /// The value set (content section), or `None` for a delete or a new nested root.
     pub value: Option<ContentValue>,
@@ -495,7 +495,7 @@ pub(crate) fn read_struct(
             }))
         }
         SEG_MAP_SET | SEG_MAP_DELETE | SEG_MAP_ROOT => {
-            let key = r.string(MAX_MAP_KEY_BYTES, "map_key_bytes", budget)?;
+            let key = r.string_or_empty(MAX_MAP_KEY_BYTES, "map_key_bytes", budget)?;
             let new_root = tag == SEG_MAP_ROOT;
             let f = flags(
                 r,

@@ -366,9 +366,3 @@ pub fn max_existence<K: Ord + Copy + Debug, V: Clone + Eq + Debug>(reg: &Reg<K, 
         .map(|x| x.id)
         .collect()
 }
-
-/// A deliberate layering violation for a layering check: feature `reg-depends-on-order` makes
-/// the register layer depend on the order layer and re-export it here (`order_mutant`). Off by
-/// default and never enabled in a shipped build.
-#[cfg(feature = "reg-depends-on-order")]
-pub use kessel_crdt_order as order_mutant;

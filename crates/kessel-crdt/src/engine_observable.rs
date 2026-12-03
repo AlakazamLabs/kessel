@@ -366,7 +366,14 @@ fn graph_form(g: &Graph) -> Vec<(String, String)> {
         let f: Vec<String> = g
             .floor
             .iter()
-            .map(|(a, f)| format!("{a}: next {} top {}", f.next, f.top_lamport))
+            .map(|(a, f)| {
+                format!(
+                    "{a}: next {} top {} m {}",
+                    f.next,
+                    f.top_lamport(),
+                    f.c_max()
+                )
+            })
             .collect();
         format!("{state}floor {f:?} floor_changes {}\n", g.floor_changes)
     };

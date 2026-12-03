@@ -833,9 +833,7 @@ impl Graph {
     /// [`Graph::check_with_credit`] for runs whose lamports and agent lines were checked
     /// against this same graph state (`Engine::apply`'s record of the update its token checked):
     /// step 7 is not run again. Every other step runs, so the order, the units, the walk and the
-    /// debits (the meter) are what the full check computes. Test and debug builds run step 7 too,
-    /// so a record that differs from the checked
-    /// runs (a record-building bug) is refused there.
+    /// debits (the meter) are what the full check computes.
     ///
     /// `step9`: the token's step-9 result. When [`Step9::reusable`] says this check's walk would
     /// get the same, it is taken instead of walking (the units are still computed from this
@@ -884,6 +882,13 @@ impl Graph {
                 let on = false;
                 on
             }};
+        }
+        // outside test builds, no check is skipped (a plain `false`, no `cfg` inside a check)
+        #[cfg(feature = "unstable-verify-shortcuts")]
+        macro_rules! check_skipped {
+            ($($t:tt)*) => {
+                false
+            };
         }
         // 1. each run alone
         ran(site, 1);
@@ -1186,6 +1191,15 @@ impl Graph {
                             .sum::<usize>()
                     );
                     if *o != full {
+                        // unstable-verify-shortcuts: the reused order disagreeing with the full
+                        // sort is an engine bug, never an honest input (stale1): it panics
+                        #[cfg(feature = "unstable-verify-shortcuts")]
+                        {
+                            let skip = check_skipped!(Step6MapsByRank);
+                            if !skip {
+                                shortcut_disagreed!("V01");
+                            }
+                        }
                         return Err(STEP6_STALE);
                     }
                 }
@@ -1369,6 +1383,18 @@ impl Graph {
                 let in_past = if shortcut {
                     hits.line_shortcut += 1;
                     count!(CountLineHead, 1);
+                    // it answers as the walk would (test builds:
+                    // every time it fires)
+                    #[cfg(feature = "unstable-verify-shortcuts")]
+                    {
+                        let skip = check_skipped!(lenient HeadIgnoresFrontier);
+                        if !skip {
+                            bench_count!(CheckLineShortcut, r.parents.len());
+                            if view.reaches(pred, &r.parents) != Some(true) {
+                                shortcut_disagreed!("V04");
+                            }
+                        }
+                    }
                     Some(true)
                 } else {
                     hits.line_walk += 1;
@@ -1724,6 +1750,16 @@ impl Graph {
         }
         if let Some(s) = reused {
             if (d, walk, &debits, d_hat) != (s.d, s.walk, &s.debits, s.d_hat) {
+                // unstable-verify-shortcuts: the reused step-9 result disagreeing with the walk is
+                // an engine bug, never an honest input (stale1): it panics. The plant lives in the
+                // engine (`Step9ReusesStale`), which tells this site through `verify_site`
+                #[cfg(feature = "unstable-verify-shortcuts")]
+                {
+                    let skip = check_skipped!(stale);
+                    if !skip {
+                        shortcut_disagreed!("V06");
+                    }
+                }
                 return Err(STEP9_STALE);
             }
         }

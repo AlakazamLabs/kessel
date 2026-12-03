@@ -189,6 +189,9 @@ fn seg_of(root: u32, op: &LOp, anchored: bool, restores: Option<EventId>) -> R<S
     })
 }
 
+/// An undel made earlier in the update: its ID and carried set, sorted.
+type PendUndel = (RawId, Vec<RawId>);
+
 /// What the update being checked makes, per root, ahead of the document.
 #[derive(Default)]
 struct SPending {
@@ -202,6 +205,9 @@ struct SPending {
     drops: BTreeMap<(usize, RawId), Vec<RawId>>,
     /// deletes made: elem → delete IDs (an undel later in the update may cover them)
     dels: BTreeMap<(usize, RawId), Vec<RawId>>,
+    /// undels made: elem → (undel ID, its carried set, sorted) (a later undel of the update's
+    /// author may leave out what they cover)
+    undels: BTreeMap<(usize, RawId), Vec<PendUndel>>,
     /// nested map roots made
     roots: BTreeSet<(usize, RawId)>,
 }
@@ -622,21 +628,76 @@ impl Doc {
                                         ref_past(d)?;
                                     }
                                     if matches!(origin, OpOrigin::Client | OpOrigin::Peer) {
+                                        // the author's own earlier deletes the set leaves out
                                         let own = list
                                             .deletes_of(e)
                                             .into_iter()
                                             .chain(pending.into_iter().flatten().copied())
                                             .filter(|d| d.agent == me.agent && d.seq < me.seq);
+                                        let mut missing = BTreeSet::new();
                                         for d in own {
                                             if x.cover.binary_search(&eid(d)?).is_err() {
-                                                return Err(op_refusal(
-                                                    name,
-                                                    i,
-                                                    code::RESTORE_COVER_MISMATCH,
-                                                ));
+                                                missing.insert(d);
                                             }
                                         }
+                                        // only the UNCOVERED ones must be
+                                        // carried: one an undel in the op's past already covers
+                                        // may be left out (covered stays covered), and a set
+                                        // naming covered ones too is a lagging client's (taken)
+                                        if !missing.is_empty() {
+                                            let held = list.undel_sets(e);
+                                            let pend_u = pend.undels.get(&(root, e));
+                                            let sets = || {
+                                                held.iter().map(|(u, c)| (*u, *c)).chain(
+                                                    pend_u
+                                                        .into_iter()
+                                                        .flatten()
+                                                        .map(|(u, c)| (*u, &c[..])),
+                                                )
+                                            };
+                                            // the author's own earlier undels: in the op's past by its line
+                                            let mut covered = BTreeSet::new();
+                                            for (_, c) in sets().filter(|(u, _)| {
+                                                u.agent == me.agent && u.seq < me.seq
+                                            }) {
+                                                covered.extend(
+                                                    c.iter()
+                                                        .copied()
+                                                        .filter(|d| missing.contains(d)),
+                                                );
+                                            }
+                                            missing.retain(|d| !covered.contains(d));
+                                            // others' undels carrying one still missing: by a past query
+                                            for (u, c) in
+                                                sets().filter(|(u, _)| u.agent != me.agent)
+                                            {
+                                                if missing.is_empty() {
+                                                    break;
+                                                }
+                                                if c.iter().any(|d| missing.contains(d))
+                                                    && in_past(u)
+                                                {
+                                                    for d in c {
+                                                        missing.remove(d);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if !missing.is_empty() {
+                                            return Err(op_refusal(
+                                                name,
+                                                i,
+                                                code::RESTORE_COVER_MISMATCH,
+                                            ));
+                                        }
                                     }
+                                    let mut carried: Vec<RawId> =
+                                        x.cover.iter().map(|c| raw(*c)).collect();
+                                    carried.sort_unstable();
+                                    pend.undels
+                                        .entry((root, e))
+                                        .or_default()
+                                        .push((me, carried));
                                 }
                                 if let Some(h) = hook {
                                     if x.kind == ElemOpKind::Drop {
@@ -759,6 +820,19 @@ impl Doc {
                 }
                 Ok(e)
             };
+            let uncovered = |e: RawId| -> Vec<RawId> {
+                if planted_s!(self, RestoreCoversCovered) {
+                    list.deletes_of(e)
+                } else if planted_s!(self, RestoreCoversOthersCovered) {
+                    // planted: another author's covered deletes are covered again
+                    let open = list.uncovered_deletes_of(e);
+                    let mut v = list.deletes_of(e);
+                    v.retain(|d| d.agent != a || open.binary_search(d).is_ok());
+                    v
+                } else {
+                    list.uncovered_deletes_of(e)
+                }
+            };
             // lower a place to a left origin (E862: an anchor dropped in the past)
             let left_for = |p: &Place, moving: Option<RawId>| -> R<(Option<RawId>, bool)> {
                 Ok(match p {
@@ -848,11 +922,7 @@ impl Doc {
                 ),
                 ListOp::Restore { key } => {
                     let e = elem_of(key)?;
-                    if list.existence_of(e) == Some(Existence::Live) {
-                        return Err(refuse(code::DROP_LIVE));
-                    }
-                    // a local op's base is everything held: it covers every delete held
-                    let cover = list.deletes_of(e);
+                    let cover = uncovered(e);
                     if cover.len() > MAX_UNDEL_COVER {
                         return Err(refuse(code::UNDEL_COVER_TOO_LARGE));
                     }
@@ -865,18 +935,18 @@ impl Doc {
                     )
                 }
                 ListOp::RestoreCovering { key, covers } => {
+                    // live: a no-op, as `ListOp::Restore`
                     let e = elem_of(key)?;
-                    if list.existence_of(e) == Some(Existence::Live) {
-                        return Err(refuse(code::DROP_LIVE));
-                    }
-                    if covers.len() > MAX_UNDEL_COVER {
-                        return Err(refuse(code::UNDEL_COVER_TOO_LARGE));
-                    }
                     let mut cover: Vec<RawId> = covers.iter().map(|c| raw(*c)).collect();
                     cover.sort_unstable();
                     cover.dedup();
                     if cover.iter().any(|d| !list.has_delete(e, *d)) {
                         return Err(refuse(code::RESTORE_COVER_MISMATCH));
+                    }
+                    let open = uncovered(e);
+                    cover.retain(|d| open.binary_search(d).is_ok());
+                    if cover.len() > MAX_UNDEL_COVER {
+                        return Err(refuse(code::UNDEL_COVER_TOO_LARGE));
                     }
                     (
                         LOp::Undel {
@@ -893,6 +963,14 @@ impl Doc {
                     }
                     (LOp::Drop { elem: e }, false)
                 }
+            };
+            // A no-op is not a write.
+            // Judged on the state the edit's earlier ops left;
+            // every refusal above, and the hook below, still applies to the op as asked.
+            let noop = match &lop {
+                LOp::Delete { elem } => list.existence_of(*elem) == Some(Existence::Hidden),
+                LOp::Undel { elem, .. } => list.existence_of(*elem) == Some(Existence::Live),
+                _ => false,
             };
             // the host's hook, on the op and its causal past (everything held)
             if let Some(h) = &self.config.hook {
@@ -940,6 +1018,9 @@ impl Doc {
                     }
                     _ => h.check(oi, OpView::Other { root: root_name }, &past)?,
                 }
+            }
+            if noop {
+                continue;
             }
             let s = take(seq, 1)?;
             let id = RawId::new(a, s);
@@ -1013,9 +1094,10 @@ impl Doc {
                 Some(n) => m.nested_map(n).is_some_and(|x| x.live(key)),
                 None => m.live(key),
             };
-            if value.is_none() && !new_root && !live {
+            if value.is_none() && !new_root && nested.is_some() && !live {
                 return Err(op_refusal(root_name, oi, code::UNKNOWN_KEY));
             }
+            let noop = value.is_none() && !new_root && nested.is_none() && !live;
             if let Some(h) = &self.config.hook {
                 let me = EventId {
                     agent,
@@ -1038,6 +1120,9 @@ impl Doc {
                     )?,
                     None => h.check(oi, OpView::Other { root: root_name }, &past)?,
                 }
+            }
+            if noop {
+                continue;
             }
             let s = take(seq, 1)?;
             let id = RawId::new(agent.get(), s);

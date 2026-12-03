@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "kessel-crdt"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "hmac",
  "sha2",
@@ -94,9 +94,6 @@ version = "0.1.0"
 [[package]]
 name = "kessel-crdt-reg"
 version = "0.1.0"
-dependencies = [
- "kessel-crdt-order",
-]
 
 [[package]]
 name = "libc"

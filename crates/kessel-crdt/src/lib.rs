@@ -1,16 +1,6 @@
-//! A CRDT engine for shared text documents that any number of authors edit through one replica:
-//! an event-graph CRDT (eg-walker style) with FugueMax text order.
+#![doc = include_str!("../README.md")]
 // Def. 4, Def. 6, Algorithm 1 and Lemma 5 in source comments refer to Weidner & Kleppmann,
 // "The Art of the Fugue" (arXiv 2305.00583v3).
-//! The engine is host-agnostic: it knows agents, events, roots and bytes, never a product,
-//! a participant's name, a path or a clock.
-//!
-//! Every refusal carries a stable code, one fixed prefix with E and a number (for example
-//! `MPCE-E162`), and a help line. A code keeps its meaning from release to release (see
-//! [`refusal`]). A [`refusal::Refusal`] displays as its code and help line, and
-//! [`refusal::Refusal::code`] gives the code alone; a failed load's [`erase::LoadFailure`] holds
-//! its refusal in the `refusal` field.
-//!
 //! # Terms
 //!
 //! - **Agent**: who writes, named by an [`AgentId`]. The host maps its participants (people,
@@ -181,17 +171,29 @@ macro_rules! test_build {
 
 /// `true` in the builds that check the update check's shortcuts (step 7's fast lamport, a reused
 /// order, the d cut) against the full computation; debug builds are among them.
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, feature = "unstable-verify-shortcuts"))]
 macro_rules! shortcuts_checked {
     () => {
         true
     };
 }
 // elsewhere the shortcuts are taken as they are
-#[cfg(not(debug_assertions))]
+#[cfg(not(any(debug_assertions, feature = "unstable-verify-shortcuts")))]
 macro_rules! shortcuts_checked {
     () => {
         false
+    };
+}
+
+#[cfg(feature = "unstable-verify-shortcuts")]
+macro_rules! shortcut_disagreed {
+    ($id:literal) => {
+        panic!(concat!(
+            "kessel-crdt unstable-verify-shortcuts: a shortcut disagreed with the slow path ",
+            "(an engine bug; please report) [",
+            $id,
+            "]"
+        ))
     };
 }
 
@@ -268,11 +270,6 @@ pub use crate::codec::{Canonical, Limits, Untrusted, DEFAULT_LIMITS};
 /// traits its calls come from.
 pub use api::{Config, Engine, History, ReadText};
 pub use engine::Doc;
-
-/// The README's example, run as a doctest (`cargo test --doc`); never built otherwise.
-#[cfg(doctest)]
-#[doc = include_str!("../README.md")]
-pub struct ReadmeDoctests;
 
 /// A doctest only (`cargo test --doc`), kept off the crate page; never built otherwise.
 ///

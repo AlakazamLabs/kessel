@@ -1,23 +1,59 @@
 # kessel-crdt
 
-A CRDT engine for shared text documents that any number of authors, people and programs, edit
-through one replica.
+A CRDT engine for shared text, built for input you don't control.
+
+It is for hosts where agents, tools and people edit the same document: the host takes their edits
+and their bytes, and the engine decides what goes in.
 
 kessel-crdt is a standalone library. It isn't part of the Kessel terminal crates and doesn't depend
 on them.
 
-Built for untrusted input: agents and tools you don't control send text through your host, and
-the engine checks every byte it decodes, within `Limits` you choose, before anything is applied.
-In this release a document has one replica, and one process writes its store: any number of
-authors edit through it. Merging updates between replicas is the unfinished
-`unstable-multi-writer` feature, off by default.
+- Every input comes in through one door: it arrives as `Untrusted`, and only the codec's `Door`
+  decodes it.
+- Stored history is checked when it loads: a store opened under the wrong secret is refused, with
+  the code `MPCE-E571`.
 
-What that covers, and what it doesn't:
+In this release each document has one replica; you bring storage and transport.
 
-- The host's own edits can take a document past `Limits::live_doc_bytes`, which refuses only client
-  updates. A cut drops deleted text from that count.
-- `Limits::agents_per_client_update` and `Limits::nesting_depth` are not enforced.
-- A store is only as trusted as whoever holds its keys (see Keys).
+## Quick start
+
+Open a document, edit it, read it. The host owns the store: here, a `Vec` of records.
+
+```rust
+use kessel_crdt::admit::{DigestKey, StoreNonce, StoreSecret};
+use kessel_crdt::change::{Edit, EditOptions};
+use kessel_crdt::codec::format::RecordIndex;
+use kessel_crdt::history::RecordSource;
+use kessel_crdt::schema::{Root, RootKind, Schema};
+use kessel_crdt::text::Hunk;
+use kessel_crdt::{AgentId, Config, Doc, Engine, ReadText};
+
+// Your store: the document's records, in order.
+struct Records(Vec<Vec<u8>>);
+impl RecordSource for Records {
+    fn len(&self) -> u64 { self.0.len() as u64 }
+    fn byte_len(&self) -> u64 { self.0.iter().map(|r| r.len() as u64).sum() }
+    fn is_empty(&self) -> bool { self.0.is_empty() }
+    fn read(&self, at: RecordIndex) -> Option<Vec<u8>> { self.0.get(at.0 as usize).cloned() }
+}
+
+// Open: one text root. The keys and the nonce are the host's; fixed here.
+let schema = Schema::default().with_root(Root::new("t", RootKind::Text));
+let config = Config::new(DigestKey::from_bytes([7; 32]))
+    .with_store_secret(StoreSecret::from_bytes([3; 32]))
+    .with_store_nonce(StoreNonce::from_bytes([0x4E; 16]));
+let mut doc = Doc::new(schema, config).expect("a new document");
+let store = Records(vec![doc.header_record().expect("the header").into_vec()]);
+
+// Edit: author 2 inserts "hello" at byte 0.
+let hunks = vec![Hunk { start: 0, end: 0, insert: "hello".into() }];
+let edit = [Edit::Text { root: "t".into(), hunks }];
+doc.edit_as(AgentId::new(2).expect("an author"), &edit, &EditOptions::default(), &store)
+    .expect("the edit");
+
+// Read.
+assert_eq!(doc.text("t").expect("the text"), "hello");
+```
 
 ## What it does
 
@@ -30,7 +66,7 @@ What that covers, and what it doesn't:
 - **Bounded work.** Decoding is bounded by `Limits` that the host chooses, and
   an update that would exceed them is refused whole. Two of its fields are not enforced, and a
   document's own edits can take it past its content budget (see Limits).
-- **Stable refusals.** Every refusal carries a stable code (for example `MPCE-E1003`: one prefix
+- **Stable refusals.** Every refusal carries a stable code (for example `MPCE-E571`: one prefix
   on every code, then its number) and a help text. A `Refusal` displays as its code and help
   text, and `Refusal::code()` gives the code alone. A failed load returns a `LoadFailure`, whose
   `refusal` field holds the refusal (the example shows both). `LoadFailure` and `Code` have no
@@ -40,10 +76,27 @@ What that covers, and what it doesn't:
 
 The refusal codes are part of the API.
 
-## Example
+## Limits
 
-Open a document, edit it, read its text, save its records and load it again. The host owns the
-store: here it is a `Vec` of records behind the `RecordSource` trait.
+- Merging between replicas is behind `unstable-multi-writer`: unstable, opt-in, and its admission
+  cost isn't bounded, so it isn't for updates from parties you don't trust (see Features).
+- `Limits::agents_per_client_update` and `Limits::nesting_depth` are not enforced.
+- The host's own edits can take a document past `Limits::live_doc_bytes`, which refuses only client
+  updates. A cut drops deleted text from that count.
+- Between cuts (`Engine::cut`, then `Engine::adopt_cut`) a document's memory rises above the
+  budget set in `Limits`. A cut writes the document as a new store without its deleted text, which
+  the host swaps in for the old one.
+- In single-replica mode a checkpoint, or a reload of an uncut store, doesn't lower a document's
+  memory.
+- In single-replica mode a checkpoint keeps no per-change history: reads at an earlier version,
+  and the history listing, reach back to the most recent checkpoint. Blame is kept.
+- A store is only as trusted as whoever holds its keys (see Keys).
+- In 0.0.1 a store written with the feature on opens in the default build, in single-replica mode,
+  and may load slower.
+
+## Save and load
+
+Open a document, edit it, read its text, save its records and load it again.
 
 ```rust
 use kessel_crdt::admit::{DigestKey, StoreNonce, StoreSecret};
@@ -168,8 +221,8 @@ kessel-crdt has three runtime dependencies: `hmac` 0.12.1, `sha2` 0.10 and `zero
 
 ## Features
 
-The published crate has one feature, `unstable-multi-writer`, off by default. docs.rs shows the
-default build only. The fuzz hooks compile only under cargo-fuzz's `cfg(fuzzing)`; they are not
+The published crate has two features, `unstable-multi-writer` and `unstable-verify-shortcuts`,
+both off by default. docs.rs shows the default build only. The fuzz hooks compile only under cargo-fuzz's `cfg(fuzzing)`; they are not
 part of the API.
 
 `unstable-multi-writer` (off by default) opens merging between replicas: `Engine::check_update`,
@@ -183,15 +236,42 @@ compatibility promise; stores written with it on carry no format promise. Its ad
 bounded, so it isn't for updates from parties you don't trust. Merging between replicas isn't
 finished.
 
+`unstable-verify-shortcuts` (off by default): For testing only: checks the engine's internal
+shortcuts against the slow path, and is much slower. Unstable; no API or format promise.
+Some of these checks run only with unstable-multi-writer. The feature costs memory and time.
+
 ## Status
 
-Pre-release. Every 0.0.x may still break the API (see the CHANGELOG).
+Pre-release: any 0.0.x may still break the API, and every break is listed in the CHANGELOG with
+how to migrate.
+
+- **Stable in 0.0.x (the default build):** text documents through `Doc` and the `Engine`,
+  `ReadText` and `History` traits; `Untrusted`, `Limits` and the codec's `Door`; the refusal
+  codes; keys, checkpoints and cuts.
+- **Behind `unstable-multi-writer`, off by default:** merging between replicas. Unstable, not
+  covered by any compatibility promise, and it may change in any release.
+
+Map and list edits exist and aren't part of the stable API yet.
+
+Items hidden from the docs are not part of the stable API.
+
+## Stores across versions
 
 Stores written by 0.0.1 stay readable by every later 0.0.x. Any change to that is listed under
 Breaking, with how to migrate.
 
-This release opens text documents only; a schema with a list or map root is refused (MPCE-E1003).
-Items hidden from the docs are not part of the stable API.
+New in 0.0.2: movable-list and map roots. A schema can have them beside its text roots, and they
+open in the default build; 0.0.1 opened text documents only, and refused a schema with a list or
+map root (MPCE-E1003, no longer raised). They follow the same `Limits` and the same single-replica
+rules as text. Map keys are 0 to 256 bytes, with no NUL byte. Merging lists and maps between
+replicas is part of the unfinished `unstable-multi-writer` feature. The list and map edit API is
+not yet stable (see Status).
+
+Stores written by 0.0.1 open unchanged. A store that holds a list or map root has a newer form
+that 0.0.1 can't read: 0.0.1 refuses it as soon as it opens it (MPCE-E560). Open such a store
+with 0.0.2 or later only.
+
+Downgrading from 0.0.2 to 0.0.1 can't open a store after its first checkpoint.
 
 ## Rust version and platforms
 
@@ -199,31 +279,11 @@ Rust 1.94 or later (`rust-version`). Tested on Linux x86_64.
 
 ## Tests
 
-From a clone of the repository, `cargo test` runs the fast set. The slow set is ignored by default;
-run it in a release build with debug assertions and overflow checks on:
+`cargo test` runs the documentation's examples.
 
-```sh
-CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true \
-  cargo test --release -- --ignored
-```
-
-`cargo test --features unstable-multi-writer` adds the multi-writer tests. We fuzz the decoder,
-store load and checkpoint paths against the default build (eight targets), and the multi-writer
-paths with the feature (four more); the fuzz harness isn't published with this release.
-
-## Limits
-
-- **Multi-writer admission is unstable and opt-in** (see Features).
-- `Limits::agents_per_client_update` and `Limits::nesting_depth` are not enforced.
-- Between cuts (`Engine::cut`, then `Engine::adopt_cut`) a document's memory rises above the
-  budget set in `Limits`. A cut writes the document as a new store without its deleted text, which
-  the host swaps in for the old one.
-- In single-replica mode a checkpoint, or a reload of an uncut store, doesn't lower a document's
-  memory.
-- In single-replica mode a checkpoint keeps no per-change history: reads at an earlier version,
-  and the history listing, reach back to the most recent checkpoint. Blame is kept.
-- In 0.0.1 a store written with the feature on opens in the default build, in single-replica mode,
-  and may load slower.
+We fuzz the decoder, store load and checkpoint paths against the default build (eight targets),
+and the multi-writer paths with the feature (five more); the fuzz harness isn't published with
+this release.
 
 ## Security
 
@@ -239,3 +299,5 @@ Bugs and questions go to the
 
 Licensed under either of the Apache License, Version 2.0 (`LICENSE-APACHE`) or the MIT licence
 (`LICENSE-MIT`), at your option.
+
+Changes in each release: see the CHANGELOG.

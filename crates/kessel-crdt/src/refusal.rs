@@ -24,7 +24,7 @@
 //! | `E860–E879` | structured | list and map ops |
 //! | `E880–E899` | structured | reserved: rich text and tree |
 //! | `E960–E989` | limits | budgets, caps, purge preconditions (E961: a client's update past the size budget; E963: a client's update past the resident cap, client admission only; E965–E979: the sync block; E980: a local change past a decoder bound; E982: an outbound single frame over `frame_bytes` or the door's causal limits; E983–E985: the version-vector parts and the limits floor; E986: a malformed request of parts; E987: a part size below the largest checkpoint entry; E970: a structured restore's cover, declared with the structured ops) |
-//! | `E1000–` | four digits | new limit and class codes, in blocks the registry records; E1000: a change naming two parents on one agent's line; E1003: a schema with a list or map root, which this build doesn't open |
+//! | `E1000–` | four digits | new limit and class codes, in blocks the registry records; E1000: a change naming two parents on one agent's line; E1003: a schema with a list or map root, which 0.0.1 doesn't open (not produced since) |
 //! | `E990–E999` | limits | internal: an invariant broke, or a walk passed its proven bound (a bug; nothing applied); E995: a merge run that doesn't fold; E997: a causal-past check over its per-update limits, K, L_T, L_E and P, the limit named |
 //!
 //! **One check order at every site**: an update is
@@ -201,8 +201,10 @@ pub mod codes {
     /// parents' lamports + 1 and, for a parent compacted below its prefix's kept changes, the
     /// prefix's lamport ceiling + 1 (a four-digit code). See [`super::Refusal::next_step`].
     pub const CHECKPOINT_LAMPORT_ABOVE_CEILING: Code = Code("MPCE-E1002");
-    /// A schema with a movable-list or map root, which this build doesn't open (the engine's
-    /// backstop to the host's schema check). See [`super::Refusal::next_step`].
+    /// A schema with a movable-list or map root, which 0.0.1 doesn't open (the engine's backstop
+    /// to the host's schema check). Not produced since: such a schema opens in every build. The
+    /// code and its variant stay, so a host matching it still builds. See
+    /// [`super::Refusal::next_step`].
     pub const ROOT_KIND_NOT_NATIVE: Code = Code("MPCE-E1003");
     /// With `unstable-multi-writer`: a call that exchanges updates with other replicas (`check_update`, `check_update_parts`,
     /// `apply`, `apply_without_hunks`, `set_stable`, `encode_version_vector`, `encode_diff*`,
@@ -238,6 +240,13 @@ pub mod codes {
     /// signal. Short: "a checkpoint was paired with a new store's header: write
     /// checkpoint_header() as record 0". Class: store, not retryable as is.
     pub const CHECKPOINT_PAIRED_WITH_NEW_STORE_HEADER: Code = Code("MPCE-E1039");
+    /// `MPCE-E1040`: a store saved in single-replica
+    /// form (record 1 a checkpoint whose graph section is version 4: no per-writer history for its
+    /// floored agents) loaded with `single_replica` false (`Engine::load`), or a document on such a
+    /// store asked to leave the mode (`Engine::leave_single_replica`, feature
+    /// `unstable-multi-writer`). Nothing was changed. Short: "a single-replica store can't take
+    /// multiple writers". Class: store, not retryable. See [`super::Refusal::next_step`].
+    pub const SINGLE_REPLICA_STORE: Code = Code("MPCE-E1040");
     /// Records written by another engine (the header's engine field).
     pub const WRONG_ENGINE: Code = Code("MPCE-E564");
     /// A checkpoint over several records is cut short or out of order: fewer
@@ -530,6 +539,7 @@ pub mod codes {
         CHECKPOINT_OVER_LIMIT,
         STORE_MOVED,
         CHECKPOINT_PAIRED_WITH_NEW_STORE_HEADER,
+        SINGLE_REPLICA_STORE,
     ];
 }
 
@@ -847,8 +857,8 @@ pub enum Refusal {
         /// The checkpoint record.
         record: RecordIndex,
     },
-    /// `MPCE-E1003`: the schema has a movable-list or map root, which this build doesn't open
-    /// ([`codes::ROOT_KIND_NOT_NATIVE`]); nothing was made or opened.
+    /// `MPCE-E1003`: the schema has a movable-list or map root, which 0.0.1 doesn't open
+    /// ([`codes::ROOT_KIND_NOT_NATIVE`]); nothing was made or opened. Not produced since 0.0.1.
     RootKindNotNative {
         /// The first such root, by name.
         root: String,
@@ -856,6 +866,11 @@ pub enum Refusal {
     /// `MPCE-E1008`: a sync call on a document open in single-replica mode
     /// ([`codes::SINGLE_REPLICA_MODE`]); nothing was read, charged or changed.
     SingleReplicaMode,
+    /// `MPCE-E1040`: this store was saved in single-replica form
+    /// (record 1's graph section version 4), so it can't take other replicas' changes: a load with
+    /// `single_replica` false, or `leave_single_replica` ([`codes::SINGLE_REPLICA_STORE`]); nothing
+    /// was changed.
+    SingleReplicaStore,
     /// `MPCE-E1013`: a cut or adopt on a single-replica document whose S
     /// isn't at its head ([`codes::STABLE_NOT_AT_HEAD`]); nothing was cut or adopted.
     StableNotAtHead,
@@ -1284,8 +1299,9 @@ impl Refusal {
             Refusal::SchemaReject { .. } => Some("Nothing changed: the host's own schema hook refused an op of the batch (its index is named). Fix the edit, or the hook's rule, and retry."),
             Refusal::BadSchema => Some("Nothing was made: the schema has a bad, duplicate or reserved root name. Fix the schema."),
             Refusal::CheckpointOverLimit { .. } => Some("Nothing was written: keep the document as it is. It loads and takes edits from its log, more slowly as the log grows. Cut it once the engine writes a store format that splits the checkpoint."),
-            Refusal::RootKindNotNative { .. } => Some("Nothing was made or opened: the schema has a list or map root, which this build doesn't open. Use a text-only schema, or open the document with the software that wrote it."),
+            Refusal::RootKindNotNative { .. } => Some("Nothing was made or opened: this code is reserved and no longer raised, since list and map roots open from 0.0.2. A host can drop any case that matches on it."),
             Refusal::SingleReplicaMode => Some("Nothing changed: the document is open in single-replica mode. Edit it with edit_as. To sync it with other replicas, call leave_single_replica first, then hand it to the sync layer."),
+            Refusal::SingleReplicaStore => Some("Nothing was changed: open it, and keep it, in single-replica mode. This store was saved in single-replica form, which keeps no per-writer history, so it can't accept changes from other replicas."),
             // E1013
             Refusal::StableNotAtHead => Some("Nothing was cut: the stable point isn't at the head yet. Load the document in single-replica mode, or make one change, then cut again."),
             Refusal::StoreMoved { .. } => Some("Nothing was written: another document changed this store. Reload the document from the store, then make the change again."),
@@ -1351,6 +1367,7 @@ impl Refusal {
             Refusal::BadSchema => BAD_SCHEMA,
             Refusal::RootKindNotNative { .. } => ROOT_KIND_NOT_NATIVE,
             Refusal::SingleReplicaMode => SINGLE_REPLICA_MODE,
+            Refusal::SingleReplicaStore => SINGLE_REPLICA_STORE,
             Refusal::StableNotAtHead => STABLE_NOT_AT_HEAD,
             Refusal::StoreMoved { .. } => STORE_MOVED,
             Refusal::CheckpointPairedWithNewStoreHeader { .. } => {

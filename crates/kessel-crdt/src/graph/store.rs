@@ -560,7 +560,7 @@ impl Graph {
                 None => self
                     .floor
                     .get(&id.agent)
-                    .and_then(|f| (id.seq + 1 == f.next).then_some(f.top_lamport)),
+                    .and_then(|f| (id.seq + 1 == f.next).then_some(f.top_lamport())),
             },
         }
     }

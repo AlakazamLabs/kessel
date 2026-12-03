@@ -74,10 +74,7 @@ fn split_provenance(pieces: &[ProvPiece], k: u64) -> Option<Split<ProvPiece>> {
             head.push(*p);
             left -= p.len;
         } else {
-            head.push(ProvPiece {
-                root: p.root,
-                len: left,
-            });
+            head.push(ProvPiece::new(p.root, left));
             let root = match p.root {
                 Some(r) => Some(EventId {
                     agent: r.agent,
@@ -85,10 +82,7 @@ fn split_provenance(pieces: &[ProvPiece], k: u64) -> Option<Split<ProvPiece>> {
                 }),
                 None => None,
             };
-            tail.push(ProvPiece {
-                root,
-                len: p.len - left,
-            });
+            tail.push(ProvPiece::new(root, p.len - left));
             left = 0;
         }
     }
@@ -177,15 +171,19 @@ pub(crate) fn trim(body: Body, cut: &dyn Fn(u64) -> u64) -> Result<Trimmed, Refu
             agent: run.agent,
             seq: Seq::new(c - 1),
         };
-        runs.push(EventRun {
-            agent: run.agent,
-            seq: Seq::new(c),
-            lamport: Lamport::new(lamport),
-            parents: vec![pred],
-            segments: t,
-            meta: run.meta.clone(),
+        runs.push(EventRun::new(
+            run.agent,
+            Seq::new(c),
+            Lamport::new(lamport),
+            vec![pred],
+            t,
+            run.meta.clone(),
+        ));
+        heads.push({
+            let mut upd = run;
+            upd.segments = h;
+            upd
         });
-        heads.push(EventRun { segments: h, ..run });
     }
     // the remainders' lamports moved: the canonical order again (a no-op with nothing cut)
     if !heads.is_empty() {
@@ -193,10 +191,7 @@ pub(crate) fn trim(body: Body, cut: &dyn Fn(u64) -> u64) -> Result<Trimmed, Refu
         heads.sort_by_key(|r| (r.agent, r.seq));
     }
     Ok(Trimmed {
-        body: Body {
-            roots: body.roots,
-            runs,
-        },
+        body: Body::new(body.roots, runs),
         heads,
     })
 }

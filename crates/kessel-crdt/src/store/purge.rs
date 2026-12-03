@@ -524,31 +524,31 @@ fn erase_checkpoint_content(
                     )
                 };
                 text_hit |= gone;
-                out.push(CheckpointRun {
-                    start: EventId {
+                out.push(CheckpointRun::new(
+                    EventId {
                         agent,
                         seq: Seq::new(s0.saturating_add(k)),
                     },
-                    len: e - k,
-                    place: if k == 0 { run.place } else { None },
-                    right: run.right,
-                    prov: run.prov.map(|p| EventId {
+                    e - k,
+                    if k == 0 { run.place } else { None },
+                    run.right,
+                    run.prov.map(|p| EventId {
                         agent: p.agent,
                         seq: Seq::new(p.seq.get().saturating_add(k)),
                     }),
-                    text: piece_text,
-                    collapsed: run.collapsed,
+                    piece_text,
+                    run.collapsed,
                     // r2.2: inside a collapsed run every element but the first has no left child
                     // below C (it would sit between it and the one before) and every element but
                     // the last has a right child below C (the next): a piece keeps the run's bit
                     // at the run's own end only
-                    left_child: if k == 0 { run.left_child } else { false },
-                    right_child: if e == run.len {
+                    if k == 0 { run.left_child } else { false },
+                    if e == run.len {
                         run.right_child
                     } else {
                         run.collapsed
                     },
-                });
+                ));
                 k = e;
             }
         }
@@ -862,30 +862,30 @@ impl Store {
                 }))
             })
             .collect::<Result<Vec<_>, Refusal>>()?;
-        let run = EventRun {
-            agent: by,
-            seq: Seq::new(plan.start),
-            lamport: Lamport::new(lamport),
-            parents: parents
+        let run = EventRun::new(
+            by,
+            Seq::new(plan.start),
+            Lamport::new(lamport),
+            parents
                 .iter()
                 .map(|p| crate::bridge::event_id(*p))
                 .collect::<Result<_, _>>()?,
             segments,
-            meta: RunMeta::default(),
-        };
+            RunMeta::default(),
+        );
         let mut runs = Vec::with_capacity(plan.merges.len() + 1);
         for (seq, lamport, parents) in &plan.merges {
-            runs.push(EventRun {
-                agent: by,
-                seq: Seq::new(*seq),
-                lamport: Lamport::new(*lamport),
-                parents: parents
+            runs.push(EventRun::new(
+                by,
+                Seq::new(*seq),
+                Lamport::new(*lamport),
+                parents
                     .iter()
                     .map(|p| crate::bridge::event_id(*p))
                     .collect::<Result<_, _>>()?,
-                segments: vec![crate::codec::Segment::merge()],
-                meta: RunMeta::default(),
-            });
+                vec![crate::codec::Segment::merge()],
+                RunMeta::default(),
+            ));
         }
         runs.push(run);
         // debug and test builds: a purge's runs too
@@ -893,7 +893,7 @@ impl Store {
         for r in &runs {
             crate::graph::check::assert_written_one_per_line(r);
         }
-        let body = Body { roots, runs };
+        let body = Body::new(roots, runs);
         // a purge past a decoder bound is `ChangeTooLarge` (MPCE-E980), as a local edit's
         let update = encode::update(&body, &self.limits).map_err(too_large)?;
         let plan = if self.write_mutant.is(StoreMutant::SkipRewriteAfter) || false {

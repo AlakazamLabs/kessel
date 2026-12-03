@@ -681,9 +681,15 @@ pub(crate) fn checked_nonce(
 /// A new native store's header (every `Doc::new`, and a fork that becomes a store of its own):
 /// required bit 3 (`FEATURE_REQUIRED_STAMPED_LOG`), required bit 4 (`CHECKPOINT_FLOOR`) and the
 /// host's `nonce` ([`checked_nonce`]).
-pub(crate) fn new_native_header(nonce: [u8; 16]) -> StoreHeader {
+pub(crate) fn new_native_header(nonce: [u8; 16], structured: bool) -> StoreHeader {
+    // Required bit 5 from creation for a list or map schema.
+    let bit5 = if structured {
+        crate::codec::engine_internal::STRUCTURED_ROOTS
+    } else {
+        0
+    };
     StoreHeader::new()
-        .with_required(FEATURE_REQUIRED_STAMPED_LOG | CHECKPOINT_FLOOR)
+        .with_required(FEATURE_REQUIRED_STAMPED_LOG | CHECKPOINT_FLOOR | bit5)
         .with_nonce(nonce)
 }
 
@@ -2691,11 +2697,9 @@ impl Store {
                 if i != 1 || self.index.len() != 1 || self.graph.changes != 0 {
                     return Err(check(i));
                 }
-                // the writer's required bit: a store holding list or map sections
-                // says so in its header
-                if self.header.required & crate::codec::engine_internal::ckpt::CHECKPOINT_LIST_MAP
-                    == 0
-                {
+                // the writer's required bit (bit 5, structured roots): a store holding list or
+                // map sections says so in its header
+                if self.header.required & crate::codec::engine_internal::STRUCTURED_ROOTS == 0 {
                     return Err(check(i));
                 }
                 lp_span!(StTakeCkpt);
@@ -2719,9 +2723,7 @@ impl Store {
                 // the next part, in order, right after record 1 (`owed` above)
                 if p.index != i.saturating_sub(1)
                     || self.index.len() as u64 != i
-                    || self.header.required
-                        & crate::codec::engine_internal::ckpt::CHECKPOINT_LIST_MAP
-                        == 0
+                    || self.header.required & crate::codec::engine_internal::STRUCTURED_ROOTS == 0
                 {
                     return Err(Refusal::CheckpointIncomplete {
                         record: RecordIndex(i),
@@ -3263,15 +3265,9 @@ impl Store {
     /// `run_payload`, taken straight from the decoded record with no per-run allocation once the buffers
     /// have grown. Test builds check every digest, purged runs included, against that path.
     fn walk_digests(&self, body: Body, out: &mut SettledDigests) -> Result<(), Refusal> {
-        let Body { roots, runs } = body;
-        let table = Body {
-            roots,
-            runs: Vec::new(),
-        };
-        let mut one = Body {
-            roots: Vec::with_capacity(1),
-            runs: Vec::with_capacity(1),
-        };
+        let Body { roots, runs, .. } = body;
+        let table = Body::new(roots, Vec::new());
+        let mut one = Body::new(Vec::with_capacity(1), Vec::with_capacity(1));
         let mut buffers = encode::UpdateBuffers::default();
         let mut parents: Vec<RawId> = Vec::new();
         for mut run in runs {
@@ -3583,10 +3579,13 @@ impl Store {
                 .map(|f| {
                     (
                         f.agent.get(),
-                        crate::graph::compact::Floor {
-                            next: f.next,
-                            top_lamport: f.top_lamport.get(),
-                        },
+                        crate::graph::compact::Floor::new(
+                            f.next,
+                            f.top_lamport.get(),
+                            f.top_at_head,
+                        ),
+                        // one bit (version 4): at the head M is F
+                        f.top_at_head,
                     )
                 })
                 .collect();

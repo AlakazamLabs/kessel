@@ -45,6 +45,7 @@ pub(crate) const SEC_GRAPH_FLOOR: u8 = 0x02;
 /// The graph section's tag, version 3: version 2's layout in the
 /// single-replica compacted form (every agent the single-replica writer tiers is in the floor).
 pub(crate) const SEC_GRAPH_SR: u8 = 0x03;
+pub(crate) const SEC_GRAPH_SR_TIERED: u8 = 0x04;
 /// Root section kinds.
 pub(crate) const KIND_TEXT: u8 = 0x01;
 /// The text section's version this codec reads and writes.
@@ -59,8 +60,14 @@ pub const MAX_RECENT: u64 = 64;
 /// Prefix flags.
 pub(crate) const P_TOP_IN_COMPACTED_FRONTIER: u8 = 0x01;
 pub(crate) const P_TOP_IN_FRONTIER: u8 = 0x02;
+/// Floor entry flags (version 4 only): ONE defined bit, its top at the head (a maximal event of the
+/// compacted part, and in the frontier: a version 4 checkpoint compacts to the head, so the two are
+/// one fact). The other seven bits are reserved, required zero: a set one is refused `UnknownField`
+/// at the byte (a later writer's flag), as a prefix's unknown flag is.
+pub(crate) const F_TOP_AT_HEAD: u8 = 0x01;
 
 /// One change of the event graph, as a checkpoint keeps it.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CheckpointChange {
     /// The author.
@@ -79,6 +86,29 @@ pub struct CheckpointChange {
     pub content_digest: Option<[u8; 32]>,
 }
 
+impl CheckpointChange {
+    /// A `CheckpointChange` with every field given (each as its field says).
+    pub fn new(
+        agent: AgentId,
+        seq: Seq,
+        len: u64,
+        lamport: Lamport,
+        parents: Vec<EventId>,
+        at: ApplyPos,
+        content_digest: Option<[u8; 32]>,
+    ) -> CheckpointChange {
+        CheckpointChange {
+            agent,
+            seq,
+            len,
+            lamport,
+            parents,
+            at,
+            content_digest,
+        }
+    }
+}
+
 /// An element's explicit placement in its root's tree: a parent (`None`: the tree root) and
 /// a side.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -93,6 +123,7 @@ pub struct Placement {
 /// all hidden. Its first element has `place` (`None`: the implicit right child of the element
 /// before it, `start − 1`); every later element is the implicit right child of the one before.
 /// Every element has right origin `right`; element k's provenance root is `prov + k`.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CheckpointRun {
     /// The first element.
@@ -120,9 +151,38 @@ pub struct CheckpointRun {
     pub right_child: bool,
 }
 
+impl CheckpointRun {
+    /// A `CheckpointRun` with every field given (each as its field says).
+    #[allow(clippy::too_many_arguments)] // one argument per field, in declaration order
+    pub fn new(
+        start: EventId,
+        len: u64,
+        place: Option<Placement>,
+        right: RightOrigin,
+        prov: Option<EventId>,
+        text: Option<String>,
+        collapsed: bool,
+        left_child: bool,
+        right_child: bool,
+    ) -> CheckpointRun {
+        CheckpointRun {
+            start,
+            len,
+            place,
+            right,
+            prov,
+            text,
+            collapsed,
+            left_child,
+            right_child,
+        }
+    }
+}
+
 /// An agent's compacted prefix: the changes on its line wholly below the stable point (S),
 /// which the checkpoint keeps only as this summary. Its seqs `0 .. next` hold `changes`
 /// changes, compacted away.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CheckpointPrefix {
     /// The agent.
@@ -146,7 +206,36 @@ pub struct CheckpointPrefix {
     pub top_in_frontier: bool,
 }
 
+impl CheckpointPrefix {
+    /// A `CheckpointPrefix` with every field given (each as its field says).
+    #[allow(clippy::too_many_arguments)] // one argument per field, in declaration order
+    pub fn new(
+        agent: AgentId,
+        next: u64,
+        changes: u64,
+        max_at: ApplyPos,
+        recent: Vec<(Seq, Lamport)>,
+        structure: [u8; 32],
+        content: Option<[u8; 32]>,
+        top_in_compacted_frontier: bool,
+        top_in_frontier: bool,
+    ) -> CheckpointPrefix {
+        CheckpointPrefix {
+            agent,
+            next,
+            changes,
+            max_at,
+            recent,
+            structure,
+            content,
+            top_in_compacted_frontier,
+            top_in_frontier,
+        }
+    }
+}
+
 /// One tiered agent's entry in a checkpoint's floor.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CheckpointFloorEntry {
     /// The agent.
@@ -155,9 +244,16 @@ pub struct CheckpointFloorEntry {
     pub next: u64,
     /// The lamport of its event `next − 1` (at least `next − 1`).
     pub top_lamport: Lamport,
+    /// Its top (event `next − 1`) is at the head: a maximal event of the compacted part (what a
+    /// prefix's `top_in_compacted_frontier` says) and in the graph's frontier (a prefix's
+    /// `top_in_frontier`). A version 4 checkpoint compacts to the head, so the two are one fact,
+    /// held as one bit. Held by graph section version 4 only; `false` as read from versions 2 and
+    /// 3, whose tiered agents never have it.
+    pub top_at_head: bool,
 }
 
 /// The floor of a checkpoint's graph (version 2): the tiered agents and the changes they held.
+#[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct CheckpointFloor {
     /// The changes the floor holds (every tiered agent's, and those a returning agent held before
@@ -168,12 +264,44 @@ pub struct CheckpointFloor {
 }
 
 /// One text root's elements, in list order.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CheckpointRoot {
     /// The root's name.
     pub name: String,
     /// Its runs.
     pub runs: Vec<CheckpointRun>,
+}
+
+impl CheckpointRoot {
+    /// A `CheckpointRoot` with every field given (each as its field says).
+    pub fn new(name: String, runs: Vec<CheckpointRun>) -> CheckpointRoot {
+        CheckpointRoot { name, runs }
+    }
+}
+
+impl CheckpointFloorEntry {
+    /// A floor entry with every field given (each as its field says).
+    pub fn new(
+        agent: AgentId,
+        next: u64,
+        top_lamport: Lamport,
+        top_at_head: bool,
+    ) -> CheckpointFloorEntry {
+        CheckpointFloorEntry {
+            agent,
+            next,
+            top_lamport,
+            top_at_head,
+        }
+    }
+}
+
+impl CheckpointFloor {
+    /// A floor with every field given (each as its field says).
+    pub fn new(changes: u64, agents: Vec<CheckpointFloorEntry>) -> CheckpointFloor {
+        CheckpointFloor { changes, agents }
+    }
 }
 
 /// A checkpoint record's body.
@@ -262,12 +390,21 @@ pub enum GraphVersion {
     /// Tag `0x03`: version 2's layout, the single-replica compacted form: no prefix
     /// single-replica mode would tier (its canon, checked on read).
     V3,
+    /// Tag `0x04` (0.0.2): version 2's layout with each floor entry's flags byte (one bit), the
+    /// single-replica tiered form: every agent in the floor, no prefix, no listed change (its
+    /// canon, checked on read).
+    V4,
 }
 
 impl GraphVersion {
-    /// Whether the section carries the floor block (versions 2 and 3).
+    /// Whether the section carries the floor block (versions 2, 3 and 4).
     pub fn has_floor(self) -> bool {
         self != GraphVersion::V1
+    }
+
+    /// Whether each floor entry carries its flags byte (version 4).
+    pub(crate) fn has_floor_flags(self) -> bool {
+        self == GraphVersion::V4
     }
 
     /// The version a known tag names (`None`: a tag this codec doesn't know).
@@ -276,6 +413,7 @@ impl GraphVersion {
             SEC_GRAPH => Some(GraphVersion::V1),
             SEC_GRAPH_FLOOR => Some(GraphVersion::V2),
             SEC_GRAPH_SR => Some(GraphVersion::V3),
+            SEC_GRAPH_SR_TIERED => Some(GraphVersion::V4),
             _ => None,
         }
     }
@@ -286,6 +424,7 @@ impl GraphVersion {
             GraphVersion::V1 => SEC_GRAPH,
             GraphVersion::V2 => SEC_GRAPH_FLOOR,
             GraphVersion::V3 => SEC_GRAPH_SR,
+            GraphVersion::V4 => SEC_GRAPH_SR_TIERED,
         }
     }
 }
@@ -332,8 +471,8 @@ pub(crate) fn graph_version_of(entry: &[u8]) -> Result<Option<GraphVersion>, Dec
     }
 }
 
-/// The graph section's reader and its version, by its tag (`SEC_GRAPH`, `SEC_GRAPH_FLOOR` or
-/// `SEC_GRAPH_SR`); any other tag is unknown (`E165`), as a version this codec doesn't know.
+/// The graph section's reader and its version, by its tag (`SEC_GRAPH`, `SEC_GRAPH_FLOOR`,
+/// `SEC_GRAPH_SR` or `SEC_GRAPH_SR_TIERED`); any other tag is unknown (`E165`), as a version this codec doesn't know.
 fn section<'a>(r: &mut Reader<'a>) -> Result<(Reader<'a>, GraphVersion), DecodeRefusal> {
     let at = r.offset();
     let v = GraphVersion::of_tag(r.u8()?).ok_or(DecodeRefusal::UnknownField { at })?;
@@ -676,9 +815,11 @@ pub(crate) struct GraphCanon {
     pub(crate) floor_at: usize,
     pub(crate) floor_below_agents: bool,
     pub(crate) floor_nonzero_empty: bool,
-    /// The prefixes' offset; under version 3, a prefix the single-replica writer would tier.
+    /// The prefixes' offset; under version 3, a prefix the single-replica writer would tier; the
+    /// prefix count (version 4 holds none).
     pub(crate) prefixes_at: usize,
     pub(crate) sr_tiered: bool,
+    pub(crate) prefixes: usize,
     /// The change count's offset and the count (the changes listed above the prefixes).
     pub(crate) changes_at: usize,
     pub(crate) listed: usize,
@@ -706,14 +847,26 @@ pub(crate) fn canon(g: &GraphCanon, plain: Option<u64>) -> Result<(), DecodeRefu
     if g.floor_nonzero_empty {
         return Err(DecodeRefusal::NonCanonical { at: g.floor_at });
     }
+    sr_form_canon(g)?;
+    if plain.is_some_and(|b| b != g.doc_bytes) {
+        return Err(DecodeRefusal::NonCanonical { at: g.doc_bytes_at });
+    }
+    Ok(())
+}
+
+/// [`canon`]'s single-replica form rules (versions 3 and 4).
+fn sr_form_canon(g: &GraphCanon) -> Result<(), DecodeRefusal> {
+    if false {
+        return Ok(());
+    }
     if g.version == GraphVersion::V3 && g.sr_tiered {
         return Err(DecodeRefusal::NonCanonical { at: g.prefixes_at });
     }
-    if g.version == GraphVersion::V3 && g.listed != 0 {
-        return Err(DecodeRefusal::NonCanonical { at: g.changes_at });
+    if g.version == GraphVersion::V4 && g.prefixes != 0 {
+        return Err(DecodeRefusal::NonCanonical { at: g.prefixes_at });
     }
-    if plain.is_some_and(|b| b != g.doc_bytes) {
-        return Err(DecodeRefusal::NonCanonical { at: g.doc_bytes_at });
+    if matches!(g.version, GraphVersion::V3 | GraphVersion::V4) && g.listed != 0 {
+        return Err(DecodeRefusal::NonCanonical { at: g.changes_at });
     }
     Ok(())
 }
@@ -728,11 +881,13 @@ pub(crate) fn roots_text_bytes(roots: &[CheckpointRoot]) -> u64 {
         .fold(0, u64::saturating_add)
 }
 
-/// The floor block of a version 2 graph section (after the prefixes): its change count, then its
-/// tiered agents, strictly ascending, none with a prefix, each `top_lamport ≥ next − 1`.
+/// The floor block of a version 2, 3 or 4 graph section (after the prefixes): its change count, then
+/// its tiered agents, strictly ascending, none with a prefix, each `top_lamport ≥ next − 1`; at
+/// version 4 each followed by its flags byte (M `0x01`, F `0x02`; any other bit `NonCanonical`).
 fn read_floor(
     st: &mut Reader<'_>,
     prefixes: &[CheckpointPrefix],
+    flags: bool,
     budget: &mut Budget,
 ) -> Result<CheckpointFloor, DecodeRefusal> {
     let changes = st.js()?;
@@ -749,10 +904,21 @@ fn read_floor(
         if !ascending || prefixed || top_lamport < next.saturating_sub(1) {
             return Err(DecodeRefusal::NonCanonical { at: fat });
         }
+        let f = if flags {
+            let bat = st.offset();
+            let b = st.u8()?;
+            if b & !F_TOP_AT_HEAD != 0 {
+                return Err(DecodeRefusal::UnknownField { at: bat });
+            }
+            b
+        } else {
+            0
+        };
         agents.push(CheckpointFloorEntry {
             agent,
             next,
             top_lamport: Lamport::new(top_lamport),
+            top_at_head: f & F_TOP_AT_HEAD != 0,
         });
     }
     Ok(CheckpointFloor { changes, agents })
@@ -782,7 +948,7 @@ pub(crate) fn read_graph(
     }
     let floor_at = st.offset();
     let floor = if version.has_floor() {
-        read_floor(&mut st, &prefixes, budget)?
+        read_floor(&mut st, &prefixes, version.has_floor_flags(), budget)?
     } else {
         CheckpointFloor::default()
     };
@@ -840,6 +1006,7 @@ pub(crate) fn read_graph(
         floor_nonzero_empty,
         prefixes_at,
         sr_tiered,
+        prefixes: prefixes.len(),
         changes_at,
         listed: changes.len(),
     };
@@ -944,7 +1111,8 @@ pub(crate) fn write_checkpoint_at(w: &mut Writer, c: &Checkpoint, v: GraphVersio
         }
         g.u8(flags);
     }
-    // versions 2 and 3: the floor, after the prefixes
+    // versions 2, 3 and 4: the floor, after the prefixes (version 4: each entry's flags byte;
+    // flags given at an earlier version are lost, which the encoder's decode-back refuses)
     if v.has_floor() {
         g.varint(c.floor.changes);
         g.varint(c.floor.agents.len() as u64);
@@ -952,6 +1120,9 @@ pub(crate) fn write_checkpoint_at(w: &mut Writer, c: &Checkpoint, v: GraphVersio
             g.varint(f.agent.get());
             g.varint(f.next);
             g.varint(f.top_lamport.get());
+            if v.has_floor_flags() {
+                g.u8(floor_flags(f));
+            }
         }
     }
     g.varint(c.changes.len() as u64);
@@ -1033,6 +1204,15 @@ pub(crate) fn write_checkpoint_at(w: &mut Writer, c: &Checkpoint, v: GraphVersio
         body.lp(&s.out);
         body.bytes(&t.out);
         w.lp(&body.out);
+    }
+}
+
+/// A floor entry's flags byte (version 4).
+pub(crate) fn floor_flags(f: &CheckpointFloorEntry) -> u8 {
+    if f.top_at_head {
+        F_TOP_AT_HEAD
+    } else {
+        0
     }
 }
 

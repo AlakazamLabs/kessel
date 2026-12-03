@@ -82,12 +82,20 @@ pub enum Side {
 
 /// A piece of an insert's provenance: `len` consecutive inserted scalars
 /// whose provenance root is `root.seq + k` (for `Some`), or their own (for `None`).
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ProvPiece {
     /// The first scalar's root, or `None`: each is its own root.
     pub root: Option<EventId>,
     /// How many scalars (≥ 1).
     pub len: u64,
+}
+
+impl ProvPiece {
+    /// A `ProvPiece` with every field given (each as its field says).
+    pub fn new(root: Option<EventId>, len: u64) -> ProvPiece {
+        ProvPiece { root, len }
+    }
 }
 
 /// A piece of an insert's content: text, or a purged run that keeps only its scalar count.
@@ -113,6 +121,7 @@ impl ContentPiece {
 /// placement; scalar `k ≥ 1` is placed right after scalar `k − 1` (left origin scalar
 /// `k − 1`, the same right origin, `Side::Right`): the run of a typed or pasted string
 /// ([`TextInsert::placement_at`]).
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TextInsert {
     /// Index into the body's root table.
@@ -129,6 +138,29 @@ pub struct TextInsert {
     pub provenance: Vec<ProvPiece>,
     /// Content pieces covering `len` scalars exactly (content section).
     pub content: Vec<ContentPiece>,
+}
+
+impl TextInsert {
+    /// A `TextInsert` with every field given (each as its field says).
+    pub fn new(
+        root: u32,
+        len: u64,
+        left: LeftOrigin,
+        right: RightOrigin,
+        side: Side,
+        provenance: Vec<ProvPiece>,
+        content: Vec<ContentPiece>,
+    ) -> TextInsert {
+        TextInsert {
+            root,
+            len,
+            left,
+            right,
+            side,
+            provenance,
+            content,
+        }
+    }
 }
 
 impl TextInsert {
@@ -387,6 +419,7 @@ impl Segment {
 /// Mirrors `kessel-crdt`'s `GroupId` and `ChangeMeta`. **Store records only**: a
 /// wire update carries neither (grouping and host metadata are the host's), so a decoded
 /// update's runs always have the default (empty) meta.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
 pub struct RunMeta {
     /// The undo group token.
@@ -395,10 +428,18 @@ pub struct RunMeta {
     pub tags: Vec<u8>,
 }
 
+impl RunMeta {
+    /// A `RunMeta` with every field given (each as its field says).
+    pub fn new(group: Option<u64>, tags: Vec<u8>) -> RunMeta {
+        RunMeta { group, tags }
+    }
+}
+
 /// A run of events of one agent with consecutive seqs `seq .. seq + len`: one change.
 /// The first event has `parents` and `lamport`; event `k ≥ 1` has the single
 /// parent `(agent, seq + k − 1)` and lamport `lamport + k`, so neither is encoded
 /// past the first. The segments take the run's seqs in order.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct EventRun {
     /// The author.
@@ -414,6 +455,27 @@ pub struct EventRun {
     pub segments: Vec<Segment>,
     /// The change's metadata (store records only; empty in an update).
     pub meta: RunMeta,
+}
+
+impl EventRun {
+    /// A `EventRun` with every field given (each as its field says).
+    pub fn new(
+        agent: AgentId,
+        seq: Seq,
+        lamport: Lamport,
+        parents: Vec<EventId>,
+        segments: Vec<Segment>,
+        meta: RunMeta,
+    ) -> EventRun {
+        EventRun {
+            agent,
+            seq,
+            lamport,
+            parents,
+            segments,
+            meta,
+        }
+    }
 }
 
 impl EventRun {
@@ -444,6 +506,7 @@ impl EventRun {
 /// An event body: the roots it touches and its runs, in canonical order (roots strictly
 /// ascending by bytes, each used; runs strictly ascending by `(lamport, agent, seq)`).
 /// Overlapping seq ranges are not the codec's to refuse: admission does (`MPCE-E178`).
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
 pub struct Body {
     /// Root names (1..=`Limits::root_name_bytes` bytes of UTF-8), strictly ascending by
@@ -451,6 +514,13 @@ pub struct Body {
     pub roots: Vec<String>,
     /// The runs.
     pub runs: Vec<EventRun>,
+}
+
+impl Body {
+    /// A `Body` with every field given (each as its field says).
+    pub fn new(roots: Vec<String>, runs: Vec<EventRun>) -> Body {
+        Body { roots, runs }
+    }
 }
 
 impl Body {

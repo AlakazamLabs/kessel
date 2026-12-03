@@ -22,7 +22,7 @@
 //! hunks over the text before gives the text after; inserted and deleted runs carry their
 //! element IDs and provenance roots.
 //!
-//! **Structured roots** (not opened in this release: `MPCE-E1003`). Movable-list and map roots
+//! **Structured roots**. Movable-list and map roots
 //! run on the same core (`lists`, `engine_struct`): their ops are structured segments of the same
 //! runs, admitted
 //! through the same door with the structured check, integrated in the same apply, and reported
@@ -359,8 +359,9 @@ struct Texts {
 
 /// The per-agent changes of one S advance: `(agent, old_mark, new_mark)`, ascending by agent, each
 /// with `old_mark < new_mark` (seqs `0 .. mark` are in S; an agent new to S has `old_mark` 0). The
-/// S step reads what moved from its own marks; this diff is the debug builds' cross-check.
-#[cfg(debug_assertions)]
+/// S step reads what moved from its own marks; this diff is the debug builds' cross-check
+/// (and `unstable-verify-shortcuts`' S10 in a release build).
+#[cfg(any(debug_assertions, feature = "unstable-verify-shortcuts"))]
 pub(crate) fn stable_advance_of(
     before: &[(u64, u64)],
     after: &[(u64, u64)],
@@ -1055,9 +1056,20 @@ macro_rules! planted_s {
 }
 use planted_s;
 
+#[cfg(feature = "unstable-verify-shortcuts")]
+macro_rules! verify_skipped {
+    ($doc:expr, $m:ident) => {
+        false
+    };
+}
+
+#[cfg(all(feature = "unstable-verify-shortcuts", not(debug_assertions)))]
+macro_rules! verify_ran {
+    ($n:expr) => {};
+}
+
 /// Validate a schema: names 1–64 bytes, unique, no NUL or `/`; text, movable-list and map
-/// roots (list and map roots are not opened in this release: `MPCE-E1003`). The names sorted
-/// by bytes (the codec's table order), with their kinds.
+/// roots. The names sorted by bytes (the codec's table order), with their kinds.
 fn text_roots(schema: &Schema) -> R<(Vec<String>, Vec<RootKind>)> {
     let mut roots: Vec<(String, RootKind)> = Vec::new();
     for r in &schema.roots {
@@ -1075,18 +1087,6 @@ fn text_roots(schema: &Schema) -> R<(Vec<String>, Vec<RootKind>)> {
         }
         roots.push((n.clone(), r.kind));
     }
-    // MPCE-E1003: no movable-list or map root opens in this release.
-    // Every open runs through here first: a new
-    // document, and a load from the log, a checkpoint or a stream.
-    if let Some(r) = schema
-        .roots
-        .iter()
-        .find(|r| !matches!(r.kind, RootKind::Text))
-    {
-        return Err(Refusal::RootKindNotNative {
-            root: r.name.clone(),
-        });
-    }
     roots.sort_by(|a, b| a.0.cmp(&b.0));
     if roots.windows(2).any(|w| matches!(w, [a, b] if a.0 == b.0)) {
         return Err(Refusal::BadSchema);
@@ -1102,7 +1102,7 @@ fn merge_prov(a: &[ProvPiece], la: u64, b: &[ProvPiece], lb: u64) -> Vec<ProvPie
     if a.is_empty() && b.is_empty() {
         return Vec::new();
     }
-    let own = |l| vec![ProvPiece { root: None, len: l }];
+    let own = |l| vec![ProvPiece::new(None, l)];
     let mut out: Vec<ProvPiece> = Vec::new();
     let a = if a.is_empty() { own(la) } else { a.to_vec() };
     let b = if b.is_empty() { own(lb) } else { b.to_vec() };
@@ -1196,7 +1196,7 @@ fn body_of(names: &[String], runs: Vec<EventRun>) -> R<Body> {
         out.push(r);
     }
     out.sort_by_key(|r| (r.lamport, r.agent, r.seq));
-    Ok(Body { roots, runs: out })
+    Ok(Body::new(roots, out))
 }
 
 fn seg_root(s: &Segment) -> R<u32> {
@@ -1215,14 +1215,14 @@ fn merge_runs(
     plan.merges
         .iter()
         .map(|(seq, lamport, parents)| {
-            Ok(EventRun {
+            Ok(EventRun::new(
                 agent,
-                seq: Seq::new(*seq),
-                lamport: Lamport::new(*lamport),
-                parents: parents.iter().map(|p| eid(*p)).collect::<R<Vec<_>>>()?,
-                segments: vec![Segment::merge()],
-                meta: meta.clone(),
-            })
+                Seq::new(*seq),
+                Lamport::new(*lamport),
+                parents.iter().map(|p| eid(*p)).collect::<R<Vec<_>>>()?,
+                vec![Segment::merge()],
+                meta.clone(),
+            ))
         })
         .collect()
 }
@@ -2550,6 +2550,20 @@ impl Doc {
             } else {
                 count!(CountRefAtHead, 1);
             }
+            // the shortcut answers as the walk would (test builds: every time it fires, with a
+            // smaller cap so long tests stay quick; past it,
+            // the walk has no answer to compare)
+            #[cfg(feature = "unstable-verify-shortcuts")]
+            // the published crate drops the #[cfg(test)] counter; the nested if keeps the counter's meaning
+            #[allow(clippy::collapsible_if)]
+            {
+                let skip = verify_skipped!(self, HeadIgnoresFrontier);
+                if !skip {
+                    if Self::walk_to(view, None, parents, t, lt, 512) == Some(false) {
+                        shortcut_disagreed!("V07");
+                    }
+                }
+            }
             return Ok(true);
         }
         span!(CuRefWalk);
@@ -2587,6 +2601,22 @@ impl Doc {
         if let Some(a) = planned {
             // work_spent: the planned walk's raw pops count as the capped walk's do
             self.refusals.add_walk_pops(view.take_pops());
+            // the plan answers as the unsplit walk would (test builds:
+            // every planned answer, against the walk without the plan where it answers within its
+            // smaller cap)
+            #[cfg(feature = "unstable-verify-shortcuts")]
+            // the published crate drops the #[cfg(test)] counter; the nested if keeps the counter's meaning; also guards an edition bump, where clippy collapses if-let chains
+            #[allow(clippy::collapsible_if)]
+            {
+                let skip = verify_skipped!(self, LineJumpSkipsExternal);
+                if !skip {
+                    if let Some(b) = Self::walk_to(view, None, parents, t, lt, 512) {
+                        if a != b {
+                            shortcut_disagreed!("V08");
+                        }
+                    }
+                }
+            }
             return Ok(a);
         }
         if query == RefQuery::RuleC {
@@ -2602,6 +2632,22 @@ impl Doc {
         }
         let r = Self::walk_to(view, Some(head), parents, t, lt, CAUSAL_WALK_CAP);
         self.refusals.add_walk_pops(view.take_pops());
+        // the agent-line jump changes the walk's length, never its answer (test builds: every
+        // walk, against the walk without it where that one
+        // answers within its smaller cap)
+        #[cfg(feature = "unstable-verify-shortcuts")]
+        // the published crate drops the #[cfg(test)] counter; the nested if keeps the counter's meaning; also guards an edition bump, where clippy collapses if-let chains
+        #[allow(clippy::collapsible_if)]
+        {
+            let skip = verify_skipped!(self, LineJumpSkipsExternal);
+            if !skip {
+                if let (Some(a), Some(b)) = (r, Self::walk_to(view, None, parents, t, lt, 512)) {
+                    if a != b {
+                        shortcut_disagreed!("V09");
+                    }
+                }
+            }
+        }
         r.ok_or(Refusal::Budget {
             needed: CAUSAL_WALK_CAP,
             spent: crate::refusal::WorkSpent::ZERO,
@@ -3701,6 +3747,9 @@ impl Doc {
         let plan = phase!(SsGraph, self.store.graph.plan_stable(ids, compaction)?);
         #[cfg(debug_assertions)]
         let marks_before = self.store.graph.stable_marks();
+        // unstable-verify-shortcuts in a release build: the same check (S10), added beside it
+        #[cfg(all(feature = "unstable-verify-shortcuts", not(debug_assertions)))]
+        let marks_before_v = self.store.graph.stable_marks();
         let mut moved = crate::graph::stable::Moved::new();
         let cs = plan.compacts.clone();
         let collapses = cs.is_some();
@@ -3753,7 +3802,6 @@ impl Doc {
                 .min();
             phase!(SsIndex, self.store.compact_index(lowest_kept));
         }
-        // what moved, for the text layer's hook, which the caller calls
         #[cfg(debug_assertions)]
         {
             let diffed = stable_advance_of(&marks_before, &self.store.graph.stable_marks());
@@ -3761,6 +3809,13 @@ impl Doc {
                 moved, diffed,
                 "STABLE-MARKS: the step's moved marks differ from the marks' diff"
             );
+        }
+        #[cfg(all(feature = "unstable-verify-shortcuts", not(debug_assertions)))]
+        {
+            verify_ran!(10);
+            if moved != stable_advance_of(&marks_before_v, &self.store.graph.stable_marks()) {
+                shortcut_disagreed!("V10");
+            }
         }
         Ok(moved)
     }
@@ -3993,6 +4048,30 @@ impl Doc {
     }
 }
 
+/// unstable-verify-shortcuts in a release build (S14): the element reads `RootText::around_pieces`
+/// stands for, as `changed_since`'s debug builds walk them.
+#[cfg(all(feature = "unstable-verify-shortcuts", not(debug_assertions)))]
+fn around_walked(rt: &RootText, id: RawId, len: u64) -> R<Vec<(u64, u64)>> {
+    let mut want = Vec::new();
+    for (_, _, live, start, bytes) in rt.pieces_of(id, len)? {
+        let (a, b) = if live {
+            (start, start + bytes)
+        } else {
+            (start, start)
+        };
+        let lo = match rt.live_before(a)? {
+            Some(e) => rt.offset_of(e)?.unwrap_or(a),
+            None => a,
+        };
+        let hi = match rt.live_at(b)? {
+            Some(e) => b + rt.resolve(e, true)?.map_or(0, |end| end - b),
+            None => b,
+        };
+        want.push((lo, hi));
+    }
+    Ok(want)
+}
+
 /// The text layer's pieces of an insert: split where content or provenance pieces change.
 fn pieces_of(x: &TextInsert) -> R<Vec<Piece>> {
     let mut prov: Vec<(Option<RawId>, u64)> = x
@@ -4205,7 +4284,9 @@ impl Doc {
     /// Also returns whether the root table came out as it went in.
     #[cfg(feature = "unstable-multi-writer")]
     fn record_body_moved(&self, body: Body, in_order: &[usize]) -> Result<(Body, bool), Refusal> {
-        let Body { roots, runs: all } = body;
+        let Body {
+            roots, runs: all, ..
+        } = body;
         let mut runs: Vec<EventRun> = Vec::with_capacity(in_order.len());
         let mut want = in_order.iter().copied().peekable();
         for (i, r) in all.into_iter().enumerate() {
@@ -4213,10 +4294,7 @@ impl Doc {
                 runs.push(r);
             }
         }
-        let names = Body {
-            roots,
-            runs: Vec::new(),
-        };
+        let names = Body::new(roots, Vec::new());
         for r in &mut runs {
             for s in r.segments.iter_mut().filter(|s| !s.is_merge()) {
                 let name = names.root_name(seg_root(s)?).ok_or(bug("segment root"))?;
@@ -4919,10 +4997,7 @@ impl Doc {
         let (body, trimmed) = (cut.body, !cut.heads.is_empty());
         let mut peer_signals: Vec<crate::signal::PeerSignal> = Vec::new();
         let below_heads: Option<Vec<crate::graph::DecodedRun>> = if trimmed {
-            let heads = Body {
-                roots: body.roots.clone(),
-                runs: cut.heads,
-            };
+            let heads = Body::new(body.roots.clone(), cut.heads);
             Some(
                 body_runs_for(&heads, BodyFrom::Wire, limits, &|_, _| true)?
                     .into_iter()
@@ -5566,8 +5641,10 @@ impl Engine for Doc {
         check_part_cap(&config.limits)?;
         let names = text_roots(&schema)?;
         let epoch = config.epoch.unwrap_or(crate::codec::id::Epoch::new(0));
-        // a native store: required bit 3 and the host's nonce
-        let header = store::new_native_header(nonce);
+        // a native store: required bit 3 and the host's nonce; bit 5 (structured roots) from
+        // creation when the schema has a list or map root
+        let structured = names.1.iter().any(|k| !matches!(k, RootKind::Text));
+        let header = store::new_native_header(nonce, structured);
         let mut store = Store::new(config.digest_key.clone(), config.limits, epoch, header)
             .with_secret(&config.digest_key, config.store_secret.as_ref());
         store.graph.resident_cap = config.resident_cap;
@@ -5631,6 +5708,24 @@ impl Engine for Doc {
                 config.resident_cap
             )
         )?;
+        // MPCE-E1040: a store saved in single-replica form (record
+        // 1's graph section version 4, as the pass verified it) keeps no per-writer chain for its
+        // floored agents, so it opens only in the mode; nothing was opened. Planted (tests only,
+        // never shipped): the multi-writer load is let through.
+        if !config.single_replica && !false {
+            if let Some(v) = &verified {
+                if matches!(
+                    crate::store::found_version(v.bytes()),
+                    Ok(Some(GraphVersion::V4))
+                ) {
+                    return Err(LoadFailure {
+                        refusal: Refusal::SingleReplicaStore,
+                        record: Some(RecordIndex(1)),
+                        valid_prefix: 1,
+                    });
+                }
+            }
+        }
         store.graph.resident_cap = config.resident_cap;
         let mut doc = lp!(Fresh, Doc::fresh(schema, config, names, store)).map_err(|refusal| {
             LoadFailure {
@@ -6230,6 +6325,17 @@ impl Engine for Doc {
         if !self.config.single_replica {
             return Ok(());
         }
+        // MPCE-E1040: a document on a store saved in single-replica
+        // form (record 1's graph section version 4) stays in the mode; nothing changed
+        if self.store.checkpoint_at().is_some() {
+            let one = RecordIndex(1);
+            let entry = records
+                .read_cow(one)
+                .ok_or(Refusal::StoreCorrupt { record: one })?;
+            if crate::store::found_version(&entry)? == Some(GraphVersion::V4) {
+                return Err(Refusal::SingleReplicaStore);
+            }
+        }
         // the S record the sync layer starts from is durable first (MPCE-E580: still in the mode)
         self.store.s_record_held(records)?;
         // test-only bug: the flag stays set
@@ -6286,6 +6392,15 @@ impl Engine for Doc {
                 ops, walked,
                 "the op log's kept heap differs from a walk of its ops"
             );
+        }
+        // unstable-verify-shortcuts in a release build: the same walk (S13), added beside it
+        #[cfg(all(feature = "unstable-verify-shortcuts", not(debug_assertions)))]
+        if self.resident {
+            let walked = self.ops.map.heap_bytes() as u64
+                + self.ops.iter().map(|(_, r)| op_heap_bytes(r)).sum::<u64>();
+            if ops != walked {
+                shortcut_disagreed!("V13");
+            }
         }
         let graph = m.heap_bytes;
         // the store's record index (one entry per record, the log positions, the inserts)
@@ -6671,14 +6786,14 @@ impl Doc {
             .filter(|s| matches!(s.1, Segment::TextInsert(_)))
             .count() as u64;
         if n <= 1 || place_fits(inserts, probe) {
-            return Ok(Placed::One(EventRun {
+            return Ok(Placed::One(EventRun::new(
                 agent,
-                seq: Seq::new(segs.first().map_or(start, |s| s.0)),
-                lamport: Lamport::new(lamport),
+                Seq::new(segs.first().map_or(start, |s| s.0)),
+                Lamport::new(lamport),
                 parents,
-                segments: segs.into_iter().map(|(_, s)| s).collect(),
+                segs.into_iter().map(|(_, s)| s).collect(),
                 meta,
-            }));
+            )));
         }
         let limits = self.author_limits();
         // the run of segments `i .. j` (their seqs, its lamport and parents)
@@ -6689,19 +6804,18 @@ impl Doc {
             } else {
                 vec![eid(RawId::new(agent.get(), first.saturating_sub(1)))?]
             };
-            Ok(EventRun {
+            Ok(EventRun::new(
                 agent,
-                seq: Seq::new(first),
-                lamport: Lamport::new(lamport.saturating_add(first - start)),
-                parents: ps,
-                segments: segs
-                    .get(i..j)
+                Seq::new(first),
+                Lamport::new(lamport.saturating_add(first - start)),
+                ps,
+                segs.get(i..j)
                     .unwrap_or_default()
                     .iter()
                     .map(|s| s.1.clone())
                     .collect(),
-                meta: meta.clone(),
-            })
+                meta.clone(),
+            ))
         };
         // whether the run fits one frame within the placement bound, on its PURGED encoding:
         // every text insert's content erased to `ContentPiece::Purged`
@@ -7067,16 +7181,14 @@ impl Doc {
                                     prov: Some(raw(r.start)),
                                 });
                                 match prov_pieces.last_mut() {
-                                    Some(ProvPiece { root: Some(x), len })
-                                        if x.agent == r.start.agent
-                                            && x.seq.checked_add(*len) == Some(r.start.seq) =>
+                                    Some(ProvPiece {
+                                        root: Some(x), len, ..
+                                    }) if x.agent == r.start.agent
+                                        && x.seq.checked_add(*len) == Some(r.start.seq) =>
                                     {
                                         *len += r.len
                                     }
-                                    _ => prov_pieces.push(ProvPiece {
-                                        root: Some(r.start),
-                                        len: r.len,
-                                    }),
+                                    _ => prov_pieces.push(ProvPiece::new(Some(r.start), r.len)),
                                 }
                             }
                         }
@@ -7104,25 +7216,25 @@ impl Doc {
                         t.note_new(first_id, n);
                     }
                     let to_e = |x: Option<RawId>| x.map(eid).transpose();
-                    let ins = TextInsert {
-                        root: root32,
-                        len: n,
-                        left: match to_e(left)? {
+                    let ins = TextInsert::new(
+                        root32,
+                        n,
+                        match to_e(left)? {
                             Some(e) => LeftOrigin::Elem(e),
                             None => LeftOrigin::Start,
                         },
-                        right: match to_e(ro)? {
+                        match to_e(ro)? {
                             Some(e) => RightOrigin::Elem(e),
                             None => RightOrigin::End,
                         },
-                        side: if side == Side::Left {
+                        if side == Side::Left {
                             CSide::Left
                         } else {
                             CSide::Right
                         },
-                        provenance: prov_pieces,
-                        content: vec![ContentPiece::Text(h.insert.clone())],
-                    };
+                        prov_pieces,
+                        vec![ContentPiece::Text(h.insert.clone())],
+                    );
                     push_seg(&mut segs, agent, first, Segment::TextInsert(ins));
                 }
                 shift += h.insert.len() as i64 - del_bytes as i64;
@@ -7145,10 +7257,7 @@ impl Doc {
             });
         }
         let build = phase_guard!(EditBuildRun);
-        let meta = RunMeta {
-            group: opts.group.map(|g| g.0),
-            tags: opts.meta.0.clone(),
-        };
+        let meta = RunMeta::new(opts.group.map(|g| g.0), opts.meta.0.clone());
         // the merges carry the change's group and tags: one change, one group (they have no op,
         // so an undo of the group inverts nothing of theirs)
         let merges = merge_runs(&plan, agent, &meta)?;
@@ -7363,10 +7472,7 @@ fn truncate_run(run: &EventRun, k: u64) -> EventRun {
                         break;
                     }
                     let m = p.len.min(need);
-                    prov.push(ProvPiece {
-                        root: p.root,
-                        len: m,
-                    });
+                    prov.push(ProvPiece::new(p.root, m));
                     need -= m;
                 }
                 x.provenance = prov;
@@ -7660,7 +7766,6 @@ impl History for Doc {
                         // a deletion: the live scalars on each side of where it is now
                         for (id, len) in gone {
                             let around = rt.around_pieces(id, len)?;
-                            // debug builds: the element reads they stand for
                             #[cfg(debug_assertions)]
                             {
                                 let mut want = Vec::new();
@@ -7686,6 +7791,19 @@ impl History for Doc {
                                     around, want,
                                     "changed_since: the scalars around a deletion"
                                 );
+                            }
+                            // unstable-verify-shortcuts in a release build: the same reads (S14), added beside it;
+                            // a refusal of the walk is a disagreement
+                            #[cfg(all(
+                                feature = "unstable-verify-shortcuts",
+                                not(debug_assertions)
+                            ))]
+                            {
+                                verify_ran!(14);
+                                if !matches!(around_walked(rt, id, len), Ok(ref want) if *want == around)
+                                {
+                                    shortcut_disagreed!("V14");
+                                }
                             }
                             for (lo, hi) in around {
                                 if lo < hi {
@@ -7773,12 +7891,15 @@ impl Doc {
                 )
             })
             .collect();
-        // a tiered agent's top is in C, never one of its maximal events
-        tops.extend(
-            cp.iter()
-                .flat_map(|(c, _)| c.floor.agents.iter())
-                .map(|f| (RawId::new(f.agent.get(), f.next - 1), false)),
-        );
+        // a tiered agent's top: one of C's maximal events when it is at the head (graph section
+        // version 4's flag; versions 2 and 3 read it false, their tiered tops never are).
+        let planted = false;
+        tops.extend(cp.iter().flat_map(|(c, _)| c.floor.agents.iter()).map(|f| {
+            (
+                RawId::new(f.agent.get(), f.next - 1),
+                f.top_at_head && !planted,
+            )
+        }));
         let mut c_done = tops.is_empty();
         loop {
             while let Some(x) = work.pop() {
@@ -7868,6 +7989,21 @@ const fn sr_leaves_default() -> bool {
     false
 }
 
+/// Whether the single-replica writer writes the OLD tier split under version 3 (tests only:
+/// [`SR_TIER_OLD_SPLIT`]); otherwise it tiers every agent
+/// with no listed change under version 4.
+fn sr_tier_old_split() -> bool {
+    false
+}
+
+fn sr_graph_version() -> GraphVersion {
+    if sr_tier_old_split() {
+        GraphVersion::V3
+    } else {
+        GraphVersion::V4
+    }
+}
+
 impl Doc {
     fn checkpoint_body_at(
         &self,
@@ -7881,7 +8017,7 @@ impl Doc {
             g.deferred_units
                 .add(crate::graph::work::units(read, 0, g.charge_m()));
         }
-        let body = match self.sr_compacted(records, &owed)? {
+        let body = match self.sr_compacted(records, &owed, exact)? {
             Some((w, units)) => {
                 g.ckpt_compaction.add(units);
                 w.checkpoint_body_of(&owed, v)?
@@ -7900,7 +8036,6 @@ impl Doc {
     /// rule fires: `Graph::compaction_fires`).
     /// `None` outside the mode, and when every change is compacted. A refusal refuses the
     /// writer; this document is unchanged.
-    /// (Planted, tests only: never compacted, the form before the compacting cut.)
     ///
     /// The digests the compaction chains are `owed` ([`Doc::checkpoint_body`]'s, read once from
     /// `records`), put into the copy before the step, so the step reads no record: a fork's cut
@@ -7911,9 +8046,10 @@ impl Doc {
         &self,
         records: &dyn RecordSource,
         owed: &SettledDigests,
+        standalone: bool,
     ) -> R<Option<Scratch>> {
         let g = &self.store.graph;
-        let skip = false;
+        let skip = false || (standalone && false);
         if !self.config.single_replica || skip || g.changes <= g.compacted {
             return Ok(None);
         }
@@ -8044,10 +8180,10 @@ impl Doc {
 
     /// Whether the checkpoint writer TIERS agent `a`:
     /// writes its floor instead of its prefix, so a load (and the idle adopt's swap,
-    /// which is one) keeps only that. 'Nothing can still name its changes', from the code, in
-    /// single-replica mode's compacted form: its line is wholly compacted (no listed change of it,
-    /// and none listed at all), and its top is neither a maximal event of C (S on load, the cursor's
-    /// tops) nor in the frontier (what a local edit names); every sync entry point is `MPCE-E1008`.
+    /// which is one) keeps only that.
+    /// (Tests
+    /// only, the old split under version 3, [`sr_tier_old_split`]: only an agent whose top is
+    /// neither a maximal event of C nor in the frontier.) Every sync entry point is `MPCE-E1008`.
     /// Also a returning agent's floor with no compacted change of its own since (`Prefix::is_floor`),
     /// in any mode: its floor again, its listed changes after it.
     /// At the graph section's version 1 (a header without `CHECKPOINT_FLOOR`) there is no floor:
@@ -8062,50 +8198,63 @@ impl Doc {
         if p.is_floor() {
             return true;
         }
+        if !self.config.single_replica || !log.entries.is_empty() {
+            return false;
+        }
+        if v == GraphVersion::V4 {
+            return true;
+        }
         let g = &self.store.graph;
-        self.config.single_replica
-            && log.entries.is_empty()
-            && !p.c_max
+        !p.c_max
             && !g
                 .frontier
                 .contains(&RawId::new(a, p.next.saturating_sub(1)))
     }
 
-    /// The floor a checkpoint holds: the graph's tiered agents and those the writer tiers now
-    /// ([`Doc::tiers`]), in agent order, each its next and its top's lamport.
     fn ckpt_floor(&self, v: GraphVersion, each: &mut dyn FnMut(CheckpointFloorEntry)) -> R<()> {
         let g = &self.store.graph;
+        let in_f = |a: u64, next: u64| g.frontier.contains(&RawId::new(a, next.saturating_sub(1)));
         let now = g
             .agents
             .iter()
             .filter(|(a, l)| self.tiers(**a, l, v))
             .filter_map(|(a, l)| {
                 let p = l.pfx.as_deref()?;
-                Some((
-                    *a,
-                    crate::graph::compact::Floor {
-                        next: p.next,
-                        top_lamport: p.top_lamport,
-                    },
-                ))
+                Some((*a, p.next, p.top_lamport, p.c_max))
             });
-        let held = g.floor.iter().map(|(a, f)| (*a, *f));
+        let held = g
+            .floor
+            .iter()
+            .map(|(a, f)| (*a, f.next, f.top_lamport(), f.c_max()));
         // two ascending lists of disjoint agents, merged
-        let mut all: Vec<(u64, crate::graph::compact::Floor)> = now.chain(held).collect();
+        let mut all: Vec<(u64, u64, u64, bool)> = now.chain(held).collect();
         all.sort_unstable_by_key(|x| x.0);
-        for (a, f) in all {
-            each(CheckpointFloorEntry {
-                agent: AgentId::new(a).ok_or(bug("agent"))?,
-                next: f.next,
-                top_lamport: Lamport::new(f.top_lamport),
-            });
+        let flags = v == GraphVersion::V4;
+        for (a, next, top_lamport, m) in all {
+            if flags && m != in_f(a, next) {
+                return Err(bug("a floor's M is not its F at the head"));
+            }
+            // By construction, no multi-writer document holds a floor top marked M. Only a
+            // version 4 restore marks one, and `MPCE-E1040` keeps a version 4 store in the mode
+            // (its load and `leave_single_replica`); the flagless writers would drop the mark, so a
+            // bug, never a written checkpoint.
+            if m && !self.config.single_replica {
+                return Err(bug("a multi-writer document's floor top is marked M"));
+            }
+            each(CheckpointFloorEntry::new(
+                AgentId::new(a).ok_or(bug("agent"))?,
+                next,
+                Lamport::new(top_lamport),
+                flags && m,
+            ));
         }
         if let Some(a) = self.phantom_floor_agent(v) {
-            each(CheckpointFloorEntry {
-                agent: AgentId::new(a).ok_or(bug("agent"))?,
-                next: 1,
-                top_lamport: Lamport::new(0),
-            });
+            each(CheckpointFloorEntry::new(
+                AgentId::new(a).ok_or(bug("agent"))?,
+                1,
+                Lamport::new(0),
+                false,
+            ));
         }
         Ok(())
     }
@@ -8145,10 +8294,10 @@ impl Doc {
             if false && g.stable.contains(&top) {
                 continue;
             }
-            each(CheckpointPrefix {
-                agent: AgentId::new(*a).ok_or(bug("agent"))?,
-                next: p.next,
-                changes: if false {
+            each(CheckpointPrefix::new(
+                AgentId::new(*a).ok_or(bug("agent"))?,
+                p.next,
+                if false {
                     if p.changes < p.next {
                         p.changes + 1
                     } else {
@@ -8160,17 +8309,16 @@ impl Doc {
                 } else {
                     p.changes
                 },
-                max_at: p.max_at,
-                recent: p
-                    .recent
+                p.max_at,
+                p.recent
                     .iter()
                     .map(|(s, l)| (Seq::new(*s), Lamport::new(*l)))
                     .collect(),
-                structure: p.structure,
-                content: p.content,
-                top_in_compacted_frontier: p.c_max,
-                top_in_frontier: g.frontier.contains(&top),
-            });
+                p.structure,
+                p.content,
+                p.c_max,
+                g.frontier.contains(&top),
+            ));
         }
         Ok(())
     }
@@ -8193,15 +8341,15 @@ impl Doc {
         for (a, log) in g.agents.iter() {
             let agent = AgentId::new(*a).ok_or(bug("agent"))?;
             for e in log.entries.iter() {
-                each(CheckpointChange {
+                each(CheckpointChange::new(
                     agent,
-                    seq: Seq::new(e.start),
-                    len: e.len,
-                    lamport: Lamport::new(e.lamport),
-                    parents: e.parents.iter().map(|p| eid(*p)).collect::<R<Vec<_>>>()?,
-                    at: e.at,
-                    content_digest: digest(*a, e)?,
-                });
+                    Seq::new(e.start),
+                    e.len,
+                    Lamport::new(e.lamport),
+                    e.parents.iter().map(|p| eid(*p)).collect::<R<Vec<_>>>()?,
+                    e.at,
+                    digest(*a, e)?,
+                ));
             }
         }
         Ok(())
@@ -8219,20 +8367,17 @@ impl Doc {
         let mut roots = Vec::new();
         for (i, rt) in self.texts.roots.iter().enumerate() {
             if self.texts.is_text(i) {
-                roots.push(CheckpointRoot {
-                    name: self.texts.name(i)?.to_owned(),
-                    runs: export_root(rt)?,
-                });
+                roots.push(CheckpointRoot::new(
+                    self.texts.name(i)?.to_owned(),
+                    export_root(rt)?,
+                ));
             }
         }
         // its text's content bytes; the writer adds its sections' (`with_sections`)
         let bytes = crate::doc_bytes::text_roots_bytes(&roots);
         let mut agents = Vec::new();
         self.ckpt_floor(v, &mut |f| agents.push(f))?;
-        let floor = CheckpointFloor {
-            changes: self.ckpt_floor_changes(v),
-            agents,
-        };
+        let floor = CheckpointFloor::new(self.ckpt_floor_changes(v), agents);
         // the version is set here, explicitly: never `Checkpoint::new`'s
         // default, so a single-replica body holds version 3 as `ckpt_version` picked it
         Ok(Checkpoint::new(g.applied, prefixes, changes, roots, bytes)
@@ -8258,8 +8403,8 @@ impl Doc {
     }
 
     /// The graph section's version of a checkpoint sealed over [`Doc::ckpt_header`]`(cut)` (THE
-    /// RULE): version 2 (a multi-writer document's per-agent form) or 3 (the single-replica
-    /// compacted form) only under a header carrying `CHECKPOINT_FLOOR` (every cut's; every store
+    /// RULE): version 2 (a multi-writer document's per-agent form) or 4 (the single-replica
+    /// tiered form, 0.0.2; tests only, 3 under the old split: [`sr_graph_version`]) only under a header carrying `CHECKPOINT_FLOOR` (every cut's; every store
     /// this build created), version 1 under one without it: a standalone checkpoint (`checkpoint`,
     /// `checkpoint_parts`) of an older store until its first cut (version 1, not `MPCE-E567`),
     /// which tiers no author ([`Doc::tiers`]). (Planted, tests only: version 2 whatever the header
@@ -8269,12 +8414,12 @@ impl Doc {
             return GraphVersion::V2;
         }
         if self.ckpt_header(cut).required & crate::codec::format::CHECKPOINT_FLOOR != 0 {
-            // single-replica mode writes its compacted form under tag 0x03 (version 3), a
+            // single-replica mode writes its tiered form under tag 0x04 (version 4), a
             // multi-writer document the per-agent form under 0x02 (tests only:
             // [`SR_LEAVES_DEFAULT`] plants the writer that leaves version 2, the default, in
             // single-replica mode; its row catches it)
             if self.config.single_replica && !sr_leaves_default() {
-                GraphVersion::V3
+                sr_graph_version()
             } else {
                 GraphVersion::V2
             }
@@ -8300,7 +8445,7 @@ impl Doc {
             g.deferred_units
                 .add(crate::graph::work::units(read, 0, g.charge_m()));
         }
-        let (open, text) = match self.sr_compacted(records, &owed)? {
+        let (open, text) = match self.sr_compacted(records, &owed, exact)? {
             Some((w, units)) => {
                 g.ckpt_compaction.add(units);
                 w.stream_open(&owed, v)?
@@ -8407,10 +8552,12 @@ impl Doc {
     /// carries the cut generation's tag (END THE REUSE), except uncut in the exempt state
     /// ([`Store::ckpt_is_own_record1`]), where it is this store's record 0 as it is.
     fn ckpt_header(&self, cut: bool) -> StoreHeader {
-        let bit = crate::codec::engine_internal::ckpt::CHECKPOINT_LIST_MAP;
+        // a checkpoint with structured sections carries required bit 5 (a store this build
+        // created has it from creation); bit 0 is never written
+        let bit = crate::codec::engine_internal::STRUCTURED_ROOTS;
         let h = self.store.header().clone();
         let required = if self.structs.is_empty() {
-            h.required & !bit
+            h.required
         } else {
             h.required | bit
         };
@@ -8569,8 +8716,8 @@ fn sections_of(
     Ok(out)
 }
 
-/// Whether checkpoints carry list and map roots: on; `E192` is lifted for lists and maps (list
-/// and map roots are not opened in this release: `MPCE-E1003`). Tree roots keep `E192`: this
+/// Whether checkpoints carry list and map roots: on; `E192` is lifted for lists and maps. Tree
+/// roots keep `E192`: this
 /// build has no tree section (kind `0x04` is `E165`) and no
 /// `CHECKPOINT_TREE` bit.
 pub(crate) fn structured_checkpoints() -> bool {
@@ -8825,17 +8972,17 @@ impl crate::codec::engine_internal::ckpt_write::CkptFeed for BodyFeed<'_> {
 
 /// One run as a checkpoint holds it.
 fn export_run(r: crate::rope::ExportRun) -> R<CheckpointRun> {
-    Ok(CheckpointRun {
-        start: eid(r.first)?,
-        len: r.len,
-        place: export_place(r.place)?,
-        right: export_right(r.ro)?,
-        prov: export_prov(r.prov, r.col)?,
-        text: r.text,
-        collapsed: r.col & COL != 0,
-        left_child: r.col & COL_LEFT != 0,
-        right_child: r.col & COL_RIGHT != 0,
-    })
+    Ok(CheckpointRun::new(
+        eid(r.first)?,
+        r.len,
+        export_place(r.place)?,
+        export_right(r.ro)?,
+        export_prov(r.prov, r.col)?,
+        r.text,
+        r.col & COL != 0,
+        r.col & COL_LEFT != 0,
+        r.col & COL_RIGHT != 0,
+    ))
 }
 
 /// A run's explicit placement as a checkpoint holds it.
@@ -9942,6 +10089,9 @@ impl Doc {
         // alone), as the debug builds' cross-check, and as `Config::writeback_sample`'s sample;
         // the last two must agree with the in-stream check (a disagreement fails closed)
         let o3_ok = o3_fail.is_none();
+        // unstable-verify-shortcuts in a release build (S11): whether the full write-back check ran below
+        #[cfg(all(feature = "unstable-verify-shortcuts", not(debug_assertions)))]
+        let mut wb_ran = false;
         if !o3_decides()
             || (cfg!(debug_assertions) && !o3_alone())
             || writeback_sampled(
@@ -9951,6 +10101,10 @@ impl Doc {
             )
             || writeback_disagree_samples()
         {
+            #[cfg(all(feature = "unstable-verify-shortcuts", not(debug_assertions)))]
+            {
+                wb_ran = true;
+            }
             lp_span!(TxWriteback);
             let old_ok = old_writes_back(&texts, entry, &limits, head)?;
             // test-only: the verdict forced, the full write-back check's taken as the
@@ -9970,6 +10124,18 @@ impl Doc {
                     panic!("the in-stream write-back check disagrees with the full write-back check: in-stream {o3_fail:?}, full check accepts: {old_ok}; plants [{}]", o3_plants_named());
                 }
                 return Err(bad());
+            }
+        }
+        // unstable-verify-shortcuts in a release build: the full write-back check (S11), run when the gate
+        // above didn't; it must agree with the in-stream check (its own refusal is a disagreement)
+        #[cfg(all(feature = "unstable-verify-shortcuts", not(debug_assertions)))]
+        if !wb_ran {
+            let skip = false;
+            if !skip {
+                match old_writes_back(&texts, entry, &limits, head) {
+                    Ok(old_ok) if old_ok == o3_ok => {}
+                    _ => shortcut_disagreed!("V11"),
+                }
             }
         }
         if !o3_ok {
@@ -10112,37 +10278,38 @@ impl Doc {
                 .iter()
                 .filter(|e| keys.contains(&RawId::new(*a, e.start)))
             {
-                changes.push(CheckpointChange {
+                changes.push(CheckpointChange::new(
                     agent,
-                    seq: Seq::new(e.start),
-                    len: e.len,
-                    lamport: Lamport::new(e.lamport),
-                    parents: e.parents.iter().map(|p| eid(*p)).collect::<R<Vec<_>>>()?,
-                    at: e.at,
-                    content_digest: match e.content {
+                    Seq::new(e.start),
+                    e.len,
+                    Lamport::new(e.lamport),
+                    e.parents.iter().map(|p| eid(*p)).collect::<R<Vec<_>>>()?,
+                    e.at,
+                    match e.content {
                         ContentDigest::Known(d) => Some(d),
                         ContentDigest::Erased => None,
                         // resident (checked above): the op log holds what its record holds
                         ContentDigest::Owed => self.digest_from_op(*a, e)?,
                     },
-                });
+                ));
             }
         }
         let mut roots = Vec::new();
         for (i, rt) in d.texts.roots.iter().enumerate() {
             if d.texts.is_text(i) {
-                roots.push(CheckpointRoot {
-                    name: d.texts.name(i)?.to_owned(),
-                    runs: export_root(rt)?,
-                });
+                roots.push(CheckpointRoot::new(
+                    d.texts.name(i)?.to_owned(),
+                    export_root(rt)?,
+                ));
             }
         }
         // a fork at an older version holds text only (structured state there is E192)
         let bytes = crate::doc_bytes::text_roots_bytes(&roots);
-        // single-replica mode writes version 3, a multi-writer document version 2 (its header
-        // carries `CHECKPOINT_FLOOR`, below), set explicitly, never `Checkpoint::new`'s default
+        // single-replica mode writes version 4 (its tiered form), a multi-writer document version 2
+        // (its header carries `CHECKPOINT_FLOOR`, below), set explicitly, never `Checkpoint::new`'s
+        // default
         let v = if self.config.single_replica {
-            GraphVersion::V3
+            sr_graph_version()
         } else {
             GraphVersion::V2
         };

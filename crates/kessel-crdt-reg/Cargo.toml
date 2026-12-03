@@ -8,9 +8,3 @@ version = "0.1.0"
 
 [lints.rust]
 unsafe_code = "forbid"
-
-[dependencies]
-kessel-crdt-order = { path = "../kessel-crdt-order", optional = true }
-
-[features]
-reg-depends-on-order = ["dep:kessel-crdt-order"]

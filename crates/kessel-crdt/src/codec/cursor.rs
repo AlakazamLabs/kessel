@@ -181,9 +181,29 @@ impl<'a> Reader<'a> {
         bound: &'static str,
         budget: &mut Budget,
     ) -> Result<&'a str, DecodeRefusal> {
+        self.str_view_from(1, max, bound, budget)
+    }
+
+    pub(crate) fn string_or_empty(
+        &mut self,
+        max: usize,
+        bound: &'static str,
+        budget: &mut Budget,
+    ) -> Result<String, DecodeRefusal> {
+        self.str_view_from(0, max, bound, budget).map(String::from)
+    }
+
+    /// [`Reader::str_view`] with the least length `min` (0 or 1): a shorter one is `NonCanonical`.
+    fn str_view_from(
+        &mut self,
+        min: u64,
+        max: usize,
+        bound: &'static str,
+        budget: &mut Budget,
+    ) -> Result<&'a str, DecodeRefusal> {
         let at = self.offset();
         let n = self.varint()?;
-        if n == 0 {
+        if n < min {
             return Err(DecodeRefusal::NonCanonical { at });
         }
         let n = usize::try_from(n).map_err(|_| DecodeRefusal::CountOverBound { bound })?;

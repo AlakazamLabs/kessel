@@ -85,12 +85,14 @@ pub struct RecordIndex(pub u64);
 /// Feature bits a reader must know to read the store: a set bit this build doesn't know means
 /// the records may use a layout it can't read, so the store is refused as newer
 /// (`MPCE-E560`) before any later record is decoded. This build knows bit 0 (an engine-internal
-/// bit, never written by a published build), [`FEATURE_REQUIRED_STAMPED_LOG`] and
-/// [`CHECKPOINT_FLOOR`]; bit 1 is reserved, not known. The set only ever grows:
-/// bit 0 stays in it in every later version.
+/// bit, never written by a published build), [`FEATURE_REQUIRED_STAMPED_LOG`],
+/// [`CHECKPOINT_FLOOR`] and bit 5 (structured roots, an engine-internal bit); bit 1 is reserved,
+/// not known. The set only ever grows: bit 0 stays in it in every later
+/// version.
 pub const FEATURES_REQUIRED_KNOWN: u64 = crate::codec::engine_internal::ckpt::CHECKPOINT_LIST_MAP
     | FEATURE_REQUIRED_STAMPED_LOG
-    | CHECKPOINT_FLOOR;
+    | CHECKPOINT_FLOOR
+    | crate::codec::engine_internal::STRUCTURED_ROOTS;
 
 /// Required feature bit 2, **reserved** for the origin mark of a store created from a state
 /// transfer. Reserved means

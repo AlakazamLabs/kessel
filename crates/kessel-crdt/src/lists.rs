@@ -1,5 +1,5 @@
 //! Movable-list and map roots on the core (crate-private; `engine::Doc` is their public face).
-//! List and map roots are not opened in this release (MPCE-E1003). Semantics of record:
+//! Semantics of record:
 //! `kessel_crdt_model::{mlist, list, map}` and `kessel_crdt_reg`, composed from the same two layers, and
 //! replayed against them by the property tests:
 //!
@@ -865,6 +865,28 @@ impl ListRoot {
             .unwrap_or_default()
     }
 
+    pub(crate) fn uncovered_deletes_of(&self, e: RawId) -> Vec<RawId> {
+        self.elems
+            .get(&e)
+            .map(|x| {
+                x.dels
+                    .iter()
+                    .filter(|(_, (_, c))| !*c)
+                    .map(|(d, _)| *d)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The element's undels held, each with the deletes it carries (sorted): the door reads
+    /// which of an author's own deletes an undel in a new op's past already covers.
+    pub(crate) fn undel_sets(&self, e: RawId) -> Vec<(RawId, &[RawId])> {
+        self.elems
+            .get(&e)
+            .map(|x| x.undels.iter().map(|(u, (_, c))| (*u, &c[..])).collect())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn covering_undels(&self, e: RawId) -> Vec<RawId> {
         self.elems
             .get(&e)
@@ -1146,7 +1168,7 @@ impl ListRoot {
         );
         let effect = if vis_before != vis_after {
             Effect::Visible
-        } else if winner == id && ex_after != Existence::Live {
+        } else if winner == id && ex_after != Existence::Live && kind != ListOpKind::Delete {
             Effect::Hidden
         } else {
             Effect::None {
@@ -1395,9 +1417,9 @@ impl MapRoot {
             root,
             restores,
         };
-        match self.keys.get(key) {
-            Some(old) if !self.wins(st, id, old) => {}
-            _ => self.put(key, new),
+        let beats = self.keys.get(key).is_none_or(|old| self.wins(st, id, old));
+        if beats {
+            self.put(key, new);
         }
         let after = self.get(key).cloned();
         let winner = self.winner(key).ok_or(bug("a written key has a winner"))?;
@@ -1405,7 +1427,7 @@ impl MapRoot {
         let shown_after = self.live(key).then_some(winner);
         let effect = if shown_before != shown_after {
             Effect::Visible
-        } else if winner == id && !self.live(key) {
+        } else if winner == id && !self.live(key) && (set || root) {
             Effect::Hidden
         } else {
             Effect::None {
@@ -1561,9 +1583,8 @@ pub(crate) fn list_key_ok(k: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'z' | b'.' | b'_' | b'-'))
 }
 
-/// A map key: 1..=256 bytes, no NUL.
 pub(crate) fn map_key_ok(k: &str) -> bool {
-    !k.is_empty() && k.len() <= crate::structured::MAX_MAP_KEY_LEN && !k.contains('\0')
+    k.len() <= crate::structured::MAX_MAP_KEY_LEN && !k.contains('\0')
 }
 
 /// An op refusal on a structured root.

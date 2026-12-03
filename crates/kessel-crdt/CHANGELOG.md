@@ -4,6 +4,63 @@ Every 0.0.x may still break the API; each one lists its API and refusal-code cha
 Stores written by 0.0.1 stay readable by every later 0.0.x. Any change to that is listed under
 Breaking, with how to migrate.
 
+## 0.0.2
+
+### Breaking
+
+- Single-replica stores written by 0.0.2 use a new checkpoint format after their first
+  checkpoint. 0.0.1 can't open them and refuses with `MPCE-E560`. Stores written by 0.0.1 open
+  unchanged in 0.0.2.
+- `MPCE-E1003` is no longer raised (list and map roots are now available); the code is reserved.
+- An empty map key is now accepted (it was refused with `MPCE-E865`).
+- Deleting a map key that is absent is now accepted and changes nothing (it was refused with
+  `MPCE-E861`).
+- Restoring a list element that is live is now accepted and changes nothing (it was refused with
+  `MPCE-E864`). Dropping a live element is still refused with `MPCE-E864`.
+- New refusal `MPCE-E1040`: a store saved in single-replica mode can't be opened in multi-writer
+  mode (only with the `unstable-multi-writer` feature). Nothing is changed by the refusal: open the
+  store, and keep it, in single-replica mode.
+- These public types are now `#[non_exhaustive]`: `CheckpointFloorEntry`, `CheckpointFloor`,
+  `CheckpointPrefix`, `CheckpointChange`, `CheckpointRun`, `CheckpointRoot`, `TextInsert`,
+  `EventRun`, `RunMeta`, `Body` and `ProvPiece`. Code that builds them with struct literals or
+  matches them exhaustively needs a wildcard arm or the constructor.
+- Stores written by 0.0.2 that 0.0.1 refuses, each typed as `MPCE-E560`: a store cut in
+  single-replica mode (its checkpoint: at record 1) and a store with a list or map root, in one
+  record or in parts (at record 0). Downgrading a cut store isn't possible: once 0.0.2 has cut a
+  single-replica store, only 0.0.2 or later opens it.
+
+### Changed
+
+- An edit that changes nothing is no longer written and takes no sequence number.
+- Restoring a list element that was deleted and restored many times is no longer refused.
+- After a cut in single-replica mode, `agent_meter` no longer reports any agent as untiered.
+- Docs: `ReadText::happened_before` and `ReadText::in_past` now say what happens after
+  compaction: either call can return `HistoryCompacted` (`MPCE-E262`) instead of an answer.
+  `happened_before` returns it for two compacted events from different authors, and for a
+  compacted `a` and an uncompacted `b` from another author when `b`'s history doesn't include all
+  of S. `in_past` returns it for a compacted `e` when `of` holds no event of `e`'s author at or
+  after `e` and `of`'s history doesn't include all of S. The 0.0.1 docs didn't say this; the
+  behaviour hasn't changed.
+- Docs: `Config::compaction` now says that the default single-replica mode doesn't read it and
+  always writes checkpoints and cuts compacted. The behaviour hasn't changed.
+- Docs: `Engine::fork` now says correctly what a fork's checkpoint holds. In single-replica mode, a
+  fork at an earlier version starts with no compacted prefix, but its `checkpoint()` is written in
+  the compacted form, with S at its head; the 0.0.1 docs said the opposite. A fork at an earlier
+  version of a document holding compacted events is refused with `MPCE-E262`, which the 0.0.1 docs
+  didn't say. The behaviour hasn't changed.
+
+### Added
+
+- **Movable-list and map roots.** A schema can have list and map roots beside its text roots, and
+  they open in the default build. They follow the same `Limits` and the same single-replica rules
+  as text. Map keys are 0 to 256 bytes, with no NUL byte. Merging lists and maps between replicas
+  is part of the unfinished `unstable-multi-writer` feature.
+- A store that holds a list or map root has a newer form that 0.0.1 can't read: 0.0.1 refuses it
+  as soon as it opens it (`MPCE-E560`). Open such a store with 0.0.2 or later only.
+- `unstable-verify-shortcuts`, a testing-only feature, off by default: checks the engine's internal
+  shortcuts against the slow path, and is much slower. Unstable; no API or format promise. Some of
+  these checks run only with unstable-multi-writer. The feature costs memory and time.
+
 ## 0.0.1
 
 The first release.

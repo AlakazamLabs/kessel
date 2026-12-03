@@ -94,6 +94,8 @@ pub struct Config {
     pub resident_cap: u64,
     /// Whether the event graph compacts below S as S advances.
     /// Not state: a document loads the same either way.
+    /// Read only outside single-replica mode: in single-replica mode (the default) it isn't read,
+    /// and every checkpoint and cut is written compacted, whatever it says.
     pub compaction: bool,
     /// Single-replica mode: this document is the only
     /// replica of its content, written only through this engine's own calls ([`Engine::edit_as`],
@@ -366,14 +368,29 @@ pub trait ReadText: crate::sealed::Sealed {
         by: Attribution,
     ) -> Result<Ranges, Refusal>;
 
-    /// Whether `a` is causally before `b` (both known).
+    /// Whether `a` is causally before `b`. Both must be held, else `MPCE-E260`
+    /// (`UnknownVersion`). Answered from the causal skeleton, so it doesn't need the full history.
+    /// After compaction, two compacted events from different authors can no longer be ordered:
+    /// the call returns `Err(HistoryCompacted)` (`MPCE-E262`) rather than a guess. Events from the
+    /// same author, and two events neither of which has been compacted, are still ordered. For a
+    /// compacted `a` and a `b` from another author that hasn't been compacted, `a` is before `b`
+    /// when `b`'s history includes the whole of S (which includes everything compacted); otherwise
+    /// the call returns `Err(HistoryCompacted)`. An event that hasn't been compacted is never
+    /// before a compacted one. Compaction is on by default ([`Config::compaction`],
+    /// [`Config::with_compaction`]); in single-replica mode, the default, that setting isn't read
+    /// and every checkpoint and cut is written compacted, so a document loaded from one can hold
+    /// compacted events.
     fn happened_before(&self, a: EventId, b: EventId) -> Result<bool, Refusal>;
 
-    /// Whether `e` is in the causal closure of `of`.
+    /// Whether `e` is in the causal closure of `of` (inclusive). `e` and every event of `of` must
+    /// be held, else `MPCE-E260` (`UnknownVersion`). After compaction, a compacted `e` is in the
+    /// past of `of` when `of` holds an event of `e`'s author at or after `e`, or when `of`'s
+    /// history includes the whole of S (which includes everything compacted); otherwise the call
+    /// returns `Err(HistoryCompacted)` (`MPCE-E262`) rather than a guess.
     fn in_past(&self, e: EventId, of: &Version) -> Result<bool, Refusal>;
 }
 
-/// The reads of movable list and map roots (not opened in this release: `MPCE-E1003`).
+/// The reads of movable list and map roots.
 /// `winner` and the counters are O(1).
 ///
 /// Sealed: implemented only by this crate's types, so methods can be added later.
@@ -496,6 +513,10 @@ pub trait Engine: ReadText + Sized + Send {
     /// checkpoint's own tops, or none (see [`Engine::checkpoint`]). In single-replica mode (the
     /// default) S follows the head; otherwise the host moves S further only with
     /// `Engine::set_stable` (feature `unstable-multi-writer`).
+    ///
+    /// A store saved in single-replica form (its record 1 a checkpoint a single-replica cut wrote,
+    /// graph section version 4) opens only in single-replica mode: with `single_replica` false it is
+    /// refused at record 1 (`MPCE-E1040` `single_replica_store`, nothing opened).
     fn load(
         schema: Schema,
         config: Config,
@@ -536,8 +557,10 @@ pub trait Engine: ReadText + Sized + Send {
     /// record 1 (`MPCE-E1039`).
     ///
     /// A twin has S at its head. A fork at an earlier version in single-replica mode has
-    /// S unset until its first commit or a load in the mode (its checkpoint, with compaction off,
-    /// holds no compacted prefix, so no S).
+    /// S unset until its first commit or a load in the mode (it starts with no compacted prefix, so
+    /// no S; its `checkpoint()` is still written in the mode's compacted form, with S at its head).
+    /// A fork at an earlier version of a document holding compacted events is `MPCE-E262`
+    /// (`HistoryCompacted`).
     fn fork(&self, at: Option<&Version>, nonce: StoreNonce) -> Result<Self, Refusal>;
 
     /// Apply `edits` as `agent`, as **one change** across all its roots:
@@ -966,8 +989,9 @@ pub trait Engine: ReadText + Sized + Send {
     }
 
     /// The **complete new store** of a compaction cut: its header record (this
-    /// store's, with the required bit `CHECKPOINT_LIST_MAP` set exactly when the cut holds list
-    /// or map sections), record 1 and its parts, in order; always the engine's greedy split. In a
+    /// store's, with required bit 5, structured roots, set when the cut holds list or map
+    /// sections; a structured store has it from creation), record 1 and its parts, in order;
+    /// always the engine's greedy split. In a
     /// stamped-log store whose S has moved, then its latest S record, sealed for its index there
     /// (the same records [`Engine::cut`] writes), so a reload of the new
     /// store holds S's record and setting S again writes none. The host writes it as a new store,
@@ -1210,8 +1234,10 @@ pub trait Engine: ReadText + Sized + Send {
 
     /// Leave single-replica mode (see `Config::single_replica`): from here on S moves only by
     /// [`Engine::set_stable`], as a sync layer computes it, and the calls that exchange updates are
-    /// open. S stays where it is (the head), and its S record is in `records`. `MPCE-E580` first if
-    /// `records` lacks the latest S record (nothing changed: still in the mode). A document not in
+    /// open. S stays where it is (the head), and its S record is in `records`. `MPCE-E1040`
+    /// `single_replica_store` first if the document's store was saved in single-replica form (its
+    /// record 1 a checkpoint of graph section version 4: a single-replica cut's), then `MPCE-E580` if
+    /// `records` lacks the latest S record (nothing changed either way: still in the mode). A document not in
     /// the mode: `Ok`, nothing changed. After `MPCE-E990`: refused, as every call. No record is
     /// written.
     ///
@@ -1255,6 +1281,12 @@ pub trait Engine: ReadText + Sized + Send {
     /// reading it then is a caller bug.
     fn doc_bytes(&self) -> u64;
 
+    /// One agent's counters; `None` if it never wrote here, or if it is tiered:
+    /// a departed author's counters are not tracked for a tiered author, whose line a
+    /// single-replica cut keeps only as a floor. A single-replica cut tiers every author whose
+    /// changes it compacts wholly, so once the cut is adopted, or its store reloaded, each such
+    /// author reads `None` until it writes again; its `runs` then count only the runs since.
+    ///
     /// **After `MPCE-E990`** (a commit failed after the store's append; `Doc::is_poisoned`): the host
     /// reads nothing more; it drops the document and reloads it from its records.
     /// In a release build its work counters include the failed call's charge, which

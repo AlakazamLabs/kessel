@@ -1,5 +1,4 @@
 //! Keyed movable lists and maps: ops, facets, write identity, existence.
-//! List and map roots are not opened in this release (MPCE-E1003).
 //!
 //! - An element is created by an insert and named by that insert's [`EventId`].
 //!   Reads and local ops name
@@ -109,20 +108,25 @@ pub enum ListOp {
         /// Where.
         to: Place,
     },
-    /// Hide the element; its value and place are kept.
+    /// Hide the element; its value and place are kept. On a deleted element, a no-op: nothing
+    /// is written (no seq, the version unmoved) and
+    /// [`Change::applied`](crate::change::Change::applied) leaves it out.
     Delete {
         /// The element.
         key: Key,
     },
     /// `undel`: show the element again, the same element with the registers it converged
-    /// to. A delete concurrent with an undel wins.
+    /// to. A delete concurrent with an undel wins. On a live element, a no-op: nothing is
+    /// written and [`Change::applied`](crate::change::Change::applied) leaves it out.
     Restore {
         /// The element.
         key: Key,
     },
     /// An undo's restore: like [`ListOp::Restore`], but covering exactly the
     /// undone group's deletes, which the host names (possibly fewer than the element has), so any
-    /// other delete keeps the row hidden. [`ListOp::Restore`] covers every delete held.
+    /// other delete keeps the row hidden. [`ListOp::Restore`] covers every delete held that no
+    /// undel held covers yet; a named delete already covered stays covered and isn't carried
+    /// again (`MPCE-E869` counts the uncovered ones).
     RestoreCovering {
         /// The element.
         key: Key,
@@ -156,7 +160,8 @@ pub enum MapOp {
         /// The new value.
         value: Value,
     },
-    /// Delete `key`. On this engine a delete is a write with an identity, like a set.
+    /// Delete `key`. On this engine a delete is a write with an identity, like a set. Of an
+    /// absent key, a no-op: nothing is written and [`Change::applied`](crate::change::Change::applied) leaves it out.
     Delete {
         /// The map key.
         key: String,

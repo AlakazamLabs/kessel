@@ -14,9 +14,12 @@
 //! - [`check`]: the automated Def. 4 checker and the strong list specification;
 //! - [`tree_move`]: movable trees: \[Move\] Fig. 4 transcribed, FugueMax sibling order per
 //!   parent, the causal skeleton, compaction, and the rescue projection;
+//! - [`keyed`]: the keyed face over the same two layers: named list and map roots edited by
+//!   caller keys, one causal history across roots, and the applied stream.
 #![forbid(unsafe_code)]
 
 pub mod check;
+pub mod keyed;
 pub mod list;
 pub mod map;
 pub mod mlist;

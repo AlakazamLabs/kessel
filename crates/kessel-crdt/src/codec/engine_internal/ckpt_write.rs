@@ -215,11 +215,14 @@ fn prefix<S: Sink>(s: &mut S, p: &CheckpointPrefix) {
     s.u8(flags);
 }
 
-/// One floor entry, as `write_checkpoint` writes it.
-fn floor_entry<S: Sink>(s: &mut S, f: &CheckpointFloorEntry) {
+/// One floor entry, as `write_checkpoint` writes it (`flags`: version 4's flags byte after it).
+fn floor_entry<S: Sink>(s: &mut S, f: &CheckpointFloorEntry, flags: bool) {
     s.varint(f.agent.get());
     s.varint(f.next);
     s.varint(f.top_lamport.get());
+    if flags {
+        s.u8(crate::codec::checkpoint::floor_flags(f));
+    }
 }
 
 /// One change, as `write_checkpoint` writes it.
@@ -304,10 +307,11 @@ pub fn plan<F: CkptFeed>(feed: &F, epoch: Epoch) -> Result<Plan, StreamError<F::
     })
     .map_err(StreamError::Feed)?;
     let floor_changes = feed.floor_changes();
+    let flags = feed.graph_version().has_floor_flags();
     let (mut floor, mut fc) = (0u64, Count::default());
     feed.floor(&mut |f| {
         floor = floor.saturating_add(1);
-        floor_entry(&mut fc, f);
+        floor_entry(&mut fc, f, flags);
     })
     .map_err(StreamError::Feed)?;
     let (mut changes, mut cc) = (0u64, Count::default());
@@ -596,7 +600,7 @@ pub fn write<F: CkptFeed>(
         n = n.saturating_add(1);
         d.put(Sec::FloorEntry, f);
         if v2 {
-            floor_entry(&mut w, f);
+            floor_entry(&mut w, f, plan.version.has_floor_flags());
         }
     })
     .map_err(StreamError::Feed)?;

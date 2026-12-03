@@ -1,7 +1,7 @@
 //! ```text
 //! root_section = name str (strictly ascending in a record) | kind u8 | kind_version varint | body_len varint | body
 //! body         = struct_len varint | struct | content (the rest of the body)
-//! record 1     = §5.4's body | [0x03 roots_len varint | root_section*] | [0x04 len varint | parts js+ | part_bytes js+ | start*]
+//! record 1     = §5.4's body | [0x10 roots_len varint | root_section*] | [0x04 len varint | parts js+ | part_bytes js+ | start*]
 //! start        = name str | entry js     (one per part 2..parts: its first section and entry)
 //! part i       = index js+ (= i) | root_section*                  (record 1 + i, 1 ≤ i < parts)
 //! ```
@@ -28,24 +28,26 @@ use crate::codec::structured::{
 };
 use crate::codec::{Checkpoint, DecodeRefusal, Limits, RightOrigin, Side};
 
-/// Section kind of a movable list.
-pub const SECTION_LIST: u8 = 0x02;
-/// Section kind of a map.
-pub const SECTION_MAP: u8 = 0x03;
+/// Section kind of a movable list (`0x12`; bit 0's `0x02` is never reused).
+pub const SECTION_LIST: u8 = 0x12;
+/// Section kind of a map (`0x13`; bit 0's `0x03` is never reused).
+pub const SECTION_MAP: u8 = 0x13;
 /// The one `kind_version` this build reads and writes.
 pub const SECTION_VERSION: u64 = 1;
 /// Required feature bit 0: the store's checkpoint holds movable-list or map
 /// sections (kinds `0x02`, `0x03`), so an engine from before them refuses the store at record
 /// 0 (`MPCE-E560`) rather than at record 1. Engine-internal: out of the
 /// public API, never written by a published build, and known in `FEATURES_REQUIRED_KNOWN` in
-/// every version; never reused for another meaning.
+/// every version; never reused for another meaning. A store carrying its old sections is
+/// refused, typed: structured roots are bit 5's ([`crate::codec::engine_internal::STRUCTURED_ROOTS`]).
 pub const CHECKPOINT_LIST_MAP: u64 = 1 << 0;
 /// Required feature bit 1 (reserved for the tree builder): the checkpoint holds tree sections
 /// (kind `0x04`). Not known to this build. Engine-internal: out of the public API; the format
 /// reserves it, never for another meaning.
 pub const CHECKPOINT_TREE: u64 = 1 << 1;
-/// Record 1's section of structured roots.
-pub(crate) const SEC_ROOTS: u8 = 0x03;
+/// Record 1's section of structured roots (`0x10`, under required bit 5,
+/// [`crate::codec::engine_internal::STRUCTURED_ROOTS`]; bit 0's `0x03` is refused, `E165`).
+pub(crate) const SEC_ROOTS: u8 = 0x10;
 /// Record 1's section giving the part count and size.
 pub(crate) const SEC_PARTS: u8 = 0x04;
 /// What the writer's split first counts in record 1 for section `0x04` (its tag, a length and
@@ -76,9 +78,9 @@ const K_RESTORES: u8 = 0x04;
 const MIN_RUN: usize = 4;
 const MIN_ELEM: usize = 6;
 const MIN_HIST: usize = 5;
-const MIN_INNER: usize = 8;
+const MIN_INNER: usize = 7; // nested id 2 + a keyw
 const MIN_ID: usize = 2;
-const MIN_KEYW: usize = 6;
+const MIN_KEYW: usize = 5;
 const MIN_NESTED: usize = 3;
 const MIN_SECTION: usize = 8;
 
@@ -96,9 +98,9 @@ pub struct RootSection {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SectionBody {
-    /// A movable list (kind `0x02`).
+    /// A movable list (kind `0x12`).
     List(ListSection),
-    /// A map (kind `0x03`).
+    /// A map (kind `0x13`).
     Map(MapSection),
 }
 
@@ -375,7 +377,7 @@ pub struct PartStart {
 pub struct StructuredCheckpoint {
     /// The graph and the text roots, byte for byte a text checkpoint's body.
     pub text: Checkpoint,
-    /// Section `0x03`: root sections in name order (empty: absent).
+    /// Section `0x10`: root sections in name order (empty: absent).
     pub roots: Vec<RootSection>,
     /// Section `0x04` (`None`: absent, one record).
     pub parts: Option<CutParts>,
@@ -1527,7 +1529,7 @@ fn read_keyw(
     inner: bool,
     budget: &mut Budget,
 ) -> Result<MapKeyWrite, DecodeRefusal> {
-    let key = r.string(MAX_MAP_KEY_BYTES, "map_key_bytes", budget)?;
+    let key = r.string_or_empty(MAX_MAP_KEY_BYTES, "map_key_bytes", budget)?;
     let id = event_id(r)?;
     let lww_key = r.js()?;
     let fat = r.offset();
@@ -1637,7 +1639,7 @@ fn read_section(
             let at = st.offset();
             let id = event_id(&mut st)?;
             ascending(nested.last().map(|x| &x.id), &id, at)?;
-            let key = st.string(MAX_MAP_KEY_BYTES, "map_key_bytes", budget)?;
+            let key = st.string_or_empty(MAX_MAP_KEY_BYTES, "map_key_bytes", budget)?;
             nested.push(NestedMap {
                 id,
                 key,
@@ -1730,19 +1732,21 @@ pub(crate) fn read_after_text(
     }
     let mut roots = Vec::new();
     let mut parts = None;
-    let mut next = SEC_ROOTS;
+    // 0: either section may come; 1: section 0x04 only; 2: none (the roots' tag 0x10 comes before
+    // 0x04, so the order is the state's, not the tags')
+    let mut next = 0u8;
     while r.remaining() > 0 {
         let at = r.offset();
         let t = r.u8()?;
-        if t == SEC_ROOTS && next == SEC_ROOTS {
+        if t == SEC_ROOTS && next == 0 {
             let n = r.varint()?;
             let n = usize::try_from(n).map_err(|_| DecodeRefusal::CountOverBound {
                 bound: "bytes_remaining",
             })?;
             let mut s = r.sub(n, false)?;
             roots = read_sections(&mut s, limits, budget)?;
-            next = SEC_PARTS;
-        } else if t == SEC_PARTS && next <= SEC_PARTS {
+            next = 1;
+        } else if t == SEC_PARTS && next <= 1 {
             let n = r.varint()?;
             let n = usize::try_from(n).map_err(|_| DecodeRefusal::CountOverBound {
                 bound: "bytes_remaining",
@@ -1784,10 +1788,12 @@ pub(crate) fn read_after_text(
                 part_bytes,
                 starts,
             });
-            next = SEC_PARTS.saturating_add(1);
-        } else if t <= SEC_PARTS {
+            next = 2;
+        } else if t == SEC_ROOTS || t == SEC_PARTS || t <= 0x02 {
+            // a section again or out of order, or one of a text checkpoint body's own tags
             return Err(DecodeRefusal::NonCanonical { at });
         } else {
+            // any other tag, bit 0's retired 0x03 included
             return Err(DecodeRefusal::UnknownField { at });
         }
     }

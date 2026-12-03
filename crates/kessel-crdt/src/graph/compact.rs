@@ -40,18 +40,51 @@ pub(crate) static EMPTY: Prefix = Prefix {
 };
 
 /// A TIERED agent's floor: an
-/// agent whose line is wholly compacted and whose last event is covered inside C (neither a maximal
-/// event of C nor in the frontier) keeps only this, in `Graph::floor`, at a single-replica cut's
-/// write (the writer's rule, `Doc::tiers`); its `AgentLog` and its prefix go. `next` is S's mark on
+/// agent whose line is wholly compacted keeps only this, in `Graph::floor`, at a single-replica
+/// cut's write (the writer's rule, `Doc::tiers`; under version 3, before 0.0.2, only one whose last
+/// event was covered inside C, neither a maximal event of C nor in the frontier); its `AgentLog`
+/// and its prefix go. `next` is S's mark on
 /// its line and its next seq (`below_s_cut`, `next_seq`, `has`, `compacted`); `top_lamport` is the
 /// lamport of `(agent, next − 1)`, so every reader that falls back to the ceiling for an event
 /// below the kept lamports keeps a bound ([`Graph::lamport_ceiling`]).
+/// Under the single-replica tiered form (graph section version 4, 0.0.2) every wholly compacted
+/// agent is tiered, so a floor also keeps M ([`Floor::c_max`]): its top is a maximal event of C, as
+/// a prefix's `c_max` says, kept up by each compaction (`Graph::compact`) and carried to the prefix
+/// of a returning agent ([`Prefix::of_floor`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Floor {
     /// One past its last seq.
     pub(crate) next: u64,
+    /// The lamport of its event `next − 1` ([`Floor::top_lamport`]).
+    lamport: u64,
+    /// M ([`Floor::c_max`]).
+    m: bool,
+}
+
+impl Floor {
+    /// A floor: one past its last seq, its top's lamport, and M.
+    pub(crate) fn new(next: u64, top_lamport: u64, c_max: bool) -> Floor {
+        Floor {
+            next,
+            lamport: top_lamport,
+            m: c_max,
+        }
+    }
+
     /// The lamport of its event `next − 1`.
-    pub(crate) top_lamport: u64,
+    pub(crate) fn top_lamport(&self) -> u64 {
+        self.lamport
+    }
+
+    /// M: its top is a maximal event of C.
+    pub(crate) fn c_max(&self) -> bool {
+        self.m
+    }
+
+    /// M set.
+    fn set_c_max(&mut self, m: bool) {
+        self.m = m;
+    }
 }
 
 impl Prefix {
@@ -61,13 +94,15 @@ impl Prefix {
     pub(crate) fn of_floor(f: Floor) -> Prefix {
         Prefix {
             next: f.next,
-            top_lamport: f.top_lamport,
+            top_lamport: f.top_lamport(),
             changes: 0,
             structure: [0; 32],
             content: None,
             recent: Vec::new(),
             max_at: crate::codec::id::ApplyPos::ZERO,
-            c_max: false,
+            // its floor's M (version 4): a returning agent whose top was a maximal event of C is
+            // one still, until a compaction says otherwise (as a prefix's `c_max` before 0.0.2)
+            c_max: f.c_max(),
             kind: PrefixKind::Floor,
         }
     }
@@ -103,9 +138,9 @@ pub(crate) enum PrefixKind {
     Floor,
 }
 
-/// A checkpoint's floor as a restore takes it: the tiered agents, ascending, and the changes they
-/// hold.
-pub(crate) type FloorParts = (Vec<(u64, Floor)>, u64);
+/// A checkpoint's floor as a restore takes it: the tiered agents, ascending (each with its floor,
+/// M in it, and F: its top in the frontier), and the changes they hold.
+pub(crate) type FloorParts = (Vec<(u64, Floor, bool)>, u64);
 
 /// How many of an agent's last compacted changes keep their start and lamport.
 pub(crate) const RECENT: usize = 16;
@@ -170,17 +205,16 @@ impl Graph {
         let floor = match self.agents.get(&x.agent) {
             Some(l) => match l.prefix().recent.first() {
                 Some(&(s0, l0)) => return Some(l0.saturating_sub(s0.saturating_sub(x.seq))),
-                None if l.prefix().is_floor() => Floor {
-                    next: l.prefix().next,
-                    top_lamport: l.prefix().top_lamport,
-                },
+                None if l.prefix().is_floor() => {
+                    Floor::new(l.prefix().next, l.prefix().top_lamport, false)
+                }
                 None => return None,
             },
             None => *self.floor.get(&x.agent)?,
         };
         Some(
             floor
-                .top_lamport
+                .top_lamport()
                 .saturating_sub(floor.next.saturating_sub(1).saturating_sub(x.seq)),
         )
     }
@@ -307,6 +341,16 @@ impl Graph {
                     .is_some_and(|s| c_max.contains(&RawId::new(a, s)));
             }
         }
+        // and every tiered agent's M: a dropped change that covers its top ends it (a tiered agent
+        // has no change of its own to drop); O(the covered events), never the whole floor
+        bench_count!(CompactFloorM, covered.len());
+        for e in &covered {
+            if let Some(f) = self.floor.get_mut(&e.agent) {
+                if f.c_max() && f.next.checked_sub(1) == Some(e.seq) {
+                    f.set_c_max(false);
+                }
+            }
+        }
         self.compacted = self.compacted.saturating_add(dropped);
         self.ckpt_change_bytes = self.ckpt_change_bytes.saturating_sub(ckpt_dropped);
         // each dropped change's structure digest, computed here (not kept with it): charged to the
@@ -384,12 +428,28 @@ impl Graph {
 
     /// The tops of every compacted prefix: where the apply-order cursor starts (its versions
     /// then contain the compacted part, which S does).
+    ///
+    /// Cost: O(agent lines + floor) per call, by design under graph section version 4:
+    /// it scans every agent line and every floor entry, at most the floor's size
+    /// plus the prefixes, once per compaction (every compaction rebuilds the cursor). Before
+    /// version 4 it scanned the agent lines alone.
     pub(crate) fn prefix_tops(&self) -> BTreeSet<RawId> {
-        self.agents
+        bench_count!(PrefixTopsScan, self.agents.len() + self.floor.len());
+        // a returning agent's floor, and a tiered agent, only when its top is a maximal event of C
+        // (M, version 4): a tier before 0.0.2 never took one
+        let mut tops: BTreeSet<RawId> = self
+            .agents
             .iter()
-            .filter(|(_, l)| !l.prefix().is_floor())
+            .filter(|(_, l)| !l.prefix().is_floor() || l.prefix().c_max)
             .filter_map(|(a, l)| l.prefix().top(*a))
-            .collect()
+            .collect();
+        tops.extend(
+            self.floor
+                .iter()
+                .filter(|(_, f)| f.c_max())
+                .filter_map(|(a, f)| f.next.checked_sub(1).map(|s| RawId::new(*a, s))),
+        );
+        tops
     }
 
     /// The graph's heap counted afresh from its structures, exactly as `push_entry` counts it
@@ -502,18 +562,32 @@ impl Graph {
         let mut g = Graph::new(key);
         // the floor first (its agents hold no prefix: the codec refuses one in both)
         let (tiered, floor_changes) = floor;
+        let mut in_frontier: Vec<RawId> = Vec::new();
+        let mut c_tops: Vec<RawId> = Vec::new();
         let mut last = 0u64;
-        for (a, f) in tiered {
+        for (a, f, top_in_frontier) in tiered {
             if !super::valid_agent(a)
                 || a <= last
                 || f.next == 0
                 || f.next - 1 > super::COUNTER_MAX
-                || f.top_lamport < f.next - 1
-                || f.top_lamport > super::COUNTER_MAX
+                || f.top_lamport() < f.next - 1
+                || f.top_lamport() > super::COUNTER_MAX
             {
                 return None;
             }
             last = a;
+            // version 4's flags, as a prefix's (below): M puts the top in S and the frontier, F in
+            // the frontier
+            let top = RawId::new(a, f.next - 1);
+            if f.c_max() {
+                g.stable.insert(top);
+                g.frontier.insert(top);
+                c_tops.push(top);
+            }
+            if top_in_frontier {
+                g.frontier.insert(top);
+                in_frontier.push(top);
+            }
             g.events = g.events.checked_add(f.next)?;
             g.max_agent = g.max_agent.max(a);
             g.floor.insert(a, f);
@@ -521,8 +595,6 @@ impl Graph {
         g.changes = g.changes.checked_add(floor_changes)?;
         g.compacted = g.compacted.checked_add(floor_changes)?;
         g.floor_changes = floor_changes;
-        let mut in_frontier: Vec<RawId> = Vec::new();
-        let mut c_tops: Vec<RawId> = Vec::new();
         let mut last = 0u64;
         for (a, mut p, top_in_frontier) in prefixes {
             let (start, lamport) = *p.recent.last()?;

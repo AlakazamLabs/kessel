@@ -372,18 +372,15 @@ pub(crate) fn run_payload(
         s.strip_provenance();
         segments.push(s);
     }
-    let one = EventRun {
-        agent: run.agent,
-        seq: run.seq,
-        lamport: run.lamport,
-        parents: run.parents.clone(),
+    let one = EventRun::new(
+        run.agent,
+        run.seq,
+        run.lamport,
+        run.parents.clone(),
         segments,
-        meta: RunMeta::default(),
-    };
-    let b = Body {
-        roots,
-        runs: vec![one],
-    };
+        RunMeta::default(),
+    );
+    let b = Body::new(roots, vec![one]);
     // the run came out of a decoder (canonical; stripping provenance can't make two inserts
     // mergeable: what may merge depends on placement), so its one-run body is canonical and
     // encode::update's
