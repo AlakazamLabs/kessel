@@ -232,6 +232,7 @@ fn walk_weighted_in<K, V, S: Measure<V>>(
         Node::Inner(cs) => {
             let mut read = 0;
             for c in cs {
+                // (test-only check removed)
                 if w(&c.sum) > 0 {
                     read += walk_weighted_in(&c.node, w, f);
                 }
@@ -571,6 +572,7 @@ impl<K: Ord + Clone, V: Clone, S: Measure<V>> SumMap<K, V, S> {
 
     /// Insert or replace; returns the old value. Copies the path to `k`'s leaf if shared.
     pub(crate) fn insert(&mut self, k: K, v: V) -> Option<V> {
+        // (test-only check removed)
         if self.root.is_none() {
             let n = Node::Leaf(vec![(k, v)]);
             self.heap += n.bytes();

@@ -57,7 +57,7 @@ use crate::audit::AuditFinding;
 use crate::bridge::{event_id, raw, run_payload};
 use crate::change::{Applied, Change, ChangeId, Edit, EditOptions, Restores};
 use crate::cmap::ChunkMap;
-use crate::erase::{LoadFailure, LoadReport, PurgeSpan, Purged};
+use crate::erase::{LoadFailure, LoadReport, PurgeSpan, Purged, Rewritten, SwitchPending};
 use crate::graph::causal::{View, Walk};
 use crate::graph::{valid_agent, ContentDigest, Graph, RawId, SettledDigests, COUNTER_MAX};
 use crate::history::{ChangeShape, Cut, CutAdopted, RecordSource, Settled};
@@ -258,6 +258,36 @@ fn bug(name: &'static str) -> Refusal {
 
 fn add(id: RawId, k: u64) -> RawId {
     RawId::new(id.agent, id.seq.saturating_add(k))
+}
+
+/// An update's runs (in a causal order) as pending changes on the graph: every causal view of the
+/// update, the door's (`check_struct`) and integration's, is built from this one list by
+/// [`pending_view`], so a write's causal past counts the update's earlier runs at each (the graph
+/// takes the runs only after the integration, m3's atomic apply).
+fn pending_runs(runs: &[&EventRun]) -> Vec<crate::graph::DecodedRun> {
+    runs.iter()
+        .map(|r| crate::graph::DecodedRun {
+            agent: r.agent.get(),
+            start: r.seq.get(),
+            len: r.len().unwrap_or(0),
+            lamport: r.lamport.get(),
+            parents: r.parents.iter().map(|p| raw(*p)).collect(),
+            payload: None,
+            inserts: false,
+            provenance: false,
+            purged: false,
+            merge: false,
+        })
+        .collect()
+}
+
+/// The graph with `pending` (from [`pending_runs`]) on top: the one view of an update's causal past.
+fn pending_view<'a>(g: &'a Graph, pending: &'a [crate::graph::DecodedRun]) -> View<'a> {
+    let mut view = View::of(g);
+    for d in pending {
+        view.pending.insert((d.agent, d.start), d);
+    }
+    view
 }
 
 /// The most changes the causal-past check's walk visits for one reference before the update is
@@ -916,6 +946,10 @@ pub struct Doc {
     /// memory is part-written, so every call but drop refuses E990 from then on, reads included
     /// ([`Doc::alive`]).
     poisoned: Option<&'static str>,
+    /// The purge window (`MPCE-E584`): the id of the store switch the host still owes (a purge's, a
+    /// non-empty rewrite's or an adopted cut's new generation) until `Engine::generation_switched`
+    /// releases it. Not state: no digest, twin or meter reads it.
+    switch: Option<u64>,
 }
 
 // A host shares a document across threads (a session lock, snapshot jobs off it):
@@ -1004,6 +1038,78 @@ impl Doc {
         self.alive()
     }
 
+    /// `MPCE-E584` while a purge's or an adopted cut's new store isn't switched in yet (the purge
+    /// window): the head-changing calls ask it after the checks that stay true after the switch,
+    /// before anything is taken. A test-only plant turns this check off.
+    fn switch_held(&self) -> R<()> {
+        if self.switch.is_some() && !false {
+            return Err(Refusal::PurgeSwitchPending);
+        }
+        Ok(())
+    }
+
+    /// A new purge window: its token, the host's to release with `Engine::generation_switched`.
+    fn open_switch(&mut self) -> SwitchPending {
+        let switch = SwitchPending::open();
+        self.switch = Some(switch.id());
+        switch
+    }
+
+    /// The new generation a purge's or a relayed purge's rewrite makes of `old`: each of
+    /// `old`'s records read back through the door, or its rewrite; then `record` (a purge's own, at
+    /// `old.len()`); then the rewrites past that (the marker(s)), in index order; then `stable`.
+    /// No seal or index entry of a copied record changes
+    /// for the new generation: a purge rewrites in place what it must (its rewrite list).
+    fn generation_of(
+        &self,
+        old: &dyn RecordSource,
+        old_len: u64,
+        rewrite: &[(RecordIndex, Canonical)],
+        record: Option<&Canonical>,
+        stable: Option<&Canonical>,
+    ) -> R<Vec<Canonical>> {
+        self.alive()?;
+        let n = old.len();
+        // before any copy, `old` must be G, as long as the store this document took the purge's
+        // record (or the rewrite's first marker) against: a shorter one lacks G's record at its
+        // end (a missing record), a longer one holds a record at G's end that this document
+        // didn't take as G's
+        if n < old_len {
+            return Err(Refusal::StoreCorrupt {
+                record: RecordIndex(n),
+            });
+        }
+        if n > old_len {
+            return Err(Refusal::LoadCheck {
+                record: RecordIndex(old_len),
+            });
+        }
+        let by_index: BTreeMap<u64, &Canonical> = rewrite.iter().map(|(i, c)| (i.0, c)).collect();
+        let mut out = Vec::new();
+        for j in 0..n {
+            if let Some(c) = by_index.get(&j) {
+                out.push((*c).clone());
+                continue;
+            }
+            let (rec, entry) = self.store.read_entry(old, j as usize)?;
+            let again = encode::record(&rec, &self.config.limits)
+                .map_err(|_| bug("a record read back re-encodes"))?;
+            if again.as_bytes() != entry.as_slice() {
+                return Err(bug("a copied record re-encodes to the bytes read"));
+            }
+            out.push(again);
+        }
+        out.extend(record.cloned());
+        for (&i, c) in by_index.range(n..) {
+            if i != out.len() as u64 {
+                return Err(bug("a rewrite past the new generation's end"));
+            }
+            out.push((*c).clone());
+        }
+        out.extend(stable.cloned());
+        Ok(out)
+    }
+
     /// An infallible accessor on a poisoned document: the host reads nothing after MPCE-E990 (it
     /// drops the document and reloads it), so debug builds fail loudly, naming the accessor (a caller
     /// bug, not hostile input: no cost in a release build, where the history reads name the state
@@ -1074,15 +1180,11 @@ fn text_roots(schema: &Schema) -> R<(Vec<String>, Vec<RootKind>)> {
     let mut roots: Vec<(String, RootKind)> = Vec::new();
     for r in &schema.roots {
         let n = &r.name;
-        if n.is_empty()
-            || n.len() > 64
-            || n.contains('\0')
-            || n.contains('/')
-            || !matches!(
-                r.kind,
-                RootKind::Text | RootKind::MovableList | RootKind::Map
-            )
-        {
+        let kind_ok = matches!(
+            r.kind,
+            RootKind::Text | RootKind::MovableList | RootKind::Map
+        );
+        if n.is_empty() || n.len() > 64 || n.contains('\0') || n.contains('/') || !kind_ok {
             return Err(Refusal::BadSchema);
         }
         roots.push((n.clone(), r.kind));
@@ -1928,6 +2030,25 @@ fn hunks_of(rt: &RootText, t: Touch) -> R<(Vec<AppliedHunk>, Vec<String>)> {
     count!(CountAoItems, items.len() as u64);
     phase!(AoSort, items.sort_by_key(|(k, _)| *k));
     span!(AoBuild);
+    // each hunk's inserted bytes first (the same grouping as below), so its text is one allocation
+    // of exactly its size, not grown by doubling
+    let mut sizes: Vec<u64> = Vec::new();
+    let mut end: Option<u64> = None;
+    for (_, it) in &items {
+        let (at, ins) = match it {
+            Item::Ins { new_off, bytes, .. } => (*new_off, Some(*bytes)),
+            Item::Del { new_off, .. } => (*new_off, None),
+        };
+        if end != Some(at) {
+            sizes.push(0);
+            end = Some(at);
+        }
+        if let (Some(b), Some(n)) = (ins, sizes.last_mut()) {
+            *n += b;
+            end = Some(at + b);
+        }
+    }
+    let mut sizes = sizes.into_iter();
     let mut out: Vec<AppliedHunk> = Vec::new();
     let mut deleted: Vec<String> = Vec::new();
     let (mut ins_acc, mut del_acc) = (0u64, 0u64);
@@ -1940,11 +2061,12 @@ fn hunks_of(rt: &RootText, t: Touch) -> R<(Vec<AppliedHunk>, Vec<String>)> {
             .checked_sub(ins_acc)
             .ok_or(bug("hunk offsets"))?;
         if new_end != Some(new_off) {
+            let size = sizes.next().unwrap_or(0) as usize;
             out.push(AppliedHunk {
                 hunk: Hunk {
                     start: old_off as usize,
                     end: old_off as usize,
-                    insert: String::new(),
+                    insert: String::with_capacity(size),
                 },
                 inserted: Vec::new(),
                 deleted: Vec::new(),
@@ -2012,13 +2134,40 @@ impl Pending {
     }
 
     fn has(&self, root: usize, id: RawId) -> bool {
-        self.ins
-            .range(..=(root, id))
-            .next_back()
-            .is_some_and(|((r, k), len)| {
-                *r == root && k.agent == id.agent && id.seq < k.seq.saturating_add(*len)
-            })
+        self.run_end(root, id).is_some()
     }
+
+    /// The end (exclusive seq) of the update's insert holding `id`, if one does.
+    fn run_end(&self, root: usize, id: RawId) -> Option<u64> {
+        let ((r, k), len) = self.ins.range(..=(root, id)).next_back()?;
+        let end = k.seq.saturating_add(*len);
+        (*r == root && k.agent == id.agent && id.seq < end).then_some(end)
+    }
+}
+
+/// The first element of `t .. t + len` that neither the root `rt` nor the update's inserts hold, or
+/// `None` if they hold all of it: the per-element check `has` reads, walked by run (a root run or
+/// one of the update's inserts, each skipped in one lookup), never by element, so its cost is the
+/// runs it meets, not `len` (a purged insert holds any number of elements in a few bytes).
+fn first_missing(
+    rt: Option<&RootText>,
+    pending: &Pending,
+    root: usize,
+    t: RawId,
+    len: u64,
+) -> Option<RawId> {
+    let end = t.seq.saturating_add(len);
+    let mut cur = t;
+    while cur.seq < end {
+        let next = rt
+            .and_then(|rt| rt.run_end(cur))
+            .or_else(|| pending.run_end(root, cur));
+        match next {
+            Some(e) if e > cur.seq => cur = RawId::new(t.agent, e),
+            _ => return Some(cur),
+        }
+    }
+    None
 }
 
 struct Past {
@@ -2432,12 +2581,14 @@ impl Doc {
                                 .roots
                                 .get(root)
                                 .is_some_and(|rt| rt.has_run(t, x.target.len))
-                        ) || (0..x.target.len).all(|k| has(root, add(t, k), &pending));
-                        if !ok {
-                            let missing = (0..x.target.len)
-                                .map(|k| add(t, k))
-                                .find(|id| !has(root, *id, &pending))
-                                .unwrap_or(t);
+                        );
+                        let missing = if ok {
+                            None
+                        } else {
+                            let rt = self.texts.roots.get(root);
+                            first_missing(rt, &pending, root, t, x.target.len)
+                        };
+                        if let Some(missing) = missing {
                             return Err(self.not_in_root(missing, &view));
                         }
                         // a run of one agent's events is in the past iff its last one is
@@ -2449,12 +2600,9 @@ impl Doc {
                     Segment::TextPurge(x) => {
                         for t in &x.targets {
                             let s = raw(t.start);
-                            let ok = self
-                                .texts
-                                .roots
-                                .get(root)
-                                .is_some_and(|rt| rt.has_run(s, t.len))
-                                || (0..t.len).all(|k| has(root, add(s, k), &pending));
+                            let rt = self.texts.roots.get(root);
+                            let ok = rt.is_some_and(|rt| rt.has_run(s, t.len))
+                                || first_missing(rt, &pending, root, s, t.len).is_none();
                             if !ok {
                                 return Err(Refusal::PurgeUnknown);
                             }
@@ -2559,6 +2707,7 @@ impl Doc {
             {
                 let skip = verify_skipped!(self, HeadIgnoresFrontier);
                 if !skip {
+                    // (test-only check removed)
                     if Self::walk_to(view, None, parents, t, lt, 512) == Some(false) {
                         shortcut_disagreed!("V07");
                     }
@@ -2611,6 +2760,7 @@ impl Doc {
                 let skip = verify_skipped!(self, LineJumpSkipsExternal);
                 if !skip {
                     if let Some(b) = Self::walk_to(view, None, parents, t, lt, 512) {
+                        // (test-only check removed)
                         if a != b {
                             shortcut_disagreed!("V08");
                         }
@@ -2642,6 +2792,7 @@ impl Doc {
             let skip = verify_skipped!(self, LineJumpSkipsExternal);
             if !skip {
                 if let (Some(a), Some(b)) = (r, Self::walk_to(view, None, parents, t, lt, 512)) {
+                    // (test-only check removed)
                     if a != b {
                         shortcut_disagreed!("V09");
                     }
@@ -4028,7 +4179,7 @@ impl Doc {
     ) -> R<Doc> {
         let (names, kinds) = names;
         let roots = names.iter().map(|_| RootText::default()).collect();
-        Ok(Doc {
+        let doc = Doc {
             schema,
             config,
             structs: Structs::new(&kinds),
@@ -4044,7 +4195,9 @@ impl Doc {
             list_walk: crate::lists::PlaceWalk::default(),
             refusals: crate::graph::CompactedRefusals::default(),
             poisoned: None,
-        })
+            switch: None,
+        };
+        Ok(doc)
     }
 }
 
@@ -4073,7 +4226,7 @@ fn around_walked(rt: &RootText, id: RawId, len: u64) -> R<Vec<(u64, u64)>> {
 }
 
 /// The text layer's pieces of an insert: split where content or provenance pieces change.
-fn pieces_of(x: &TextInsert) -> R<Vec<Piece>> {
+fn pieces_of(x: &TextInsert) -> R<Vec<Piece<'static>>> {
     let mut prov: Vec<(Option<RawId>, u64)> = x
         .provenance
         .iter()
@@ -4108,7 +4261,7 @@ fn pieces_of(x: &TextInsert) -> R<Vec<Piece>> {
             };
             out.push(Piece {
                 len: take,
-                text: piece_text,
+                text: piece_text.map(std::borrow::Cow::Owned),
                 prov: root.map(|r| add(r, p_used)),
             });
             left -= take;
@@ -4436,6 +4589,8 @@ impl Doc {
         // MPCE-E1018: another writer changed the host's store (nothing taken)
         self.store.head_held(records)?;
         self.sr_store_current(records)?;
+        // MPCE-E584: the purge window (nothing taken)
+        self.switch_held()?;
         span!(ApTotal);
         if token.replica != self.store.graph.replica {
             return Err(Refusal::WrongReplica);
@@ -4520,13 +4675,15 @@ impl Doc {
                 .fold(0, u64::wrapping_add)
                 .wrapping_sub(rulec_from);
             (token.plan.hits.ref_head, token.plan.hits.ref_walk) = (refs.ref_head, refs.ref_walk);
-            self.check_struct(
+            let now = self.check_struct(
                 &token.body.roots,
                 &token.new_body_runs(),
                 origin_of(token.admission),
                 true,
                 causal.as_ref(),
             )?;
+            // the fresh plan takes this recheck's own steps
+            now.charge(&mut token.plan, self.store.graph.charge_m());
             // what its runs add now (a run new at the check may be held now)
             let added = token
                 .new_body_runs()
@@ -5161,7 +5318,7 @@ impl Doc {
             .fold(0, u64::wrapping_add)
             .wrapping_sub(rulec_from);
         (plan.hits.ref_head, plan.hits.ref_walk) = (refs.ref_head, refs.ref_walk);
-        phase!(
+        let steps = phase!(
             CuCheckStruct,
             self.check_struct(
                 &body.roots,
@@ -5171,6 +5328,7 @@ impl Doc {
                 causal.as_ref()
             )?
         );
+        steps.charge(&mut plan, self.store.graph.charge_m());
         // the NotFollowed scan's charge joins the update's units
         let scan = self.check_merges(&new)?;
         plan.units = plan.units.saturating_add(scan);
@@ -5264,7 +5422,7 @@ enum InPlaceWrite {
     },
     Insert {
         root: usize,
-        seg: Seg,
+        seg: Seg<'static>,
         len: u64,
         at: PlannedInsert,
     },
@@ -5279,9 +5437,9 @@ enum Applying {
     Late(Vec<String>, Vec<EventRun>),
 }
 
-struct EditWrites {
+struct EditWrites<'a> {
     hides: Vec<(usize, RawId, u64)>,
-    inserts: Vec<(usize, Seg, RawId, u64)>,
+    inserts: Vec<(usize, Seg<'a>, RawId, u64)>,
     wires: Option<EditWires>,
     agent: u64,
 }
@@ -5553,7 +5711,7 @@ impl Doc {
     /// [`Doc::edit_writes`] with no hunks (`Engine::edit_without_hunks`): the same writes and write
     /// points; no `applied_of`, no `Touched`. On the deferred path a hide runs before the inserts, so
     /// the hide is one part ([`Doc::hide_quiet`] with no own insert), `Doc::hide`'s partition there.
-    fn edit_writes_quiet(&mut self, w: EditWrites) -> R<Vec<Applied>> {
+    fn edit_writes_quiet(&mut self, w: EditWrites<'_>) -> R<Vec<Applied>> {
         commit_point()?;
         for (root, id, n) in w.hides {
             phase!(EditDelete, self.hide_quiet(root, id, n, None)?);
@@ -5586,7 +5744,7 @@ impl Doc {
     /// An edit's commit (see [`EditWrites`]): each write a point of its own.
     fn edit_writes(
         &mut self,
-        w: EditWrites,
+        w: EditWrites<'_>,
         mut t: Touched,
         before: &BTreeMap<usize, (String, Vec<RawId>)>,
     ) -> R<Vec<Applied>> {
@@ -5677,6 +5835,10 @@ impl Engine for Doc {
             record: None,
             valid_prefix: 0,
         })?;
+        let bounds = store::LoadBounds {
+            raise: crate::erase::load_raise_of(config.load_walk_per_record),
+            resident_cap: config.resident_cap,
+        };
         // an empty source is a new native store: required bit 3 and the host's
         // nonce, as `new` makes (`MPCE-E566` with no secret, `MPCE-E582` without a valid nonce); the host
         // writes its `header_record()` as record 0 before anything else
@@ -5704,8 +5866,7 @@ impl Engine for Doc {
                 &config.limits,
                 config.epoch,
                 records,
-                crate::erase::load_raise_of(config.load_walk_per_record),
-                config.resident_cap
+                bounds
             )
         )?;
         // MPCE-E1040: a store saved in single-replica form (record
@@ -6187,14 +6348,21 @@ impl Engine for Doc {
         // MPCE-E1018: another writer changed the host's store (nothing taken)
         self.store.head_held(old_generation)?;
         self.sr_store_current(old_generation)?;
+        if self.switch.is_some() {
+            // E188 and E568 stay true after the switch, so they win over E584
+            self.store.adopt_cut_checks(cut)?;
+            self.switch_held()?;
+        }
         span!(AdoptTotal);
-        let adopted = self.store.adopt_cut(cut, old_generation)?;
+        let mut adopted = self.store.adopt_cut(cut, old_generation)?;
         let units = cut.compaction_units + u64::from(false);
         self.store.graph.ckpt_compaction.add(units);
         // as after a load: the history is the host's store's, from the new base
         self.evict_history();
         // at an idle adopt the cut's compacted state replaces the live one
         self.fplus_swap(cut, &adopted);
+        // the new generation's window: open until the host releases it
+        adopted.switch = self.open_switch();
         Ok(adopted)
     }
 
@@ -6210,6 +6378,8 @@ impl Engine for Doc {
         // MPCE-E1018: another writer changed the host's store (nothing taken)
         self.store.head_held(records)?;
         self.sr_store_current(records)?;
+        // MPCE-E584: the purge window (nothing taken)
+        self.switch_held()?;
         let live = self.live_snapshots();
         if live > 0 {
             return Err(Refusal::SnapshotsLive { live });
@@ -6281,20 +6451,70 @@ impl Engine for Doc {
         Ok(Purged {
             change,
             rewrite: st.rewrite,
+            switch: self.open_switch(),
+            old_len: taken0 as u64,
         })
     }
 
-    fn rewrite_after(
-        &mut self,
-        records: &dyn RecordSource,
-    ) -> Result<Vec<(RecordIndex, Canonical)>, Refusal> {
+    fn rewrite_after(&mut self, records: &dyn RecordSource) -> Result<Rewritten, Refusal> {
         self.alive()?;
         // MPCE-E580 before the store's in-step check: the host's store lacks the S record (nothing taken)
         self.store.s_record_held(records)?;
         // MPCE-E1018: another writer changed the host's store (nothing taken)
         self.store.head_held(records)?;
         self.sr_store_current(records)?;
-        self.store.rewrite_after(records)
+        // MPCE-E584: the purge window (nothing taken)
+        self.switch_held()?;
+        let old_len = self.store.index().len() as u64;
+        let rewrite = self.store.rewrite_after(records)?;
+        // an empty rewrite opens no window: its token's release is a no-op
+        let switch = if rewrite.is_empty() {
+            SwitchPending::none()
+        } else {
+            self.open_switch()
+        };
+        Ok(Rewritten {
+            rewrite,
+            switch,
+            old_len,
+        })
+    }
+
+    fn generation_switched(&mut self, switch: SwitchPending) -> Result<(), Refusal> {
+        self.alive()?;
+        let id = switch.id();
+        if id == 0 {
+            return Ok(());
+        }
+        if self.switch == Some(id) {
+            self.switch = None;
+            return Ok(());
+        }
+        // another document's token, one already released, or one never drawn: nothing changed,
+        // this document's own window (if any) stays
+        Err(Refusal::SwitchTokenMismatch)
+    }
+
+    fn purge_generation(
+        &self,
+        purged: &Purged,
+        old: &dyn RecordSource,
+    ) -> Result<Vec<Canonical>, Refusal> {
+        self.generation_of(
+            old,
+            purged.old_len,
+            &purged.rewrite,
+            purged.change.record.as_ref(),
+            purged.change.stable_record.as_ref(),
+        )
+    }
+
+    fn rewrite_generation(
+        &self,
+        rewritten: &Rewritten,
+        old: &dyn RecordSource,
+    ) -> Result<Vec<Canonical>, Refusal> {
+        self.generation_of(old, rewritten.old_len, &rewritten.rewrite, None, None)
     }
 
     #[cfg(feature = "unstable-multi-writer")]
@@ -6310,6 +6530,8 @@ impl Engine for Doc {
         self.store.s_record_held(records)?;
         // MPCE-E1018: another writer changed the host's store (nothing taken)
         self.store.head_held(records)?;
+        // MPCE-E584: the purge window (nothing taken)
+        self.switch_held()?;
         span!(SsTotal);
         let ids: Vec<RawId> = stable.as_slice().iter().map(|e| raw(*e)).collect();
         self.stable_step(&ids, records)
@@ -6911,6 +7133,8 @@ impl Doc {
         self.store.head_held(records)?;
         // MPCE-E1018: in single-replica mode, a store behind the document (nothing taken)
         self.sr_store_current(records)?;
+        // MPCE-E584: the purge window (nothing taken)
+        self.switch_held()?;
         if !valid_agent(agent.get()) || agent.get() > COUNTER_MAX {
             return Err(Refusal::BadAgent);
         }
@@ -7002,7 +7226,7 @@ impl Doc {
         let mut t = Touched::default();
         // `defer`: the text-layer writes, made once the store has taken the change
         let mut hides: Vec<(usize, RawId, u64)> = Vec::new();
-        let mut inserts: Vec<(usize, Seg, RawId, u64)> = Vec::new();
+        let mut inserts: Vec<(usize, Seg<'_>, RawId, u64)> = Vec::new();
         let take = |seq: &mut u64, n: u64| -> R<u64> {
             let s = *seq;
             *seq = take_seqs(s, n, start, lamport).ok_or(Refusal::CounterOverflow)?;
@@ -7161,9 +7385,11 @@ impl Doc {
                     let mut pieces = Vec::new();
                     let mut prov_pieces = Vec::new();
                     match roots {
+                        // the edit's own text, borrowed: it outlives the segment, integrated
+                        // within this call (deferred or not)
                         None => pieces.push(Piece {
                             len: n,
-                            text: Some(h.insert.clone()),
+                            text: Some(std::borrow::Cow::Borrowed(h.insert.as_str())),
                             prov: None,
                         }),
                         Some(rs) => {
@@ -7177,7 +7403,7 @@ impl Doc {
                                 rest = y;
                                 pieces.push(Piece {
                                     len: r.len,
-                                    text: Some(x.to_owned()),
+                                    text: Some(std::borrow::Cow::Borrowed(x)),
                                     prov: Some(raw(r.start)),
                                 });
                                 match prov_pieces.last_mut() {
@@ -7262,6 +7488,12 @@ impl Doc {
         // so an undo of the group inverts nothing of theirs)
         let merges = merge_runs(&plan, agent, &meta)?;
         let first_parents = parents.iter().map(|p| eid(*p)).collect::<R<Vec<_>>>()?;
+        let wrong_lamport = false;
+        let lamport = if wrong_lamport && agent.get() == 3 {
+            lamport.saturating_add(1)
+        } else {
+            lamport
+        };
         let runs = self.split_for_placement(agent, start, lamport, first_parents, segs, meta)?;
         // debug and test builds: every run written here names at
         // most one parent on each agent's line (`MPCE-E1000`)
@@ -9697,7 +9929,7 @@ impl Doc {
                         ro,
                         pieces: vec![Piece {
                             len: run.len,
-                            text: run.text.clone(),
+                            text: run.text.clone().map(std::borrow::Cow::Owned),
                             prov: run.prov.map(raw),
                         }],
                     };
@@ -10014,7 +10246,7 @@ impl Doc {
                         ro,
                         pieces: vec![Piece {
                             len: run.len,
-                            text: run.text.clone(),
+                            text: run.text.clone().map(std::borrow::Cow::Owned),
                             prov: run.prov.map(raw),
                         }],
                     };
@@ -10254,6 +10486,7 @@ impl Doc {
             list_walk: crate::lists::PlaceWalk::default(),
             refusals: self.refusals.clone(),
             poisoned: None,
+            switch: None,
         }
     }
 
@@ -10399,6 +10632,7 @@ impl Doc {
             list_walk: crate::lists::PlaceWalk::default(),
             refusals: self.refusals.clone(),
             poisoned: None,
+            switch: None,
         };
         if let Some(cp) = live {
             let (stored, _) = f.checkpoint_body_at(&store::MemSource(Vec::new()), false, v)?;

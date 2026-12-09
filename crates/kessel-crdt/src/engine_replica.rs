@@ -26,6 +26,10 @@
 //!   every nested root by its making write, replaced ones included, with its keys
 //!   (`MapRoot::observe_split`). The restored writes are [`EXCLUDED`] (local provenance).
 //!
+//! Every root kind is read by a family here or by one in [`EXCLUDED`]: the guard row
+//! (`rows::every_root_kind_is_read_by_a_family_or_excluded`) holds it, over every kind each under
+//! its own feature, so a new kind with no family reds it.
+//!
 //! Inclusion is the information row's (`replica_families_across_paths`), not judgement: a family
 //! is in only while it reads equal on honest histories across delivery orders, compaction at
 //! different S, and load vs replay vs state transfer, compacted and plain.
@@ -62,7 +66,7 @@ type Family = (&'static str, fn(&Doc) -> Vec<Section>);
 
 /// The replica digest's families, in order (module docs). Moving a family between this list and
 /// [`EXCLUDED`] is the one change that puts it in or takes it out.
-pub(crate) const REPLICA: [Family; 7] = [
+pub(crate) const REPLICA: [Family; REPLICA_N] = [
     ("version", version),
     ("reads", reads),
     ("list order", list_order),
@@ -71,6 +75,8 @@ pub(crate) const REPLICA: [Family; 7] = [
     ("list key index", list_key_index),
     ("map writes", map_writes),
 ];
+
+const REPLICA_N: usize = 7;
 
 /// The replica form of `d`: every family's sections, in [`REPLICA`]'s order.
 pub(crate) fn replica_form(d: &Doc) -> Vec<Section> {
@@ -193,7 +199,7 @@ fn reads(d: &Doc) -> Vec<Section> {
                 }
                 out.push((format!("nested reads {n}"), nested));
             }
-            _ => {
+            RootKind::Text => {
                 let order = text_root(d, n).map(RootText::order).unwrap_or_default();
                 let mut t = format!("text {:?}\n", d.text(n));
                 for (id, live) in order {

@@ -19,7 +19,7 @@
 //!   first): the same record refused, the offset and possibly the code differ. On a record the
 //!   validation pass accepted it never refuses (`kessel-crdt` asserts that in debug builds).
 //!
-//! The full decoder (`Codec::decode_records`) stays the oracle: [`differential`] holds both
+//! The full decoder (`Codec::decode_records`) stays the oracle: `differential` holds both
 //! readers to it (the codec's tests, the tamper set and the `checkpoint_stream` fuzz target).
 
 use crate::codec::checkpoint::{
@@ -32,8 +32,8 @@ use crate::codec::id::{ApplyPos, Epoch, EventId};
 use crate::codec::record::{grow_records, read_frame, sealed_checkpoint, Frame, KIND_CHECKPOINT};
 use crate::codec::{
     Checkpoint, CheckpointChange, CheckpointFloor, CheckpointPrefix, CheckpointRoot, CheckpointRun,
-    Codec, DecodeRefusal, Door, Limits, Placement, Record, RecordBody, Records, RightOrigin,
-    Untrusted, CHECKPOINT_MAC_BYTES,
+    Codec, DecodeRefusal, Door, Limits, Placement, Record, Records, RightOrigin, Untrusted,
+    CHECKPOINT_MAC_BYTES,
 };
 
 /// Most runs in one part ([`CheckpointCursor::next_part`]).
@@ -85,7 +85,7 @@ pub struct CheckpointHead {
 }
 
 impl CheckpointHead {
-    /// The head of a fully decoded checkpoint (the oracle's side of [`differential`]).
+    /// The head of a fully decoded checkpoint (the oracle's side of `differential`).
     pub fn of(c: &Checkpoint) -> CheckpointHead {
         let roots = c
             .roots
@@ -700,117 +700,4 @@ pub fn collect(entry: Entry<'_>, limits: &Limits) -> Result<Collected, DecodeRef
     }
     let end = cur.finish()?;
     Ok(Some((graph, roots, end)))
-}
-
-/// What [`differential`] saw on one input.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DiffSeen {
-    /// The full decoder accepted one plain text checkpoint.
-    pub plain: bool,
-    /// The full decoder refused.
-    pub refused: bool,
-    /// Cursor reads that refused with another code than the full decoder's (two faults met in
-    /// another order; see the module note).
-    pub cursor_code_differs: u32,
-}
-
-/// The one plain text checkpoint `rs` is, if it is one.
-fn one_plain(rs: &Records) -> Option<&Record> {
-    match rs.as_slice() {
-        [one] if matches!(one.body, RecordBody::Checkpoint(_)) => Some(one),
-        _ => None,
-    }
-}
-
-/// Both readers against the full decoder (the oracle) on `input`, a store entry:
-/// - [`validate_entry`] refuses exactly as the full decoder (the same refusal, offset included),
-///   and where it accepts gives the head of what the full decoder gives (epoch and MAC too);
-/// - a [`CheckpointCursor`] (computing the checksum, and over [`Entry::checked`] bytes) gives,
-///   part by part, exactly the full decode's runs on an accepted plain checkpoint; refuses or
-///   says not-plain wherever the full decoder refuses; never refuses or says not-plain on an
-///   accepted plain checkpoint, nor says plain on anything else.
-///
-/// `Err` names the first disagreement. Never the input's bytes.
-pub fn differential(input: &[u8], limits: &Limits) -> Result<DiffSeen, String> {
-    let full = Codec::decode_records(Untrusted(input), limits);
-    let mut seen = DiffSeen {
-        plain: full.as_ref().ok().and_then(one_plain).is_some(),
-        refused: full.is_err(),
-        cursor_code_differs: 0,
-    };
-    match (&full, validate_entry(Untrusted(input), limits)) {
-        (Err(a), Err(b)) if *a == b => {}
-        (Ok(rs), Ok(Validated::Records(v))) if *rs == v && one_plain(rs).is_none() => {}
-        (Ok(rs), Ok(Validated::Checkpoint(v))) => {
-            let Some(rec) = one_plain(rs) else {
-                return Err("validation: a checkpoint where the oracle has no plain one".into());
-            };
-            let RecordBody::Checkpoint(c) = &rec.body else {
-                return Err("validation: unreachable".into());
-            };
-            if v.head != CheckpointHead::of(c) || v.epoch != rec.header.epoch || v.mac != rec.mac {
-                return Err("validation: its head, epoch or MAC differs from the oracle's".into());
-            }
-        }
-        (Ok(rs), Ok(Validated::Records(_))) if one_plain(rs).is_some() => {
-            return Err("validation: a plain checkpoint left to the full decoder".into())
-        }
-        (a, b) => {
-            return Err(format!(
-                "validation: oracle {:?} vs validation {:?}",
-                a.as_ref().map(|_| "ok").map_err(DecodeRefusal::code),
-                b.as_ref().map(|_| "ok").map_err(DecodeRefusal::code)
-            ))
-        }
-    }
-    let entries = [
-        Some(Entry::new(Untrusted(input))),
-        Entry::checked(Untrusted(input)),
-    ];
-    for entry in entries.into_iter().flatten() {
-        let got = collect(entry, limits);
-        match (&full, got) {
-            (Ok(rs), Ok(Some((g, roots, end)))) => match (one_plain(rs).map(|r| &r.body), end) {
-                (Some(RecordBody::Checkpoint(c)), CursorEnd::Plain) => {
-                    if g.at != c.at
-                        || g.doc_bytes != c.doc_bytes
-                        || g.prefixes != c.prefixes
-                        || g.changes != c.changes
-                        || g.floor != c.floor
-                        || roots != c.roots
-                    {
-                        return Err("cursor: its runs differ from the oracle's".into());
-                    }
-                }
-                (Some(_), _) => {
-                    return Err("cursor: an accepted plain checkpoint read as not plain".into())
-                }
-                (None, CursorEnd::Plain) => {
-                    return Err("cursor: plain where the oracle has no plain checkpoint".into())
-                }
-                (None, CursorEnd::NotPlain) => {}
-            },
-            (Ok(rs), Ok(None)) => {
-                if one_plain(rs).is_some() {
-                    return Err("cursor: no checkpoint where the oracle has one".into());
-                }
-            }
-            (Ok(_), Err(e)) => {
-                return Err(format!(
-                    "cursor: refused ({}) what the oracle accepted",
-                    e.code()
-                ))
-            }
-            (Err(_), Ok(Some((_, _, CursorEnd::Plain)))) => {
-                return Err("cursor: accepted a plain checkpoint the oracle refused".into())
-            }
-            (Err(_), Ok(_)) => {}
-            (Err(a), Err(b)) => {
-                if a.code() != b.code() {
-                    seen.cursor_code_differs = seen.cursor_code_differs.saturating_add(1);
-                }
-            }
-        }
-    }
-    Ok(seen)
 }

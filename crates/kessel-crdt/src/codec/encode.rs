@@ -157,8 +157,13 @@ pub fn vv_parts(
     Ok(out)
 }
 
+/// A length-prefixed string's length in bytes, for `n` bytes.
+pub(crate) fn lp_len(n: usize) -> usize {
+    vlen(n as u64).saturating_add(n)
+}
+
 /// A varint's length in bytes.
-fn vlen(mut v: u64) -> usize {
+pub(crate) fn vlen(mut v: u64) -> usize {
     let mut n = 1usize;
     while v >= 0x80 {
         v >>= 7;
@@ -440,38 +445,47 @@ fn paired(
     // the shared sections: structure and content
     let mut sections = Writer::with_capacity(PAIRED_SECTIONS);
     write_body(&mut sections, body, BodyKind::Update);
-    // the update
-    let mut upd = Writer::with_capacity(sections.out.len().saturating_add(PAIRED_FRAMING));
+    let sec_len = sections.out.len();
+    // the update. The sections go once it holds them, before the decode-back and the record: the
+    // record copies them out of the update, so neither moment holds a third copy
+    let mut upd = Writer::with_capacity(sec_len.saturating_add(PAIRED_FRAMING));
     frame::write_frame_into(&mut upd, frame::Kind::Update, &sections.out);
+    drop(sections);
     let upd = upd.out;
+    // where the sections lie in it: after the frame's own bytes, checked against them written
+    // again for that length (so what follows is exactly the sections)
+    let hdr = upd.len().saturating_sub(sec_len);
+    let mut part = Writer::with_capacity(body.runs.len().saturating_add(PAIRED_FRAMING));
+    frame::write_frame_header(&mut part, frame::Kind::Update, sec_len);
+    if upd.get(..hdr) != Some(&part.out[..]) {
+        return Err(DecodeRefusal::NonCanonical { at: 0 });
+    }
+    let secs = upd.get(hdr..).unwrap_or_default();
     decode_back(&upd, body, limits, origin)?;
-    // the record: its position, the sections, and a meta section of one zero flag per run
+    // the record: its position, the sections, and a meta section of one zero flag per run, written
+    // straight into it (its payload's length is the sum of its parts' lengths, checked below)
     let runs = body.runs.len();
     let kind = if stamp.is_some() {
         KIND_STAMPED_LOG
     } else {
         KIND_LOG
     };
-    let mut payload = Writer::with_capacity(
-        sections
-            .out
-            .len()
-            .saturating_add(runs)
-            .saturating_add(PAIRED_FRAMING),
-    );
-    payload.varint(at.get());
-    if let Some(st) = stamp {
-        payload.varint(st.0);
-    }
-    let pos_len = payload.out.len();
-    payload.bytes(&sections.out);
-    if !drop_meta {
-        payload.u8(SEC_META);
-        payload.lp_zeros(runs);
-    }
-    if stamp.is_some() {
-        payload.bytes(&[0u8; record::RECORD_MAC_BYTES]);
-    }
+    let s_len = stamp.map_or(0, |st| vlen(st.0));
+    let pos_len = vlen(at.get()).saturating_add(s_len);
+    let meta_len = if drop_meta {
+        0
+    } else {
+        vlen(runs as u64).saturating_add(runs).saturating_add(1)
+    };
+    let mac_len = if stamp.is_some() {
+        record::RECORD_MAC_BYTES
+    } else {
+        0
+    };
+    let payload_len = pos_len
+        .saturating_add(sec_len)
+        .saturating_add(meta_len)
+        .saturating_add(mac_len);
     let header = Record::new(
         epoch,
         RecordBody::Log {
@@ -480,55 +494,64 @@ fn paired(
         },
     )
     .header;
-    let mut rec = Writer::with_capacity(payload.out.len().saturating_add(PAIRED_FRAMING));
+    let mut rec = Writer::with_capacity(payload_len.saturating_add(PAIRED_FRAMING));
     rec.bytes(&header.magic);
     rec.bytes(&header.format.to_le_bytes());
     rec.bytes(&header.engine);
     rec.varint(epoch.get());
     rec.u8(kind);
     let frame_len = rec.out.len();
-    rec.lp(&payload.out);
+    rec.varint(payload_len as u64);
+    let payload_at = rec.out.len();
+    rec.varint(at.get());
+    if let Some(st) = stamp {
+        rec.varint(st.0);
+    }
+    rec.bytes(secs);
+    if !drop_meta {
+        rec.u8(SEC_META);
+        rec.lp_zeros(runs);
+    }
+    if stamp.is_some() {
+        rec.bytes(&[0u8; record::RECORD_MAC_BYTES]);
+    }
     let covered = rec.out.len();
     let crc = match crc_at {
         Crc::Now => record::crc32c(&rec.out),
         Crc::AtSeal => 0,
     };
     rec.bytes(&crc.to_le_bytes());
-    // the record's own parts, by structure, each written into one scratch writer in turn and
-    // compared where it lies (one allocation for the three)
-    let mut part = Writer::with_capacity(runs.saturating_add(PAIRED_FRAMING));
+    // the record's own parts, by structure, each written into the scratch writer in turn and
+    // compared where it lies in the payload as written
+    let payload = rec.out.get(payload_at..covered).unwrap_or_default();
     // its tail: the meta section and the MAC's place
+    part.out.clear();
     part.u8(SEC_META);
     part.lp_zeros(runs);
     if stamp.is_some() {
         part.bytes(&[0u8; record::RECORD_MAC_BYTES]);
     }
     let tail_len = part.out.len();
-    let tail_ok = payload.out.ends_with(&part.out);
+    let tail_ok = payload.ends_with(&part.out);
     // its position (and S)
     part.out.clear();
     part.varint(at.get());
     if let Some(st) = stamp {
         part.varint(st.0);
     }
-    let pos_ok = payload.out.get(..pos_len) == Some(&part.out[..]);
-    // the payload's length prefix
+    let pos_ok = part.out.len() == pos_len && payload.get(..pos_len) == Some(&part.out[..]);
+    // the payload's length prefix: the length written, where the prefix lies
     part.out.clear();
-    part.varint(payload.out.len() as u64);
-    let lp_ok = rec
-        .out
-        .get(frame_len..frame_len.saturating_add(part.out.len()))
-        == Some(&part.out[..]);
+    part.varint(payload.len() as u64);
+    let lp_ok = frame_len.saturating_add(part.out.len()) == payload_at
+        && rec.out.get(frame_len..payload_at) == Some(&part.out[..]);
     let ok = rec.out.len() <= limits.record_bytes
         && rec.out.get(..4) == Some(&header.magic[..])
         && rec.out.get(frame_len.saturating_sub(1)) == Some(&kind)
         && lp_ok
         && pos_ok
         && tail_ok
-        && payload.out.len()
-            == pos_len
-                .saturating_add(sections.out.len())
-                .saturating_add(tail_len)
+        && payload.len() == pos_len.saturating_add(sec_len).saturating_add(tail_len)
         && rec.out.get(covered..) == Some(&crc.to_le_bytes()[..]);
     if !ok {
         return Err(DecodeRefusal::NonCanonical { at: 0 });
@@ -552,16 +575,44 @@ fn decode_back(
     if !release_runs && !checked_build {
         return Ok(());
     }
-    let verdict = match frame::decode_update(upd, limits) {
-        Ok(back) if &back == body => Ok(()),
-        Ok(_) => Err(DecodeRefusal::NonCanonical { at: 0 }),
-        Err(e) => Err(e),
-    };
+    let verdict = verify_update(upd, body, limits);
+    // test and debug builds: the full decode-back beside the streaming verify,
+    // verdict for verdict
+    if checked_build {
+        let full = full_decode_back(upd, body, limits);
+        assert_eq!(
+            verdict, full,
+            "K4 verify: the streaming verify and the decode-back disagree, on an update of {} bytes",
+            upd.len()
+        );
+    }
     // test and debug builds: the decode-back stays, as a live check of the premise
     if checked_build && matches!(origin, BodyOrigin::AsDecoded { .. }) {
         assert!(verdict.is_ok() && !release_runs, "an update's own body didn't round trip through the paired encoder: {verdict:?}, length {} against the decoded update's", upd.len());
     }
     verdict
+}
+
+/// The update's decode-back without
+/// materialising. The streaming verify ([`frame::walk_update`]) reads `upd` against `body` with
+/// nothing built; it passes only an update the full decode-back would pass. On anything else (a
+/// mismatch, a refusal, a shape it doesn't take) the full decode-back runs and its verdict is
+/// returned, so every refusal is the decoder's own.
+fn verify_update(upd: &[u8], body: &Body, limits: &Limits) -> Result<(), DecodeRefusal> {
+    if frame::walk_update(upd, body, limits) {
+        return Ok(());
+    }
+    full_decode_back(upd, body, limits)
+}
+
+/// The full decode-back: `upd` decoded in full and compared with `body` (K4's fallback, and its
+/// cross-check in test and debug builds).
+fn full_decode_back(upd: &[u8], body: &Body, limits: &Limits) -> Result<(), DecodeRefusal> {
+    match frame::decode_update(upd, limits) {
+        Ok(back) if &back == body => Ok(()),
+        Ok(_) => Err(DecodeRefusal::NonCanonical { at: 0 }),
+        Err(e) => Err(e),
+    }
 }
 
 const fn release_path() -> bool {

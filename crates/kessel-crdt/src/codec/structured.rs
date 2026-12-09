@@ -567,6 +567,17 @@ pub(crate) fn read_cover(
     Ok(v)
 }
 
+/// The bytes [`write_cover`] writes for `cover` (a size pass: nothing allocated).
+pub(crate) fn cover_len(cover: &[EventId]) -> usize {
+    use crate::codec::encode::vlen;
+    let mut n = vlen(cover.len() as u64);
+    for id in cover {
+        n = n.saturating_add(vlen(id.agent.get()));
+        n = n.saturating_add(vlen(id.seq.get()));
+    }
+    n
+}
+
 /// Write an undel's covered set (content section).
 pub(crate) fn write_cover(w: &mut Writer, cover: &[EventId]) {
     w.varint(cover.len() as u64);
@@ -738,6 +749,14 @@ pub(crate) fn write_struct(w: &mut Writer, s: &Segment) {
 }
 
 /// Write one value (content section).
+/// The bytes [`write_value`] writes for `v` (a size pass: nothing allocated).
+pub(crate) fn value_len(v: &ContentValue) -> usize {
+    match v {
+        ContentValue::Null => 1,
+        ContentValue::Str(s) => crate::codec::encode::lp_len(s.len()).saturating_add(1),
+    }
+}
+
 pub(crate) fn write_value(w: &mut Writer, v: &ContentValue) {
     match v {
         ContentValue::Null => w.u8(VALUE_NULL),

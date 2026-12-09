@@ -1045,6 +1045,277 @@ pub(crate) fn read_body(
 }
 
 // ---------------------------------------------------------------------------------------
+// the streaming verify (K4): an update body checked against the body it was written from
+
+/// The most runs the walk takes: their distinct authors are counted pairwise, with nothing built.
+const WALK_RUNS: usize = 16;
+/// The most roots the walk takes: their used flags are one `u64`.
+const WALK_ROOTS: usize = 64;
+/// The bounds the counts of the walk name, as [`read_body`] names them.
+const EPU: &str = "events_per_update";
+const PPE: &str = "parents_per_event";
+
+// outside test builds: never (a call, so no lint folds the walk's conditions around a constant)
+macro_rules! walk_planted {
+    ($p:ident) => {
+        walk_never()
+    };
+}
+
+/// No plant outside test builds.
+const fn walk_never() -> bool {
+    false
+}
+
+/// The update body in `r` read in
+/// [`read_body`]'s order, with [`read_body`]'s checks and its budget charges (charged, never
+/// allocated), each field compared with `body`'s as it is read, and nothing built. `true` only when
+/// every check passed and every field equals `body`'s, so that [`read_body`] would return `Ok` of a
+/// body equal to `body`. `false` on the first mismatch, on what [`read_body`] would refuse, and on
+/// a shape the walk doesn't take (provenance, a purge, a merge, a structured segment, over
+/// [`WALK_ROOTS`] roots or [`WALK_RUNS`] runs): it never decides a refusal, the caller's full
+/// decode does.
+pub(crate) fn walk_update_body(
+    r: &mut Reader<'_>,
+    body: &Body,
+    limits: &Limits,
+    budget: &mut Budget,
+) -> bool {
+    walk_body(r, body, limits, budget).is_some()
+}
+
+fn walk_body(r: &mut Reader<'_>, body: &Body, limits: &Limits, b: &mut Budget) -> Option<()> {
+    let mut st = section(r, SEC_STRUCTURE).ok()?;
+    let mut ct = section(r, SEC_CONTENT).ok()?;
+    // a test-only bug reserves the runs at the declared count (`read_body`): the full decode only
+    let up_front = false;
+    if up_front || r.rest().first() == Some(&SEC_META) {
+        return None;
+    }
+    let ev = u64::from(limits.events_per_update);
+    let ppe = u64::from(limits.parents_per_event);
+    let rnb = limits.root_name_bytes;
+
+    // roots
+    let nroots = st.count(MIN_ROOT_BYTES, ev, EPU).ok()?;
+    if nroots != body.roots.len() || nroots > WALK_ROOTS {
+        return None;
+    }
+    b.charge_vec::<String>(nroots).ok()?;
+    let mut last_root: Option<&str> = None;
+    for want in &body.roots {
+        let name = st.str_view(rnb, "root_name_bytes", b).ok()?;
+        if name != want || last_root.is_some_and(|p| p >= name) {
+            return None;
+        }
+        last_root = Some(name);
+    }
+    b.charge_vec::<bool>(nroots).ok()?;
+    let mut used: u64 = 0;
+
+    // runs
+    let nruns = st.count(MIN_RUN_BYTES, ev, EPU).ok()?;
+    if nruns != body.runs.len() || nruns > WALK_RUNS {
+        return None;
+    }
+    // the runs' and their authors' capacity, as `Budget::grow` takes it (both grow alike)
+    let mut cap: usize = 0;
+    let mut segments_total: u64 = 0;
+    let mut prev: Option<&EventRun> = None;
+    for (k, run) in body.runs.iter().enumerate() {
+        let agent = AgentId::new(st.js_nonzero().ok()?)?;
+        let seq = st.js().ok()?;
+        let lamport = st.js().ok()?;
+        let lamport_ok = lamport == run.lamport.get() || walk_planted!(VerifySkipsLamport);
+        if agent != run.agent || seq != run.seq.get() || !lamport_ok {
+            return None;
+        }
+        // an update's runs decode with the default meta
+        if run.meta.group.is_some() || !run.meta.tags.is_empty() {
+            return None;
+        }
+        let np = st.count(MIN_PARENT_BYTES, ppe, PPE).ok()?;
+        if np != run.parents.len() {
+            return None;
+        }
+        b.charge_vec::<EventId>(np).ok()?;
+        let mut last_parent: Option<&EventId> = None;
+        for want in &run.parents {
+            let p = event_id(&mut st).ok()?;
+            if p != *want || last_parent.is_some_and(|q| *q >= p) {
+                return None;
+            }
+            last_parent = Some(want);
+        }
+        let ns = st.count(MIN_SEGMENT_BYTES, ev, EPU).ok()?;
+        if ns == 0 || ns != run.segments.len() {
+            return None;
+        }
+        segments_total = segments_total.saturating_add(ns as u64);
+        if segments_total > ev {
+            return None;
+        }
+        b.charge_vec::<Segment>(ns).ok()?;
+        let mut next = seq;
+        let mut prev_first = seq;
+        let mut last_seg: Option<&Segment> = None;
+        for seg in &run.segments {
+            let root = walk_segment(&mut st, seg, nroots)?;
+            if seg.lww_delta() > lamport.saturating_add(next.saturating_sub(seq)) {
+                return None;
+            }
+            if last_seg.is_some_and(|p| mergeable(agent, Seq::new(prev_first), p, seg)) {
+                return None;
+            }
+            used |= 1u64.checked_shl(root)?;
+            prev_first = next;
+            next = next.checked_add(seg.len())?;
+            last_seg = Some(seg);
+        }
+        let len = next.saturating_sub(seq);
+        js_run(seq, len, 0).ok()?;
+        js_run(lamport, len, 0).ok()?;
+        if let Some(p) = prev {
+            if (p.lamport, p.agent, p.seq) >= (run.lamport, run.agent, run.seq) {
+                return None;
+            }
+        }
+        if k == cap {
+            let c = cap.saturating_mul(2).max(16).min(nruns);
+            if c <= k {
+                return None;
+            }
+            b.charge_vec::<AgentId>(c).ok()?;
+            b.charge_vec::<EventRun>(c).ok()?;
+            cap = c;
+        }
+        prev = Some(run);
+    }
+    st.finish().ok()?;
+    if used.count_ones() as usize != nroots {
+        return None;
+    }
+    // distinct authors ≤ the agents bound (at most WALK_RUNS runs: counted pairwise)
+    let runs = &body.runs;
+    let mut distinct: u64 = 0;
+    for (i, r) in runs.iter().enumerate() {
+        if runs.iter().take(i).all(|q| q.agent != r.agent) {
+            distinct = distinct.saturating_add(1);
+        }
+    }
+    if distinct > u64::from(limits.agents_per_relay) {
+        return None;
+    }
+
+    // content: one entry per insert (the walk takes no segment with a cover or a value)
+    for seg in body.runs.iter().flat_map(|r| &r.segments) {
+        if let Segment::TextInsert(ins) = seg {
+            walk_content(&mut ct, ins, limits, b)?;
+        }
+    }
+    ct.finish().ok()
+}
+
+/// One segment of the structure section against `want` ([`read_segment`]'s checks): its root
+/// index, or `None`. Text inserts without provenance and text deletes only.
+fn walk_segment(st: &mut Reader<'_>, want: &Segment, roots: usize) -> Option<u32> {
+    let tag = st.u8().ok()?;
+    let (want_tag, want_root) = match want {
+        Segment::TextInsert(x) if x.provenance.is_empty() => (SEG_TEXT_INSERT, x.root),
+        Segment::TextDelete(x) => (SEG_TEXT_DELETE, x.root),
+        _ => return None,
+    };
+    let root = st.varint().ok()?;
+    let in_table = usize::try_from(want_root).is_ok_and(|i| i < roots);
+    if tag != want_tag || root != u64::from(want_root) || !in_table {
+        return None;
+    }
+    match want {
+        Segment::TextInsert(x) => {
+            let len = st.js_nonzero().ok()?;
+            let flags = st.u8().ok()?;
+            if flags & !F_INSERT_ALL != 0
+                || (flags & F_SIDE_LEFT != 0 && flags & F_RIGHT_ELEM == 0)
+                || flags & F_PROVENANCE != 0
+            {
+                return None;
+            }
+            let left = if flags & F_LEFT_ELEM != 0 {
+                LeftOrigin::Elem(event_id(st).ok()?)
+            } else {
+                LeftOrigin::Start
+            };
+            let right = if flags & F_RIGHT_ELEM != 0 {
+                RightOrigin::Elem(event_id(st).ok()?)
+            } else {
+                RightOrigin::End
+            };
+            let side = if flags & F_SIDE_LEFT != 0 {
+                Side::Left
+            } else {
+                Side::Right
+            };
+            let same = len == x.len && left == x.left && right == x.right && side == x.side;
+            same.then_some(want_root)
+        }
+        Segment::TextDelete(x) => {
+            let start = event_id(st).ok()?;
+            let len = st.js_nonzero().ok()?;
+            js_run(start.seq.get(), len, 0).ok()?;
+            (x.target == IdRun { start, len }).then_some(want_root)
+        }
+        _ => None,
+    }
+}
+
+/// One insert's content entry against `want`'s pieces ([`read_content`]'s checks and charges).
+fn walk_content(
+    ct: &mut Reader<'_>,
+    want: &TextInsert,
+    limits: &Limits,
+    b: &mut Budget,
+) -> Option<()> {
+    let spb = limits.string_bytes_per_op;
+    let ev = u64::from(limits.events_per_update);
+    let n = ct.count(MIN_PIECE_BYTES, ev, EPU).ok()?;
+    if n == 0 || n != want.content.len() {
+        return None;
+    }
+    b.charge_vec::<ContentPiece>(n).ok()?;
+    let (mut scalars, mut bytes) = (0u64, 0usize);
+    let mut last: Option<&ContentPiece> = None;
+    for piece in &want.content {
+        let tag = ct.u8().ok()?;
+        let k = match (tag, piece) {
+            (PIECE_TEXT, ContentPiece::Text(w)) => {
+                let s = ct.str_view(spb, "string_bytes_per_op", b).ok()?;
+                if s != w && !walk_planted!(VerifySkipsText) {
+                    return None;
+                }
+                bytes = bytes.saturating_add(s.len());
+                s.chars().count() as u64
+            }
+            (PIECE_PURGED, ContentPiece::Purged(w)) => {
+                let k = ct.js_nonzero().ok()?;
+                if k != *w {
+                    return None;
+                }
+                k
+            }
+            _ => return None,
+        };
+        let kind = std::mem::discriminant(piece);
+        if last.is_some_and(|p| std::mem::discriminant(p) == kind) {
+            return None;
+        }
+        scalars = scalars.checked_add(k)?;
+        last = Some(piece);
+    }
+    let ok = bytes <= spb && scalars == want.len;
+    ok.then_some(())
+}
+
+// ---------------------------------------------------------------------------------------
 // encoding (infallible: the public encoders re-decode what this writes)
 
 pub(crate) fn write_id(w: &mut Writer, id: &EventId) {
@@ -1160,6 +1431,49 @@ fn write_content(w: &mut Writer, b: &Body) {
     }
 }
 
+/// The content section's payload length, as [`write_content`] writes it (its size pass: O(pieces),
+/// nothing allocated).
+fn content_len(b: &Body) -> usize {
+    use crate::codec::encode::{lp_len, vlen};
+    let mut n = 0usize;
+    for run in &b.runs {
+        for seg in &run.segments {
+            if let Some(v) = crate::codec::structured::value_of(seg) {
+                n = n.saturating_add(crate::codec::structured::value_len(v));
+            }
+            if crate::codec::structured::has_cover(seg) {
+                if let Segment::ListElem(x) = seg {
+                    n = n.saturating_add(crate::codec::structured::cover_len(&x.cover));
+                }
+            }
+            if let Segment::TextInsert(s) = seg {
+                n = n.saturating_add(vlen(s.content.len() as u64));
+                for p in &s.content {
+                    let piece = match p {
+                        ContentPiece::Text(t) => lp_len(t.len()),
+                        ContentPiece::Purged(k) => vlen(*k),
+                    };
+                    n = n.saturating_add(piece).saturating_add(1);
+                }
+            }
+        }
+    }
+    n
+}
+
+/// Content sections whose size pass ([`content_len`]) disagreed with what [`write_body`] wrote,
+/// in this process: each one's length prefix was rewritten to the length
+/// written. Any nonzero is an engine bug (the bytes stayed canonical; a checked build fails).
+static SIZE_PASS_MISMATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Outside test builds nothing is counted per thread.
+fn size_pass_count_here() {}
+
+fn size_pass_mismatched() {
+    SIZE_PASS_MISMATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    size_pass_count_here();
+}
+
 fn write_meta(w: &mut Writer, b: &Body) {
     for run in &b.runs {
         let mut flags = 0u8;
@@ -1201,18 +1515,49 @@ pub(crate) fn write_update_sections(s: &mut Writer, c: &mut Writer, w: &mut Writ
 /// Write a body's sections: structure and content, and for a record the meta section. An
 /// update never carries meta (the runs' `meta` is not written; `encode::update` refuses a body
 /// that has any).
+///
+/// The content is written straight into `w` after its length, which a size pass gives first
+/// ([`content_len`]), so no second copy of it is made; `w` is grown once for all the sections.
 pub(crate) fn write_body(w: &mut Writer, b: &Body, kind: BodyKind) {
+    use crate::codec::encode::{lp_len, vlen};
     let s = structure_bytes(b);
-    let mut c = Writer::default();
-    write_content(&mut c, b);
+    let c_len = content_len(b);
+    let m = (kind == BodyKind::Record).then(|| {
+        let mut m = Writer::default();
+        write_meta(&mut m, b);
+        m.out
+    });
+    let m_len = m.as_ref().map_or(0, |m| lp_len(m.len()).saturating_add(1));
+    w.out.reserve(
+        lp_len(s.len())
+            .saturating_add(lp_len(c_len))
+            .saturating_add(m_len)
+            .saturating_add(2),
+    );
     w.u8(SEC_STRUCTURE);
     w.lp(&s);
     w.u8(SEC_CONTENT);
-    w.lp(&c.out);
-    if kind == BodyKind::Record {
-        let mut m = Writer::default();
-        write_meta(&mut m, b);
+    w.varint(c_len as u64);
+    let at = w.out.len();
+    write_content(w, b);
+    let written = w.out.len().saturating_sub(at);
+    // the size pass and the write agree, or one of them has a bug: it is counted
+    // ([`size_pass_mismatches`]), checked builds fail here, and a release build writes the length
+    // written, so its bytes stay the canonical ones
+    if written != c_len {
+        size_pass_mismatched();
+    }
+    debug_assert_eq!(written, c_len, "write_body: the content's size pass");
+    if written != c_len {
+        let mut fix = Writer::default();
+        fix.varint(written as u64);
+        drop(
+            w.out
+                .splice(at.saturating_sub(vlen(c_len as u64))..at, fix.out),
+        );
+    }
+    if let Some(m) = m {
         w.u8(SEC_META);
-        w.lp(&m.out);
+        w.lp(&m);
     }
 }

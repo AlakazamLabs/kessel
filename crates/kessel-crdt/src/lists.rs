@@ -350,7 +350,7 @@ impl Slots {
     }
 
     /// Bytes held: the nodes' tree and child vectors, the tour's trees. O(1).
-    fn heap_bytes(&self) -> u64 {
+    pub(crate) fn heap_bytes(&self) -> u64 {
         self.nodes.heap_bytes() as u64 + self.child_bytes + self.seq.heap_bytes()
     }
 

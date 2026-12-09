@@ -239,6 +239,15 @@ pub mod codes {
     /// caller's. Class: store, not retryable as is
     /// (reload, then make the change again). See [`super::Refusal::next_step`].
     pub const STORE_MOVED: Code = Code("MPCE-E1018");
+    /// Keys whose digest key or store secret is weak: all zeros, one byte repeated, or one of the
+    /// engine's own test keys (the easy path's `Keys::from_bytes` refuses them too). The
+    /// part is named ([`super::KeyPart`]), never its bytes. Nothing was made. Class: call, not
+    /// retryable with the same keys. See [`super::Refusal::next_step`].
+    pub const WEAK_STORE_KEY: Code = Code("MPCE-E1019");
+    /// The operating system's random source failed while the easy path made a document's keys.
+    /// Nothing was created. Class: environment, retryable. See
+    /// [`super::Refusal::next_step`].
+    pub const OS_RANDOM_UNAVAILABLE: Code = Code("MPCE-E1020");
     /// `MPCE-E1039`: a store whose record
     /// 1, a checkpoint (`checkpoint`, `checkpoint_parts`), is sealed over the checkpoint's own
     /// header (`Engine::checkpoint_header`, with the cut generation's tag) while its record 0 is a
@@ -254,6 +263,22 @@ pub mod codes {
     /// `unstable-multi-writer`). Nothing was changed. Short: "a single-replica store can't take
     /// multiple writers". Class: store, not retryable. See [`super::Refusal::next_step`].
     pub const SINGLE_REPLICA_STORE: Code = Code("MPCE-E1040");
+    /// `MPCE-E1052`: the easy path's
+    /// `TextDoc::set_pacing` asked for a pause longer than `easy::MAX_PAUSE_MS`. Nothing was
+    /// changed: the pacing is as it was. Class: call, not retryable as is. See
+    /// [`super::Refusal::next_step`].
+    pub const PAUSE_OVER_BOUND: Code = Code("MPCE-E1052");
+    /// `MPCE-E1053`: an easy-path edit
+    /// that would take the edits waiting to be stored past their bound (`TextDoc::set_pending_bound`)
+    /// while the last store of them was refused: saves are failing, tell the person. The refusal
+    /// carries that store's refusal. Nothing was taken; every earlier edit is still in the text.
+    /// Class: store, retryable once a store succeeds. See [`super::Refusal::next_step`].
+    pub const EASY_PENDING_FULL: Code = Code("MPCE-E1053");
+    /// `MPCE-E1054`: the easy path's `TextDoc::set_pending_bound` asked
+    /// for a bound over its cap (`easy::MAX_PENDING_BYTES`, `easy::MAX_PENDING_HUNKS`). Nothing was
+    /// changed: the bound is as it was. Class: call, not retryable as is. See
+    /// [`super::Refusal::next_step`].
+    pub const PENDING_BOUND_OVER_CAP: Code = Code("MPCE-E1054");
     /// Records written by another engine (the header's engine field).
     pub const WRONG_ENGINE: Code = Code("MPCE-E564");
     /// A checkpoint over several records is cut short or out of order: fewer
@@ -336,6 +361,14 @@ pub mod codes {
     /// Uniqueness per store is the host's duty; the engine checks only these. Next step: pass a
     /// fresh random 16-byte nonce with the store's keys.
     pub const STORE_NONCE_INVALID: Code = Code("MPCE-E582");
+    /// A head-changing call while a purge's, a relayed purge's or an adopted cut's new generation
+    /// isn't switched in (the token is unreleased). Nothing taken. A refusal that stays true after
+    /// the switch wins (`MPCE-E568` for a cut from before the purge).
+    pub const PURGE_SWITCH_PENDING: Code = Code("MPCE-E584");
+    /// `Engine::generation_switched` given a token that isn't this document's open window: another
+    /// document's, already released, or unknown. A host bug, not a pending window. Nothing changed;
+    /// this document's own window, if any, stays open.
+    pub const SWITCH_TOKEN_MISMATCH: Code = Code("MPCE-E585");
 
     // E660–E699: erasure
     /// A purge with no spans, or with a span that names no runs or a run of length zero.
@@ -533,6 +566,8 @@ pub mod codes {
         S_RECORD_MISSING,
         CHECKPOINT_DROPS_S_RECORD,
         STORE_NONCE_INVALID,
+        PURGE_SWITCH_PENDING,
+        SWITCH_TOKEN_MISMATCH,
         OUTBOUND_FRAME_TOO_LARGE,
         VV_TOO_LARGE,
         VV_REFUSED,
@@ -548,8 +583,13 @@ pub mod codes {
         STABLE_NOT_AT_HEAD,
         CHECKPOINT_OVER_LIMIT,
         STORE_MOVED,
+        WEAK_STORE_KEY,
+        OS_RANDOM_UNAVAILABLE,
         CHECKPOINT_PAIRED_WITH_NEW_STORE_HEADER,
         SINGLE_REPLICA_STORE,
+        PAUSE_OVER_BOUND,
+        EASY_PENDING_FULL,
+        PENDING_BOUND_OVER_CAP,
     ];
 }
 
@@ -578,6 +618,17 @@ pub enum OutboundCause {
         /// The limit.
         max: u64,
     },
+}
+
+/// Which key of a document's keys is weak: named, never
+/// shown.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyPart {
+    /// The digest key.
+    DigestKey,
+    /// The store secret.
+    StoreSecret,
 }
 
 /// Why a checkpoint can't be written. Non-exhaustive: a store
@@ -900,6 +951,31 @@ pub enum Refusal {
         /// Which limit, and by how much.
         cause: CheckpointLimit,
     },
+    /// `MPCE-E1019`: the store key is weak ([`codes::WEAK_STORE_KEY`]).
+    /// The digest key or the store secret is all zeros, a single repeated byte, or a known test
+    /// key, so it protects nothing; nothing was made.
+    WeakStoreKey {
+        /// Which key (never its bytes).
+        part: KeyPart,
+    },
+    /// `MPCE-E1020`: the operating system's random source failed
+    /// ([`codes::OS_RANDOM_UNAVAILABLE`]); nothing was created.
+    OsRandomUnavailable,
+    /// `MPCE-E1052`: the easy path's pause asked for is longer than
+    /// its bound ([`codes::PAUSE_OVER_BOUND`]); nothing was changed, the pacing is as it was.
+    PauseOverBound,
+    /// `MPCE-E1053`: saves are failing, tell the
+    /// person. The easy path's edits waiting to be stored have reached their bound and the last
+    /// store of them was refused with `last_save` ([`codes::EASY_PENDING_FULL`]); nothing was
+    /// taken, and every earlier edit is still in the text. Fix what `last_save` names, then save.
+    EasyPendingFull {
+        /// The refusal the last store of the waiting edits met.
+        last_save: Box<Refusal>,
+    },
+    /// `MPCE-E1054`: the easy path's bound on edits waiting to be
+    /// stored asked for is over its cap ([`codes::PENDING_BOUND_OVER_CAP`]); nothing was changed,
+    /// the bound is as it was.
+    PendingBoundOverCap,
     /// `MPCE-E564`.
     WrongEngine,
     /// `MPCE-E565`: a checkpoint's records are incomplete or out of order; the
@@ -992,6 +1068,14 @@ pub enum Refusal {
     /// or, for a fork, equal to its parent's own nonce; nothing created. Uniqueness per store is
     /// otherwise the host's duty.
     StoreNonceInvalid,
+    /// `MPCE-E584`: a head-changing call while a purge's, a relayed purge's or an adopted cut's new
+    /// generation isn't switched in (the token is unreleased). Nothing taken. A refusal that stays
+    /// true after the switch wins (`MPCE-E568` for a cut from before the purge).
+    PurgeSwitchPending,
+    /// `MPCE-E585`: `Engine::generation_switched` given a token that isn't this document's open
+    /// window: another document's, already released, or unknown. A host bug, not a pending window.
+    /// Nothing changed; this document's own window, if any, stays open.
+    SwitchTokenMismatch,
     /// `MPCE-E660`: no spans, a span with no runs, or a run of length zero; nothing purged.
     PurgeEmpty,
     /// `MPCE-E661`.
@@ -1213,9 +1297,15 @@ impl Refusal {
         self.clone().without_spent() == other.clone().without_spent()
     }
 
-    /// `self` with no work reported: the verdict alone, for comparing a `Result`'s refusal.
+    /// `self` with no work reported: the verdict alone, for comparing a `Result`'s refusal (the
+    /// refusal an `MPCE-E1053` carries too).
     pub(crate) fn without_spent(self) -> Self {
-        self.with_spent(WorkSpent::ZERO)
+        match self {
+            Refusal::EasyPendingFull { last_save } => Refusal::EasyPendingFull {
+                last_save: Box::new((*last_save).without_spent()),
+            },
+            r => r.with_spent(WorkSpent::ZERO),
+        }
     }
 
     /// `self` with its work set (a no-op on a variant that carries none).
@@ -1270,6 +1360,10 @@ impl Refusal {
             Refusal::SRecordMissing { .. } => Some("Nothing was written: an S record the engine returned hasn't been appended yet: the one set_stable returned or, in single-replica mode, the one a load wrote (the host must write LoadReport::stable_record before any other record; it keeps every record a load writes). Append it, then retry. If the S record's bytes are lost before they are written, reload the document from the host's store: S returns to the latest S record it holds, and set_stable can be called again."),
             Refusal::CheckpointDropsSRecord { .. } => Some("Nothing was written: the checkpoint drops an S record its kept log records name. The checkpoint must keep every one; this is an engine bug, report it."),
             Refusal::StoreNonceInvalid => Some("Nothing was created or opened: the store nonce is invalid. Pass a fresh random 16-byte nonce with the store's keys."),
+            // E584: the purge window's barrier (worded for the cut too)
+            Refusal::PurgeSwitchPending => Some("Nothing was taken: a purge's or an adopted cut's new store isn't switched in yet. Write its new generation and make it durable (the file, its rename and the directory), release it with generation_switched, then retry; if that write failed, drop this document and load it again from the store."),
+            // E585: a release with a token that isn't this document's pending window
+            Refusal::SwitchTokenMismatch => Some("Nothing was changed: this switch token is another document's, already released, or unknown. Release the token the purge or cut returned on this same document."),
             Refusal::StablePartOfChange => Some("Nothing changed: the S passed splits a change; pass an apply-order prefix of whole changes. At load: the store holds an S record that splits a change, which no released engine version writes (only a pre-E573 development build could); nothing is lost: restore it from another copy of the document: the host's state, for a replica; for the host's own store, a peer replica, a backup, or another copy the host keeps, in any format."),
             Refusal::OutboundFrameTooLarge { .. } => Some("Nothing was sent or changed: this update doesn't fit one frame under frame_bytes, the door's causal limits or its placement bound (the limit is named). Use the parts form (encode_*_parts_from)."),
             Refusal::VvTooLarge { .. } => Some("Nothing was sent: this document's version vector doesn't fit the single kind-2 frame. Send it as vv-range parts (encode_version_vector_parts)."),
@@ -1317,6 +1411,12 @@ impl Refusal {
             // E1013
             Refusal::StableNotAtHead => Some("Nothing was cut: the stable point isn't at the head yet. Load the document in single-replica mode, or make one change, then cut again."),
             Refusal::StoreMoved { .. } => Some("Nothing was written: another document changed this store. Reload the document from the store, then make the change again."),
+            Refusal::WeakStoreKey { .. } => Some("Nothing was made: the store key is weak. Make new keys with TextDoc::single_writer (it draws them from the operating system's random source) and keep them beside the saved records. Never use a fixed or test key."),
+            // E1020
+            Refusal::OsRandomUnavailable => Some("Nothing was created: the operating system's random source failed. Retry; if it keeps failing, this platform has no secure random source and kessel-crdt's easy path cannot make keys here."),
+            Refusal::PauseOverBound => Some("Nothing was changed: the pause asked for is longer than this version allows. Pacing is as it was; ask for a shorter pause."),
+            Refusal::EasyPendingFull { .. } => Some("Nothing was taken: the edits waiting to be saved have reached the most a document may hold unsaved, and the last save was refused. Every earlier edit is still in the text. Fix what that save refusal names, then save; editing works again once a save succeeds."),
+            Refusal::PendingBoundOverCap => Some("Nothing was changed: the limit asked for on edits waiting to be saved is higher than this version allows. The limit is as it was; ask for a lower limit."),
             Refusal::CheckpointPairedWithNewStoreHeader { .. } => Some("Nothing was opened: a checkpoint was paired with a new store's header. Write checkpoint_header() as record 0 before the checkpoint's records, then load again."),
             Refusal::BadPosition => Some("Nothing changed: the relative position is malformed or of another root. Fix the call: pass a position made for this root."),
             Refusal::CutPurgePending => Some("Nothing changed: a purge happened since the cut's position, or its rewrite isn't finished. Finish the rewrite, then cut again from a new fork."),
@@ -1386,6 +1486,11 @@ impl Refusal {
                 CHECKPOINT_PAIRED_WITH_NEW_STORE_HEADER
             }
             Refusal::CheckpointOverLimit { .. } => CHECKPOINT_OVER_LIMIT,
+            Refusal::WeakStoreKey { .. } => WEAK_STORE_KEY,
+            Refusal::OsRandomUnavailable => OS_RANDOM_UNAVAILABLE,
+            Refusal::PauseOverBound => PAUSE_OVER_BOUND,
+            Refusal::EasyPendingFull { .. } => EASY_PENDING_FULL,
+            Refusal::PendingBoundOverCap => PENDING_BOUND_OVER_CAP,
             Refusal::UnknownVersion => UNKNOWN_VERSION,
             Refusal::UnknownChange => UNKNOWN_CHANGE,
             Refusal::HistoryCompacted => HISTORY_COMPACTED,
@@ -1418,6 +1523,8 @@ impl Refusal {
             Refusal::SRecordMissing { .. } => S_RECORD_MISSING,
             Refusal::CheckpointDropsSRecord { .. } => CHECKPOINT_DROPS_S_RECORD,
             Refusal::StoreNonceInvalid => STORE_NONCE_INVALID,
+            Refusal::PurgeSwitchPending => PURGE_SWITCH_PENDING,
+            Refusal::SwitchTokenMismatch => SWITCH_TOKEN_MISMATCH,
             Refusal::PurgeEmpty => PURGE_EMPTY,
             Refusal::PurgeUnknown => PURGE_UNKNOWN,
             Refusal::Op { code, .. } => *code,

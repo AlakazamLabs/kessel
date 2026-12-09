@@ -58,20 +58,30 @@ pub(crate) type Targets = BTreeMap<String, Vec<IdRun>>;
 
 /// Sort and merge runs (overlapping or continuing ones become one).
 fn normalize(mut runs: Vec<IdRun>) -> Vec<IdRun> {
+    normalize_in_place(&mut runs);
+    runs
+}
+
+/// [`normalize`] in place: sorted by `(agent, seq)`, then each run joined to the one before it
+/// when it overlaps or continues it.
+fn normalize_in_place(runs: &mut Vec<IdRun>) {
     runs.sort();
-    let mut out: Vec<IdRun> = Vec::with_capacity(runs.len());
-    for r in runs {
-        if let Some(p) = out.last_mut() {
-            let p_end = p.start.seq.get().saturating_add(p.len);
-            if p.start.agent == r.start.agent && r.start.seq.get() <= p_end {
-                let end = p_end.max(r.start.seq.get().saturating_add(r.len));
-                p.len = end - p.start.seq.get();
-                continue;
-            }
+    runs.dedup_by(|r, p| {
+        let p_end = p.start.seq.get().saturating_add(p.len);
+        let joins = p.start.agent == r.start.agent && r.start.seq.get() <= p_end;
+        if joins {
+            let end = p_end.max(r.start.seq.get().saturating_add(r.len));
+            p.len = end - p.start.seq.get();
         }
-        out.push(r);
-    }
-    out
+        joins
+    });
+}
+
+/// `runs` added to one root's targets `into`, which stay sorted, disjoint and merged (as
+/// [`covered`] reads them), whatever order or overlap the two have.
+pub(crate) fn add_runs(into: &mut Vec<IdRun>, runs: impl IntoIterator<Item = IdRun>) {
+    into.extend(runs);
+    normalize_in_place(into);
 }
 
 /// The elements of `t` that aren't in `gone`, per root, normalized (the host durability
@@ -901,9 +911,7 @@ impl Store {
         } else {
             let mut all = self.pending.clone();
             for (root, runs) in &targets {
-                all.entry(root.clone())
-                    .or_default()
-                    .extend(runs.iter().copied());
+                add_runs(all.entry(root.clone()).or_default(), runs.iter().copied());
             }
             Some(erase_plan(self, src, &all, self.write_mutant)?)
         };

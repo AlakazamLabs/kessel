@@ -1,4 +1,4 @@
-//! Roots, kinds and the per-op schema hook.
+//! Roots, kinds and the host's own check on each edit ([`SchemaHook`]).
 
 use crate::refusal::Refusal;
 use crate::structured::{Key, Value};

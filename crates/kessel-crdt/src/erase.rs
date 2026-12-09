@@ -4,6 +4,7 @@ use crate::change::Change;
 use crate::codec::format::RecordIndex;
 use crate::refusal::Refusal;
 use crate::IdRun;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// What to purge: element runs of one root, by identity. A host turns a byte
 /// range of the current text into runs with `ReadText::span_ids`; spans that are already deleted
@@ -41,7 +42,7 @@ impl PurgeSpan {
 
 /// The result of a purge.
 #[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Purged {
     /// The purge event itself, as a change: it deletes what is still live of the spans
     /// (its applied stream reports those deletions) and carries the erasure to every replica
@@ -52,6 +53,54 @@ pub struct Purged {
     /// marker as one atomic step (a new store renamed over the old one, or one store
     /// transaction; see `Engine::purge`); backups and OS copies are the host's.
     pub rewrite: Vec<(RecordIndex, crate::Canonical)>,
+    /// The store switch this purge opened: release it with `Engine::generation_switched` once its new generation is switched in.
+    pub switch: SwitchPending,
+    /// G's length: the records this document had taken when the purge took its own (its record's
+    /// index), the length `Engine::purge_generation` holds `old` to.
+    pub(crate) old_len: u64,
+}
+
+/// The ids of switch windows, one drawn per window opened; 0 is never drawn for a real window.
+static NEXT_SWITCH: AtomicU64 = AtomicU64::new(1);
+
+/// A store switch the host still owes (a purge's, a non-empty rewrite's or an adopted cut's new generation), released with `Engine::generation_switched`.
+#[must_use = "release it with Engine::generation_switched once the new generation is written, durable and switched in"]
+#[derive(Debug, PartialEq, Eq)]
+pub struct SwitchPending {
+    id: u64,
+}
+
+impl SwitchPending {
+    /// No window: releasing it is a no-op.
+    pub(crate) fn none() -> SwitchPending {
+        SwitchPending { id: 0 }
+    }
+
+    /// A new window, with a fresh id.
+    pub(crate) fn open() -> SwitchPending {
+        SwitchPending {
+            id: NEXT_SWITCH.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+
+    /// The window's id (0: none).
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+}
+
+/// What `Engine::rewrite_after` returns: the records to rewrite and the store switch they open.
+#[non_exhaustive]
+#[must_use = "write the rewrite with the applied record, switch it in, then release the switch with Engine::generation_switched"]
+#[derive(Debug, PartialEq, Eq)]
+pub struct Rewritten {
+    /// The records to rewrite, with their new canonical bytes, in index order, the marker(s) last; empty when nothing was pending.
+    pub rewrite: Vec<(RecordIndex, crate::Canonical)>,
+    /// The store switch the rewrite opened (none when `rewrite` is empty): release it with `Engine::generation_switched`.
+    pub switch: SwitchPending,
+    /// G's length: the records this document had taken when the rewrite took its first marker,
+    /// the length `Engine::rewrite_generation` holds `old` to.
+    pub(crate) old_len: u64,
 }
 
 /// Why a document's stored records can't be served. The host

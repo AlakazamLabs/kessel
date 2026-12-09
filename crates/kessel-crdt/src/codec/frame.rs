@@ -2,7 +2,7 @@
 //! payloads this crate owns: an update, a version vector, a version, a version-vector part
 //! ("vv range").
 
-use crate::codec::body::{read_body, write_body, Body, BodyKind};
+use crate::codec::body::{read_body, walk_update_body, write_body, Body, BodyKind};
 use crate::codec::cursor::{Budget, Reader, Writer};
 use crate::codec::format::WIRE_MAGIC;
 use crate::codec::id::{
@@ -94,10 +94,16 @@ pub(crate) fn write_frame(kind: Kind, payload: &[u8]) -> Vec<u8> {
 }
 
 pub(crate) fn write_frame_into(w: &mut Writer, kind: Kind, payload: &[u8]) {
+    write_frame_header(w, kind, payload.len());
+    w.bytes(payload);
+}
+
+/// A frame's own bytes before a payload of `len` bytes: magic, version, kind, the length prefix.
+pub(crate) fn write_frame_header(w: &mut Writer, kind: Kind, len: usize) {
     w.bytes(&WIRE_MAGIC);
     w.u8(WIRE_VERSION);
     w.u8(kind as u8);
-    w.lp(payload);
+    w.varint(len as u64);
 }
 
 // --- update
@@ -109,6 +115,31 @@ pub(crate) fn decode_update(input: &[u8], limits: &Limits) -> Result<Body, Decod
     let body = read_body(&mut r, BodyKind::Update, limits, &mut budget)?;
     r.finish()?;
     Ok(body)
+}
+
+/// Whether `input` is an update that
+/// [`decode_update`] decodes to exactly `body`, checked with nothing built: [`decode_update`]'s
+/// frame, budget and end, and [`crate::codec::body::walk_update_body`] between. `true` says what
+/// `decode_update(input, limits) == Ok(body)` says; `false` says nothing (the caller decodes in
+/// full, and that verdict stands). The planted builds' payload check isn't walked: there, `false`.
+pub(crate) fn walk_update(input: &[u8], body: &Body, limits: &Limits) -> bool {
+    if false {
+        return false;
+    }
+    let blind = false;
+    let mut budget = if blind {
+        let open_ended = Limits {
+            alloc_slack: usize::MAX,
+            ..*limits
+        };
+        Budget::for_input(0, &open_ended)
+    } else {
+        Budget::for_input(input.len(), limits)
+    };
+    let Ok(mut r) = open(input, Kind::Update, limits) else {
+        return false;
+    };
+    walk_update_body(&mut r, body, limits, &mut budget) && r.finish().is_ok()
 }
 
 pub(crate) fn write_update(b: &Body) -> Vec<u8> {

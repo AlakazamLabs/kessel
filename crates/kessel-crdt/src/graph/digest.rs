@@ -217,21 +217,40 @@ pub(crate) fn key_check_ok(key: &DigestKey, check: &[u8; 32]) -> bool {
 
 /// The store's checkpoint MAC key ([`checkpoint_mac_key_of`]): key material, wiped from memory on
 /// drop, every clone included; its `Debug` prints none of it.
+///
+/// Every MAC and link under the key starts from a copy of that
+/// state ([`MacKeyed`]): the same MAC as keying from the bytes on each call, two SHA-256
+/// compressions fewer. The cached state can MAC under the key, so it is key-equivalent in memory.
+/// The bytes are wiped on drop; the state is overwritten with the zero key's on drop, best effort
+/// (no unsafe, no volatile write, and hmac 0.12 offers no zeroize). There is no `Deref` to the
+/// bytes: a caller takes the prepared key, and the bytes are reachable only in tests
+/// (`raw_for_tests`).
 #[derive(Clone)]
-pub(crate) struct MacKey([u8; 32]);
-
-impl std::ops::Deref for MacKey {
-    type Target = [u8; 32];
-
-    fn deref(&self) -> &[u8; 32] {
-        &self.0
-    }
+pub(crate) struct MacKey {
+    bytes: [u8; 32],
+    state: Box<Hmac<Sha256>>,
 }
 
 impl MacKey {
-    /// Zero the key's bytes (what `Drop` does; the rows call it on a live key).
+    /// `bytes` with HMAC's state keyed by them once.
+    fn new(bytes: [u8; 32]) -> MacKey {
+        MacKey {
+            state: mac_state(&bytes),
+            bytes,
+        }
+    }
+
+    /// Zero the key's bytes and overwrite its prepared state with the zero key's (what `Drop`
+    /// does; the rows call it on a live key). The bytes' wipe is the `zeroize` crate's; the state's
+    /// overwrite is best effort (an ordinary write the compiler may keep or not: no unsafe, no
+    /// volatile write, and hmac 0.12 offers no zeroize).
     pub(crate) fn wipe(&mut self) {
-        zeroize::Zeroize::zeroize(&mut self.0);
+        zeroize::Zeroize::zeroize(&mut self.bytes);
+        // a test-only bug, planted: the state is left as it was
+        if !false {
+            *self.state = <Hmac<Sha256> as Mac>::new(&Default::default());
+            let _ = std::hint::black_box(&*self.state);
+        }
     }
 }
 
@@ -249,6 +268,32 @@ impl std::fmt::Debug for MacKey {
     }
 }
 
+/// A store MAC key the MAC and link functions take: raw bytes (HMAC keyed from them on every call,
+/// the old path, kept as the tests' reference) or a [`MacKey`] (its state prepared once, K3).
+pub(crate) trait MacKeyed {
+    /// HMAC-SHA-256 keyed by this key, ready for its input.
+    fn hmac(&self) -> Hmac<Sha256>;
+}
+
+impl MacKeyed for [u8; 32] {
+    fn hmac(&self) -> Hmac<Sha256> {
+        raw_keyed(self)
+    }
+}
+
+impl MacKeyed for MacKey {
+    fn hmac(&self) -> Hmac<Sha256> {
+        (*self.state).clone()
+    }
+}
+
+/// HMAC's state keyed by `bytes`, boxed. A test-only plant (never shipped) returns instead the
+/// first state this thread prepared, for every later key: a prepared state cached past its store,
+/// which only stores under distinct keys can tell.
+fn mac_state(bytes: &[u8; 32]) -> Box<Hmac<Sha256>> {
+    Box::new(raw_keyed(bytes))
+}
+
 /// An HMAC's tag that is key material (an HKDF PRK or output), moved into an array wiped on drop;
 /// the tag's own copy is zeroed before it drops.
 fn tag_wiped(m: Hmac<Sha256>) -> zeroize::Zeroizing<[u8; 32]> {
@@ -263,7 +308,8 @@ fn tag_wiped(m: Hmac<Sha256>) -> zeroize::Zeroizing<[u8; 32]> {
 /// store secret as salt, the document's digest key as input keying material
 /// and `kessel-crdt/checkpoint-mac/v1` as info, one 32-byte block. Planted `under_doc_key`: the secret
 /// left out (every store of the document then shares the key). The PRK and the key are wiped from
-/// memory on drop; HMAC's own states are not (hmac 0.12 / sha2 0.10 offer no zeroize).
+/// memory on drop; HMAC's own states are not (hmac 0.12 / sha2 0.10 offer no zeroize), and the
+/// key's prepared state is overwritten on drop, best effort ([`MacKey`]).
 pub(crate) fn checkpoint_mac_key_of(
     doc: &DigestKey,
     secret: &crate::admit::StoreSecret,
@@ -279,7 +325,7 @@ pub(crate) fn checkpoint_mac_key_of(
         .unwrap_or_else(|_| <Hmac<Sha256> as Mac>::new(&Default::default()));
     e.update(DIGEST_DOMAIN_CHECKPOINT_MAC);
     e.update(&[1]);
-    MacKey(*tag_wiped(e))
+    MacKey::new(*tag_wiped(e))
 }
 
 /// The store secret's check value, in the store's header: HKDF-SHA-256 as
@@ -362,13 +408,20 @@ pub(crate) fn secret_check_ok(
         == 0
 }
 
-pub(crate) fn checkpoint_mac_linked(
-    key: &[u8; 32],
+/// HMAC-SHA-256 keyed by the store MAC key's raw bytes: HMAC's key schedule run on every call
+/// (the key's inner and outer padded blocks absorbed, two SHA-256 compressions). Test builds count
+/// each call ([`raw_keyings`]).
+fn raw_keyed(key: &[u8; 32]) -> Hmac<Sha256> {
+    <Hmac<Sha256> as Mac>::new_from_slice(key)
+        .unwrap_or_else(|_| <Hmac<Sha256> as Mac>::new(&Default::default()))
+}
+
+pub(crate) fn checkpoint_mac_linked<K: MacKeyed + ?Sized>(
+    key: &K,
     covered: &[u8],
     link: Option<&[u8; 32]>,
 ) -> [u8; 32] {
-    let mut m = <Hmac<Sha256> as Mac>::new_from_slice(key)
-        .unwrap_or_else(|_| <Hmac<Sha256> as Mac>::new(&Default::default()));
+    let mut m = key.hmac();
     m.update(covered);
     if let Some(l) = link {
         m.update(l);
@@ -377,14 +430,13 @@ pub(crate) fn checkpoint_mac_linked(
 }
 
 /// Whether `mac` is [`checkpoint_mac_linked`] of `covered` and `link` under `key` (constant time).
-pub(crate) fn checkpoint_mac_linked_ok(
-    key: &[u8; 32],
+pub(crate) fn checkpoint_mac_linked_ok<K: MacKeyed + ?Sized>(
+    key: &K,
     covered: &[u8],
     link: Option<&[u8; 32]>,
     mac: &[u8],
 ) -> bool {
-    let mut m = <Hmac<Sha256> as Mac>::new_from_slice(key)
-        .unwrap_or_else(|_| <Hmac<Sha256> as Mac>::new(&Default::default()));
+    let mut m = key.hmac();
     m.update(covered);
     if let Some(l) = link {
         m.update(l);
@@ -392,9 +444,8 @@ pub(crate) fn checkpoint_mac_linked_ok(
     m.verify_slice(mac).is_ok()
 }
 
-pub(crate) fn store_link0(key: &[u8; 32], record0: &[u8]) -> [u8; 32] {
-    let mut m = <Hmac<Sha256> as Mac>::new_from_slice(key)
-        .unwrap_or_else(|_| <Hmac<Sha256> as Mac>::new(&Default::default()));
+pub(crate) fn store_link0<K: MacKeyed + ?Sized>(key: &K, record0: &[u8]) -> [u8; 32] {
+    let mut m = key.hmac();
     m.update(DIGEST_DOMAIN_LINK);
     m.update(record0);
     m.finalize().into_bytes().into()
@@ -406,9 +457,8 @@ pub(crate) fn store_link0(key: &[u8; 32], record0: &[u8]) -> [u8; 32] {
 /// the checkpoint's apply position as a u64, little-endian, truncated to its first 16 bytes. A
 /// checkpoint's record 0 carries it, so its link 0, and every MAC of the store it opens, differ
 /// from the earlier generation's: a record that generation sealed never verifies in this one.
-pub(crate) fn store_gen_tag(key: &[u8; 32], record0: &[u8], at: u64) -> [u8; 16] {
-    let mut m = <Hmac<Sha256> as Mac>::new_from_slice(key)
-        .unwrap_or_else(|_| <Hmac<Sha256> as Mac>::new(&Default::default()));
+pub(crate) fn store_gen_tag<K: MacKeyed + ?Sized>(key: &K, record0: &[u8], at: u64) -> [u8; 16] {
+    let mut m = key.hmac();
     m.update(GEN);
     m.update(record0);
     m.update(&at.to_le_bytes());
@@ -422,9 +472,8 @@ pub(crate) const GEN_TAG: u64 = 1;
 
 /// Link `j ≥ 1` from link `j − 1`: HMAC-SHA-256 under the store's MAC key over `prev` and `j` as a
 /// u64, little-endian. It depends on record 0 and the index only, never on another record.
-pub(crate) fn store_link_next(key: &[u8; 32], prev: &[u8; 32], j: u64) -> [u8; 32] {
-    let mut m = <Hmac<Sha256> as Mac>::new_from_slice(key)
-        .unwrap_or_else(|_| <Hmac<Sha256> as Mac>::new(&Default::default()));
+pub(crate) fn store_link_next<K: MacKeyed + ?Sized>(key: &K, prev: &[u8; 32], j: u64) -> [u8; 32] {
+    let mut m = key.hmac();
     m.update(prev);
     m.update(&j.to_le_bytes());
     m.finalize().into_bytes().into()
@@ -433,7 +482,11 @@ pub(crate) fn store_link_next(key: &[u8; 32], prev: &[u8; 32], j: u64) -> [u8; 3
 /// A stamped log record's or S record's MAC (`MAC_j`): HMAC-SHA-256 under the store's MAC key over
 /// every byte of the record before the MAC, then `link` (`link_{j−1}`) when it is given,
 /// truncated to its first 16 bytes.
-pub(crate) fn record_mac(key: &[u8; 32], covered: &[u8], link: Option<&[u8; 32]>) -> [u8; 16] {
+pub(crate) fn record_mac<K: MacKeyed + ?Sized>(
+    key: &K,
+    covered: &[u8],
+    link: Option<&[u8; 32]>,
+) -> [u8; 16] {
     let full = checkpoint_mac_linked(key, covered, link);
     let mut out = [0u8; 16];
     for (o, b) in out.iter_mut().zip(full.iter()) {
@@ -444,8 +497,8 @@ pub(crate) fn record_mac(key: &[u8; 32], covered: &[u8], link: Option<&[u8; 32]>
 
 /// Whether `mac` is [`record_mac`] of `covered` and `link` under `key` (constant time over its 16
 /// bytes; any other length is not).
-pub(crate) fn record_mac_ok(
-    key: &[u8; 32],
+pub(crate) fn record_mac_ok<K: MacKeyed + ?Sized>(
+    key: &K,
     covered: &[u8],
     link: Option<&[u8; 32]>,
     mac: &[u8],

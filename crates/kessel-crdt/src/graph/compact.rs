@@ -601,6 +601,9 @@ impl Graph {
         g.changes = g.changes.checked_add(floor_changes)?;
         g.compacted = g.compacted.checked_add(floor_changes)?;
         g.floor_changes = floor_changes;
+        // whether the checkpoint holds a prefix (each one is restored below, or the restore
+        // refuses): the empty-frontier check after the restore reads it
+        let any_prefix = !prefixes.is_empty();
         let mut last = 0u64;
         for (a, mut p, top_in_frontier) in prefixes {
             let (start, lamport) = *p.recent.last()?;
@@ -674,6 +677,18 @@ impl Graph {
                 .iter()
                 .any(|t| g.frontier.contains(t) && !in_frontier.contains(t))
         {
+            return None;
+        }
+        // every compacted change is covered by an event at the head: a listed change, a prefix top
+        // in the frontier or a floor top at the head. A checkpoint that holds any compacted agent
+        // (a floor agent or a prefix) under an empty frontier has none, so its changes would sit
+        // under no head at all, and the document would open with a head other than the one the
+        // checkpoint was written with. No writer writes it, at any graph section version: a
+        // document that holds a change has a head, and its checkpoint names it (version 4's as its
+        // floor tops at the head; a version 2 or 3 tiered top is never one of C's maximal events,
+        // so there a prefix top or a listed change is). The load check, `MPCE-E563` at record 1,
+        // nothing opened, at every version
+        if (g.floor.len() > 0 || any_prefix) && g.frontier.is_empty() {
             return None;
         }
         g.compacted_max_at = cmax;

@@ -17,7 +17,8 @@ In this release each document has one replica; you bring storage and transport.
 
 ## Quick start
 
-Open a document, edit it, read it. The host owns the store: here, a `Vec` of records.
+Open a document, edit it, save the edit's records and read it. The host owns the store: here, a
+`Vec` of records.
 
 ```rust
 use kessel_crdt::admit::{DigestKey, StoreNonce, StoreSecret};
@@ -43,13 +44,19 @@ let config = Config::new(DigestKey::from_bytes([7; 32]))
     .with_store_secret(StoreSecret::from_bytes([3; 32]))
     .with_store_nonce(StoreNonce::from_bytes([0x4E; 16]));
 let mut doc = Doc::new(schema, config).expect("a new document");
-let store = Records(vec![doc.header_record().expect("the header").into_vec()]);
+let mut store = Records(vec![doc.header_record().expect("the header").into_vec()]);
 
-// Edit: author 2 inserts "hello" at byte 0.
+// Edit: author 2 inserts "hello" at byte 0. Save the change's record, then its S record (the
+// stable point), as Save and load below does.
 let hunks = vec![Hunk { start: 0, end: 0, insert: "hello".into() }];
 let edit = [Edit::Text { root: "t".into(), hunks }];
-doc.edit_as(AgentId::new(2).expect("an author"), &edit, &EditOptions::default(), &store)
+let change = doc
+    .edit_as(AgentId::new(2).expect("an author"), &edit, &EditOptions::default(), &store)
     .expect("the edit");
+store.0.push(change.record.expect("a record").into_vec());
+if let Some(s) = change.stable_record {
+    store.0.push(s.into_vec());
+}
 
 // Read.
 assert_eq!(doc.text("t").expect("the text"), "hello");
@@ -72,8 +79,8 @@ assert_eq!(doc.text("t").expect("the text"), "hello");
   `refusal` field holds the refusal (the example under Save and load shows both). `LoadFailure`
   and `Code` have no `Display` in this release.
 - **Erasure.** A purge removes content, not only hides it. Purged content leaves the store in the
-  same write as the purge, which the host applies as one atomic step (see Limits). Copies already
-  sent to peers or exported aren't recalled.
+  purge's new generation, which the host switches in whole (see Using it). Copies already sent to
+  peers or exported aren't recalled.
 
 The refusal codes are part of the API.
 
@@ -81,6 +88,8 @@ The refusal codes are part of the API.
 
 - Merging between replicas is behind `unstable-multi-writer`: unstable, opt-in, and its admission
   cost isn't bounded, so it isn't for updates from parties you don't trust (see Features).
+  - concurrent-sibling placement cost grows faster than linearly with the number of writers
+    inserting at one position (under investigation); under the unstable multi-writer feature
 - `Limits::agents_per_client_update` and `Limits::nesting_depth` are not enforced.
 - The host's own edits can take a document past `Limits::live_doc_bytes`, which refuses only client
   updates. A cut drops deleted text from that count.
@@ -91,22 +100,16 @@ The refusal codes are part of the API.
   old one or the new one, whole. A host on files writes the new store under a new name, fsyncs
   that file, renames it over the old store, then fsyncs the directory, and at startup removes any
   leftover new store before it opens the store. Records the document takes after
-  `Engine::adopt_cut` are durable only once that directory fsync returns. A host on a
-  transactional database may write the new store in one transaction instead. While the new store
-  is written, the host needs up to about twice the store's size on disk.
+  `Engine::adopt_cut` are durable only once that directory fsync returns. Until the host, after
+  that fsync, releases the switch token `adopt_cut` returned (`Engine::generation_switched`), the
+  document refuses changes (`MPCE-E584`). A host on a transactional database may write the new
+  store in one transaction instead. While the new store is written, the host needs up to about
+  twice the store's size on disk.
 - In single-replica mode a checkpoint, or a reload of an uncut store, doesn't lower a document's
   memory.
 - In single-replica mode a checkpoint keeps no per-change history: reads at an earlier version,
   and the history listing, reach back to the most recent checkpoint. Blame is kept.
 - A store is only as trusted as whoever holds its keys (see Keys).
-- A purge's rewrites must be applied atomically by the host: `Engine::purge` returns the purge's
-  record, the earlier records it rewrites and a marker, and the store moves from its state before
-  the purge to its state after it as one atomic step. A host on files does it as for a cut (a new
-  store under a new name, renamed over the old one; the same steps and disk need); a host on a
-  transactional database may write them in place, in one transaction. A crash part-way through a
-  non-atomic purge can leave a store that refuses to open (`MPCE-E575`, `MPCE-E561`, `MPCE-E562`
-  or `MPCE-E563`), or may open with the content erased and no purge in its history. Keep the copy
-  from before the purge until it completes: that copy opens, and the purge can be run again on it.
 - Since 0.0.1, a store written with `unstable-multi-writer` on opens in the default build, in
   single-replica mode, and may load slower. The other way round is refused: a store whose
   checkpoint is in the single-replica form 0.0.2 introduced can't be opened with single-replica
@@ -203,6 +206,9 @@ its own.
   carries it. The engine refuses only a nonce that is missing, all zero, equal to the first 16
   bytes of either key, or a fork's parent's own (`MPCE-E582`).
 
+In the default build the host makes all three: 32, 32 and 16 bytes from the operating system's
+random source (for example through the `getrandom` crate); with `opt-easy`, `easy::Keys` makes them.
+
 If either key is lost or changed, the store no longer opens: a load under another digest key or
 another secret is refused at record 0 (`MPCE-E571`), and with no secret nothing opens
 (`MPCE-E566`). Keep both keys with the store's metadata. If two stores share a nonce and both keys,
@@ -219,8 +225,18 @@ nonces it is refused (`MPCE-E575`).
   there instead of at record 0.
 - **Cut.** `Engine::cut` writes the document as a new store without its deleted text, which the
   host swaps in with `Engine::adopt_cut`, as one atomic step (see Limits).
-- **Purge.** `Engine::purge` removes content from the store in the same write, not only from
-  view.
+- **Purge.** `Engine::purge` removes content from the store, not only from view. The host writes
+  the purge as a new generation of its store, never over the old one: `Engine::purge_generation`
+  builds it, and the host switches it in as for a cut's new store (see Limits), or writes its
+  records in one transaction on a transactional database. Once the switch is durable, the host
+  releases the purge's switch token with `Engine::generation_switched`; until then the document
+  refuses changes (`MPCE-E584`), so a crash before the switch loses nothing it took. A crash
+  part-way through writing the new generation leaves the store from before the purge or after it,
+  whole. A host that writes a purge over its store in place, outside one transaction, is out of
+  contract: after a crash part-way through, its store may refuse to open (`MPCE-E575`,
+  `MPCE-E561`, `MPCE-E562` or `MPCE-E563`), or may open with the content erased and no purge in
+  its history; a copy of the store from before the purge opens, and the purge can be run again
+  on it.
 
 ## Trust
 
@@ -235,13 +251,24 @@ nonces it is refused (`MPCE-E575`).
 
 ## Dependencies
 
-kessel-crdt has three runtime dependencies: `hmac` 0.12.1, `sha2` 0.10 and `zeroize` 1.9.1.
+kessel-crdt has three runtime dependencies: `hmac` 0.12.1, `sha2` 0.10 and `zeroize` 1.9.1. One more is optional: `getrandom` 0.4.3, only with the feature `opt-easy` (off by default).
 
 ## Features
 
-The published crate has two features, `unstable-multi-writer` and `unstable-verify-shortcuts`,
-both off by default. docs.rs shows the default build only. The fuzz hooks compile only under cargo-fuzz's `cfg(fuzzing)`; they are not
-part of the API.
+The published crate has three features, `opt-easy`, `unstable-multi-writer` and
+`unstable-verify-shortcuts`, all off by default. docs.rs shows the default build plus `opt-easy`.
+The fuzz hooks compile only under cargo-fuzz's `cfg(fuzzing)`; they are not part of the API.
+
+`opt-easy` (off by default) adds the easy path, `easy`: one text document with one writer, its keys
+and a file format for its records. Use it when one process edits one text document and you want
+the library to make the keys and lay out the records for you; use the default path for anything
+else. It is covered by the same 0.0.x rules as the default build: any break is listed in the
+CHANGELOG with how to migrate. The library gives each save's records and a file format for them
+(`easy::write_records`, `easy::read_records`); the host writes the file and makes it durable.
+Between saves it can use much more memory than the default path, which compacts as it goes. When
+you save, the library frees that memory; the process hands it back to the OS when the allocator
+releases it. It is the only feature that adds a dependency (`getrandom`, for the keys); without it
+the crate doesn't depend on it.
 
 `unstable-multi-writer` (off by default) opens merging between replicas: `Engine::check_update`,
 `Engine::check_update_parts`, `Engine::apply`, `Engine::apply_without_hunks`, `admit::Admission`,
@@ -269,7 +296,13 @@ how to migrate.
 - **Behind `unstable-multi-writer`, off by default:** merging between replicas. Unstable, not
   covered by any compatibility promise, and it may change in any release.
 
-Map and list edits exist and aren't part of the stable API yet.
+Not yet: the default build doesn't merge edits between replicas. Each document has one replica,
+and merging between replicas is unfinished.
+
+List and map roots open in the default build (`RootKind::MovableList`, `RootKind::Map`), but the
+calls that edit and read them are hidden from the docs and aren't part of the stable API yet: the
+`Edit::List` and `Edit::Map` edits, the `api::ReadStructured` reads (`list`, `map`, `map_get` and
+the rest) and the `structured` module's `Key` and `Value`.
 
 Items hidden from the docs are not part of the stable API.
 

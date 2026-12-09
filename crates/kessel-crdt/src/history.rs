@@ -174,7 +174,7 @@ pub struct Settled {
 /// [`Cut::records`] then [`CutAdopted::resealed`], in order, then every record the document takes
 /// after the adoption, and the store moves to it as one atomic step (the flow's steps 4 and 5).
 /// Dropping it unwritten leaves a document whose store doesn't exist.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 #[non_exhaustive]
 #[must_use = "the re-sealed records are the new generation's: write them after the cut's records, make them durable, then switch"]
 pub struct CutAdopted {
@@ -185,6 +185,8 @@ pub struct CutAdopted {
     /// Those records, in order, re-sealed for their new indices under the new generation's chain
     /// (each verified first under the old one). `kept_records` of them.
     pub resealed: Vec<crate::Canonical>,
+    /// The store switch this adoption opened: release it with `Engine::generation_switched` once the new generation is switched in.
+    pub switch: crate::erase::SwitchPending,
 }
 
 // no record bytes: they hold the document's content
@@ -194,6 +196,7 @@ impl std::fmt::Debug for CutAdopted {
             .field("dropped_records", &self.dropped_records)
             .field("kept_records", &self.kept_records)
             .field("resealed", &self.resealed.len())
+            .field("switch", &self.switch)
             .finish()
     }
 }

@@ -4,6 +4,138 @@ Every 0.0.x may still break the API; each one lists its API and refusal-code cha
 Stores written by 0.0.1 stay readable by every later 0.0.x. Any change to that is listed under
 Breaking, with how to migrate.
 
+## 0.0.5
+
+Purge and cut are now crash-safe: they write a new generation that the host switches in and then
+releases, so a crash part-way leaves the previous store openable. This release also adds an
+optional single-writer text path (feature `opt-easy`, off by default).
+
+### Breaking
+
+- **Some stores written by 0.0.1 to 0.0.4 no longer open.** A store whose checkpoint contradicts
+  itself (it says changes were folded into it, but names no version of the document they lead to)
+  is now refused when it is opened, with `MPCE-E563` at record 1. Such a store was never valid:
+  0.0.1 to 0.0.4 opened it, but the next edit could then panic in a debug build. It is a form of
+  self-contradiction the check added in 0.0.3 didn't catch. Only a host that holds the store's
+  secret can seal a store like this; no version writes one for a document it created itself, but
+  0.0.1 to 0.0.4 could write one back after opening one.
+  To migrate: open the store with the version that wrote it (0.0.1 to 0.0.4 open it, and reading
+  its text works), read each text root with `ReadText::text`, then create a new document with this
+  release and write that text into it as one edit. The new store holds the text, not the old
+  history: earlier versions, the history listing and blame start again from that edit. Keep the old
+  store until the new one is saved.
+- **Four hidden checkpoint test helpers are no longer exported.** They were hidden from the docs
+  and existed only for the engine's own tests and fuzz targets: the checkpoint writer's and the
+  checkpoint reader's reference comparisons, the input type the writer's comparison reads, and the
+  result type the reader's comparison returns. Nothing replaces them. To migrate: remove any use of
+  them.
+- `Engine::rewrite_after` returns `Rewritten { rewrite, switch }` (was the rewrite list).
+  To migrate: build the new store with `Engine::rewrite_generation`, switch it in, then release
+  `switch` with `Engine::generation_switched` (as in the example below).
+- `Purged` gains `switch: SwitchPending` and is no longer `Clone`; `CutAdopted` gains
+  `switch: SwitchPending` and is no longer `Clone`. The switch is a one-use token, so the value
+  that holds it can't be copied. To migrate: keep the one value, pass it by reference where a call
+  takes it (`Engine::purge_generation` takes `&Purged`), and clone the fields you need on their own
+  (`Purged::change` is a `Change`, which is `Clone`).
+- **The purge contract (moved here from Changed).** A host now writes a purge as a new generation
+  of its store and switches it in whole, as for a cut, then releases the token; a host that writes
+  a purge over its store in place, outside one transaction, is out of contract. The README's known
+  limit "a purge's rewrites must be applied atomically by the host" is dropped; the README (Using
+  it), the crate docs and `Engine::purge` state the contract instead. To migrate: build the new
+  generation with `Engine::purge_generation` and write it under a new name, fsync it, rename it over
+  the store, then fsync the directory (or write the same records in one transaction on a
+  transactional database), then release the token.
+- **Behaviour: changes wait for the switch.** After `purge`, a non-empty `rewrite_after` or
+  `adopt_cut`, head-changing calls (edits, `apply`, `set_stable`, `purge`, `rewrite_after`,
+  `adopt_cut`) are refused (`MPCE-E584`) until the host releases the returned token with
+  `Engine::generation_switched`. A host that never releases stays refused. If a call would also be
+  refused for another reason that still holds after the switch, that refusal is returned instead:
+  for example, `adopt_cut` of a cut taken before the purge returns `MPCE-E568`.
+  To migrate: release each token once its new store is durable, as below (the same example, with
+  the host's write step as a stub, compiles in the docs of `Engine::generation_switched`).
+
+  ```rust,no_run
+  let purged = doc.purge(author, spans, store)?;
+  let new_store = doc.purge_generation(&purged, store)?;
+  write_new_store_and_switch(&new_store)?;
+  doc.generation_switched(purged.switch)?;
+
+  let adopted = doc.adopt_cut(&mut cut, store)?;
+  let mut new_store = cut.records().unwrap_or_default().to_vec();
+  new_store.extend(adopted.resealed);
+  write_new_store_and_switch(&new_store)?;
+  doc.generation_switched(adopted.switch)?;
+  ```
+
+  `write_new_store_and_switch` is the host's own step: write the records under a new name, fsync
+  the file, rename it over the store, then fsync the directory. Across a restart before the
+  release: the token lives only in memory, so there is nothing to release after a restart. At
+  startup the host removes any leftover new store and opens its store. If the rename and the
+  directory fsync completed, that is the new generation; otherwise it is the old one, as before the
+  purge or the cut: run the purge again (the content isn't erased until a purge's switch is), or
+  cut again. Either way the document opens ready for edits.
+
+### Added
+
+- **The easy path** (`easy`, feature `opt-easy`, off by default): `TextDoc::single_writer` makes a
+  single-writer text document and its new `Keys`, drawn from the operating system's random source;
+  `open_single_writer` reopens it. New refusals `MPCE-E1019 weak_store_key` (`Keys::from_bytes`
+  refuses a weak digest key or store secret, naming the part) and
+  `MPCE-E1020 os_random_unavailable`.
+- **Pacing on the easy path** (`easy::Pacing`): `PerKeystroke` stores every call as its own
+  change; `Batched { pause_ms }` (the default, with `pause_ms: 0`) keeps the calls as one pending
+  change, stored at the next store point (`save`, `save_at`, `end_action`, a call past the pending
+  bound, `set_pacing`, `into_parts`). In plain words: the calls wait in memory as one change, and
+  `pause_ms` is the shortest time, in the host's milliseconds, between two stores by `save_at` (0,
+  the default, is no wait). Text the calls didn't touch keeps its ids; a paste over the bound is
+  stored alone. Guarantee: with `Batched` pacing, the crate never holds an accepted edit back from
+  the next store point for longer than the pause (at most `easy::MAX_PAUSE_MS`), except while a
+  cut's switch is held (see below); when it reaches disk is the host's save. In plain words: once a
+  store point comes, the edits are stored within the pause, unless a cut's switch is waiting for
+  the host; they are on disk only once the host writes the save. New:
+  `TextDoc::pacing`, `set_pacing`, `set_pending_bound`, `end_action`, `has_pending`, `save_at`;
+  `save` and `into_parts` now return `Result` (they store the pending change first; a refused
+  store at `into_parts` hands the document back with the refusal, its pending change kept). New
+  refusals `MPCE-E1052 pause_over_bound`, `MPCE-E1053 easy_pending_full` (saves are failing; it
+  carries the refusal from the save that failed) and `MPCE-E1054 pending_bound_over_cap`.
+- **The easy path cuts only inside a save, and the cut's switch goes to the host.** An edit never
+  cuts; `save` and `save_at` run a due cut and hand out the new generation as a `Save::Replace`
+  whose new field `switch: Option<SwitchPending>` carries the cut's switch. The host writes it,
+  makes it durable (the file, its rename and the directory), then releases it with the new
+  `TextDoc::generation_switched`; until then storing a change, `save`, `save_at` and `into_parts`
+  are refused `MPCE-E584` (a batched edit stays pending), and nothing accepted is lost. Between
+  saves it can use much more memory than the default path, which compacts as it goes. When you
+  save, the library frees that memory; the process hands it back to the OS when the allocator
+  releases it.
+- New optional dependency: `getrandom` 0.4.3 (MIT OR Apache-2.0, no default features), only with
+  feature `opt-easy`, read at one site only. The default build's dependencies are unchanged.
+- `Engine::generation_switched`, `Engine::purge_generation`, `Engine::rewrite_generation`;
+  `SwitchPending`; `Rewritten`.
+- `MPCE-E584 purge_switch_pending`, `MPCE-E585 switch_token_mismatch`
+  (`Refusal::PurgeSwitchPending`, `Refusal::SwitchTokenMismatch`).
+
+### Fixed
+
+- A change accepted after a purge or an adopted cut, before the host's switch to the new store was
+  durable, could be lost by a crash; such calls are now refused until the switch is released. A
+  purge also no longer needs the host to apply its rewrites atomically: it writes a new
+  generation, so a crash part-way through leaves the previous store openable.
+- A store whose checkpoint contradicts itself (it says changes were folded into it, but names no
+  version of the document they lead to) is now refused when it is opened, with `MPCE-E563` at
+  record 1. Versions 0.0.1 to 0.0.4 opened such a store, and the next edit could then panic in a
+  debug build. Only a host that holds the store's secret can seal a store like this. No version
+  writes one for a document it created itself; versions 0.0.1 to 0.0.4 could write one back after
+  opening one.
+
+### Changed
+
+- The 0.0.4 README and crate-docs line (a store that refuses to open, or opens with the content
+  erased and no purge in its history) now describes what a host that writes a purge over its store
+  in place, outside one transaction, may get, not a limit of the engine.
+- `MPCE-E561`'s, `MPCE-E562`'s, `MPCE-E563`'s and `MPCE-E575`'s crash-mid-purge next steps stay,
+  for stores written before this release and for a host that writes a purge over its store in
+  place, outside one transaction.
+
 ## 0.0.4
 
 Documentation and refusal text only: no API, format or behaviour change.

@@ -91,6 +91,52 @@ struct SlotAt {
     ro: Option<RawId>,
 }
 
+/// The slots of a walk as maximal runs (list order): a slot that is the implicit right child of
+/// the one before, with the same right origin, extends its run.
+fn runs_of(walk: &[SlotAt]) -> R<Vec<SlotRun>> {
+    let mut runs: Vec<SlotRun> = Vec::new();
+    let mut prev: Option<RawId> = None;
+    for s in walk {
+        let implicit = s.side == KSide::Right
+            && s.id.seq > 0
+            && s.parent == RawId::new(s.id.agent, s.id.seq - 1);
+        let right = match s.ro {
+            Some(r) => RightOrigin::Elem(eid(r)?),
+            None => RightOrigin::End,
+        };
+        if let (true, Some(p), Some(last)) = (implicit, prev, runs.last_mut()) {
+            if p == s.parent
+                && last.right == right
+                && last.start.agent.get() == s.id.agent
+                && last.start.seq.get() + last.len == s.id.seq
+            {
+                last.len += 1;
+                prev = Some(s.id);
+                continue;
+            }
+        }
+        let place = if implicit {
+            None
+        } else {
+            Some(Placement {
+                parent: if s.parent == ROOT {
+                    None
+                } else {
+                    Some(eid(s.parent)?)
+                },
+                side: if s.side == KSide::Left {
+                    CSide::Left
+                } else {
+                    CSide::Right
+                },
+            })
+        };
+        runs.push(SlotRun::new(eid(s.id)?, 1, place, right));
+        prev = Some(s.id);
+    }
+    Ok(runs)
+}
+
 impl Slots {
     /// Every slot in list order with its parent, side and right origin: the in-order walk of
     /// the tree (iterative).
@@ -154,47 +200,7 @@ fn undels_of(m: &BTreeMap<RawId, (Stamp, Box<[RawId]>)>) -> R<Vec<ExistenceWrite
 impl ListRoot {
     /// This root as its checkpoint section.
     pub(crate) fn export(&self) -> R<ListSection> {
-        let walk = self.slots.walk()?;
-        let mut runs: Vec<SlotRun> = Vec::new();
-        let mut prev: Option<RawId> = None;
-        for s in &walk {
-            let implicit = s.side == KSide::Right
-                && s.id.seq > 0
-                && s.parent == RawId::new(s.id.agent, s.id.seq - 1);
-            let right = match s.ro {
-                Some(r) => RightOrigin::Elem(eid(r)?),
-                None => RightOrigin::End,
-            };
-            if let (true, Some(p), Some(last)) = (implicit, prev, runs.last_mut()) {
-                if p == s.parent
-                    && last.right == right
-                    && last.start.agent.get() == s.id.agent
-                    && last.start.seq.get() + last.len == s.id.seq
-                {
-                    last.len += 1;
-                    prev = Some(s.id);
-                    continue;
-                }
-            }
-            let place = if implicit {
-                None
-            } else {
-                Some(Placement {
-                    parent: if s.parent == ROOT {
-                        None
-                    } else {
-                        Some(eid(s.parent)?)
-                    },
-                    side: if s.side == KSide::Left {
-                        CSide::Left
-                    } else {
-                        CSide::Right
-                    },
-                })
-            };
-            runs.push(SlotRun::new(eid(s.id)?, 1, place, right));
-            prev = Some(s.id);
-        }
+        let runs = runs_of(&self.slots.walk()?)?;
         let mut moves: BTreeMap<RawId, Vec<RawId>> = BTreeMap::new();
         for (s, e) in self.slots.seq.iter_with_elem() {
             if s != e {

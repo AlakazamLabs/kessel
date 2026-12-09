@@ -686,6 +686,7 @@ impl Graph {
         let mut moved = Moved::new();
         for (a, h) in adv.hi {
             if let Some(log) = self.agents.get_mut(&a) {
+                // (test-only check removed)
                 if h > log.stable {
                     moved.push((a, log.stable, h));
                 }

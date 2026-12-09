@@ -329,23 +329,24 @@ enum Anchor {
 }
 
 /// A piece of an inserted segment: `len` scalars with content (`Some`, exactly `len` scalars)
-/// or content-less (`None`: purged), and a provenance root.
+/// or content-less (`None`: purged), and a provenance root. The content is borrowed where its
+/// owner outlives the segment (an edit's own text, integrated within the edit) and owned elsewhere.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Piece {
+pub(crate) struct Piece<'a> {
     pub(crate) len: u64,
-    pub(crate) text: Option<String>,
+    pub(crate) text: Option<std::borrow::Cow<'a, str>>,
     pub(crate) prov: Option<RawId>,
 }
 
 /// One inserted segment: its first ID, its first scalar's placement, its right origin and
 /// its pieces (consecutive IDs).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Seg {
+pub(crate) struct Seg<'a> {
     pub(crate) first: RawId,
     pub(crate) parent: Option<RawId>,
     pub(crate) side: Side,
     pub(crate) ro: Option<RawId>,
-    pub(crate) pieces: Vec<Piece>,
+    pub(crate) pieces: Vec<Piece<'a>>,
 }
 
 /// One run of a checkpoint's list ([`RootText::export_runs`]).
@@ -1148,6 +1149,12 @@ impl RootText {
     /// Whether `id` is an element of this root.
     pub(crate) fn has(&self, id: RawId) -> bool {
         self.slim_of(id).is_some()
+    }
+
+    /// The end (exclusive seq) of the run holding `id`, if one does: the elements `id ..` that end
+    /// are all of this root, read in one lookup (what [`Self::has`] reads, for a whole run).
+    pub(crate) fn run_end(&self, id: RawId) -> Option<u64> {
+        self.slim_of(id).map(|(k, e)| k.seq.saturating_add(e.len))
     }
 
     pub(crate) fn overlaps(&self, id: RawId, len: u64) -> bool {
@@ -2639,7 +2646,7 @@ impl RootText {
 
     /// Integrate an inserted segment (Algorithm 1 lines 30-38, Def. 6). The caller has checked
     /// that its parent and right origin are elements of this root and that its IDs are new.
-    pub(crate) fn integrate(&mut self, seg: &Seg) -> R<()> {
+    pub(crate) fn integrate(&mut self, seg: &Seg<'_>) -> R<()> {
         self.integrate_with(seg, None)?;
         Ok(())
     }
@@ -2648,12 +2655,12 @@ impl RootText {
     /// include collapsed elements (its parent is collapsed, or is the root while anything is)
     /// at its position in the checkpoint's list: right after `after` (`None`: first). Its
     /// place among its parent's explicit children is by list position.
-    pub(crate) fn integrate_after(&mut self, seg: &Seg, after: Option<RawId>) -> R<()> {
+    pub(crate) fn integrate_after(&mut self, seg: &Seg<'_>, after: Option<RawId>) -> R<()> {
         self.integrate_with(seg, Some(after))?;
         Ok(())
     }
 
-    fn integrate_with(&mut self, seg: &Seg, fixed: Option<Option<RawId>>) -> R<()> {
+    fn integrate_with(&mut self, seg: &Seg<'_>, fixed: Option<Option<RawId>>) -> R<()> {
         let p = match fixed {
             None => self.plan_insert(seg)?,
             Some(after) => {
@@ -2695,7 +2702,7 @@ impl RootText {
     }
 
     /// Whether `seg` is its parent's implicit child (the run continuing its parent's run).
-    fn implicit_of(&self, seg: &Seg) -> bool {
+    fn implicit_of(&self, seg: &Seg<'_>) -> bool {
         let n = seg.first;
         seg.side == Side::Right
             && n.seq > 0
@@ -2710,7 +2717,7 @@ impl RootText {
     /// tour (built when the walk needs it, as an integrate would) and the walk counter. The writes
     /// are [`RootText::integrate_planned`]'s, which a hide in between doesn't invalidate (a hide moves
     /// no element and no sibling list; the anchors are element IDs, found again when written).
-    pub(crate) fn plan_insert(&mut self, seg: &Seg) -> R<PlannedInsert> {
+    pub(crate) fn plan_insert(&mut self, seg: &Seg<'_>) -> R<PlannedInsert> {
         let n = seg.first;
         let implicit = self.implicit_of(seg);
         let mut steps = 0u64;
@@ -2766,13 +2773,13 @@ impl RootText {
     /// The commit of a planned insert (see [`RootText::plan_insert`]): the writes alone, each a
     /// write point of the fault hook.
     #[cfg(feature = "unstable-multi-writer")]
-    pub(crate) fn integrate_planned(&mut self, seg: &Seg, p: &PlannedInsert) -> R<()> {
+    pub(crate) fn integrate_planned(&mut self, seg: &Seg<'_>, p: &PlannedInsert) -> R<()> {
         self.write_insert(seg, p)?;
         Ok(())
     }
 
     /// The writes of an insert placed at `p`.
-    fn write_insert(&mut self, seg: &Seg, p: &PlannedInsert) -> R<()> {
+    fn write_insert(&mut self, seg: &Seg<'_>, p: &PlannedInsert) -> R<()> {
         let n = seg.first;
         let PlannedInsert {
             at,

@@ -34,9 +34,10 @@
 //! durable only once the switch is. No ordered, non-atomic way of writing a purge's transaction in
 //! place is safe: a rewrite in place that a crash cuts short breaks the store whatever the order,
 //! and the ordered fallback this contract once allowed is withdrawn. A
-//! host that can't move the store in one atomic step keeps the copy of the store from before the
-//! purge until the purge completes. The marker on disk is the purge's commit. On a stamped store a
-//! load tells:
+//! purge's G' is the records `Engine::purge_generation` builds, and the document refuses
+//! head-changing calls (`MPCE-E584`) until the host releases the purge's switch token after the
+//! switch; a host that writes a purge over its store in place, outside one transaction, is out of
+//! contract. The marker on disk is the purge's commit. On a stamped store a load tells:
 //! - **committed** (its marker on disk): a record the marker names (its latest) that doesn't
 //!   carry the tag it lists is an un-purge or tamper, `MPCE-E575` at that record; so is a marker
 //!   whose rewrites are missing (the same bytes as an un-purge).
@@ -107,8 +108,8 @@
 //! nothing (it keeps the last record's seal in memory). Test-only re-seals are not in a build.
 //!
 //! This format has no safe way for a host to write a purge other than moving the store from G to
-//! G' in one atomic step (either means of the host durability contract): a host that can't keeps
-//! the copy of the store from before the purge until the purge completes.
+//! G' in one atomic step (either means of the host durability contract); a host that writes a
+//! purge over its store in place, outside one transaction, is out of contract.
 //!
 //! Every rule looks only backwards, so **every prefix of a valid sequence is valid**, and the
 //! empty sequence is valid (the empty document). The **valid prefix** of any sequence is its
@@ -173,11 +174,11 @@ use crate::codec::{
 use crate::admit::{Admission, DigestKey, StoreNonce, StoreSecret};
 use crate::bridge::{body_runs_for, BodyFrom};
 use crate::erase::{LoadFailure, LoadReport};
-use crate::graph::check::{Step9, STEP6_STALE, STEP9_STALE};
+use crate::graph::check::{Step9, OWN_EDIT_STALE, STEP6_STALE, STEP9_STALE};
 use crate::graph::digest::{
     checkpoint_mac_key_of, checkpoint_mac_linked, checkpoint_mac_linked_ok, content_digest_keyed,
     content_digest_parts, key_check, key_check_ok, record_mac, record_mac_ok, secret_check,
-    secret_check_ok, store_link0, store_link_next, MacKey,
+    secret_check_ok, store_link0, store_link_next, MacKey, MacKeyed,
 };
 use crate::graph::digest::{pset_key_of, pset_root_of, PsetRoot};
 use crate::graph::work;
@@ -475,6 +476,9 @@ fn unpurged_after(
     }
     let mut tags: std::collections::BTreeMap<u64, [u8; crate::codec::RECORD_MAC_BYTES]> =
         std::collections::BTreeMap::new();
+    // the chain the load verified under, stepped forward once over the scan (at most one HMAC
+    // per record read), never again from its last link for each marker
+    let mut chain = s.loaded_links.as_ref().or(s.links.as_ref()).cloned();
     for k in from.saturating_add(1)..n {
         let Some(e) = src.read(RecordIndex(k)) else {
             break;
@@ -490,7 +494,14 @@ fn unpurged_after(
             macs: Some(m),
         } = r.body
         {
-            if !s.stamped_mac_ok(k, &e) {
+            let link = match (chain.as_mut(), s.mac_key.as_ref(), k.checked_sub(1)) {
+                (Some(c), Some(key), Some(t)) => {
+                    c.advance(key, t);
+                    Some(c.at(key, t))
+                }
+                _ => None,
+            };
+            if !s.stamped_mac_ok_under(k, &e, link) {
                 break;
             }
             for (ix, t) in rewritten.iter().zip(m) {
@@ -629,7 +640,11 @@ impl Links {
 
     /// The chain of a store whose record 0 is `record0` (its bytes as stored), under `mac_key`;
     /// `None` without a key or for a store without required bit 3 (no chain).
-    fn of(mac_key: Option<&[u8; 32]>, stamped: bool, record0: &[u8]) -> Option<Links> {
+    fn of<K: MacKeyed + ?Sized>(
+        mac_key: Option<&K>,
+        stamped: bool,
+        record0: &[u8],
+    ) -> Option<Links> {
         let key = mac_key.filter(|_| stamped)?;
         let first = store_link0(key, record0);
         Some(Links {
@@ -641,7 +656,7 @@ impl Links {
 
     /// `link_j`: from the last link when it is at or below `j` (O(1) for the next record), else
     /// from the nearest kept one below `j`.
-    fn at(&self, mac_key: &[u8; 32], j: u64) -> [u8; 32] {
+    fn at<K: MacKeyed + ?Sized>(&self, mac_key: &K, j: u64) -> [u8; 32] {
         let (mut k, mut l) = if self.last.0 <= j {
             self.last
         } else {
@@ -659,7 +674,7 @@ impl Links {
     }
 
     /// Step the last link forward to `j` (never back), keeping every [`LINK_STRIDE`]-th.
-    fn advance(&mut self, mac_key: &[u8; 32], j: u64) {
+    fn advance<K: MacKeyed + ?Sized>(&mut self, mac_key: &K, j: u64) {
         while self.last.0 < j {
             let k = self.last.0 + 1;
             let l = store_link_next(mac_key, &self.last.1, k);
@@ -827,6 +842,7 @@ pub(crate) struct Store {
     /// bookkeeping: never replicated, never stored, in no digest.
     pub(crate) undo: crate::graph::undo::FrontierUndo,
     line_checked: bool,
+    own_edit: bool,
     step9: Option<Step9>,
     /// The store's checkpoint MAC key (`checkpoint_mac_key`): from the
     /// document's digest key and this store's secret; `None` with no secret configured: nothing
@@ -1057,7 +1073,7 @@ fn mac_key_of(key: &DigestKey, secret: Option<&StoreSecret>) -> Option<MacKey> {
 
 /// Whether `entry` (encoded checkpoint record `j`) carries its MAC under `mac_key`, over `link`
 /// too (`link_{j−1}`) in a stamped-log store.
-fn mac_ok(mac_key: &[u8; 32], j: u64, entry: &[u8], link: Option<&[u8; 32]>) -> bool {
+fn mac_ok(mac_key: &MacKey, j: u64, entry: &[u8], link: Option<&[u8; 32]>) -> bool {
     #[cfg(fuzzing)]
     if MAC_SKIPPED.with(|c| c.get()) {
         return true;
@@ -1110,7 +1126,7 @@ type MacEntry<'a> = (u64, &'a [u8], Option<[u8; 32]>);
 
 /// Which of a checkpoint's records (their indices, bytes and links) don't carry their MAC under
 /// `mac_key`, verified in parallel.
-fn macs_bad(mac_key: &[u8; 32], entries: &[MacEntry<'_>]) -> std::collections::BTreeSet<u64> {
+fn macs_bad(mac_key: &MacKey, entries: &[MacEntry<'_>]) -> std::collections::BTreeSet<u64> {
     #[cfg(fuzzing)]
     if MAC_SKIPPED.with(|c| c.get()) {
         return std::collections::BTreeSet::new();
@@ -1282,6 +1298,7 @@ impl Store {
             replay_decoded: ReplayKept::default(),
             undo: crate::graph::undo::FrontierUndo::default(),
             line_checked: false,
+            own_edit: false,
             step9: None,
             mac_key,
             pset_root: None,
@@ -1328,7 +1345,7 @@ impl Store {
     /// The chain stepped to the last record taken.
     fn advance_links(&mut self) {
         let last = (self.index.len() as u64).saturating_sub(1);
-        if let (Some(l), Some(k)) = (self.links.as_mut(), self.mac_key.as_deref()) {
+        if let (Some(l), Some(k)) = (self.links.as_mut(), self.mac_key.as_ref()) {
             l.advance(k, last);
         }
     }
@@ -1339,7 +1356,7 @@ impl Store {
         let record0 = self.header_record().ok();
         self.links = record0.and_then(|r| {
             Links::of(
-                self.mac_key.as_deref(),
+                self.mac_key.as_ref(),
                 is_stamped(&self.header),
                 r.as_bytes(),
             )
@@ -1355,7 +1372,7 @@ impl Store {
     /// The link record `j ≥ 1` of this store is sealed with (`link_{j−1}`); `None` without a
     /// chain. A checkpoint's MAC covers it as it is; a stamped record's as [`chained`] gives it.
     fn link_before(&self, j: u64) -> Option<[u8; 32]> {
-        let (links, key) = (self.links.as_ref()?, self.mac_key.as_deref()?);
+        let (links, key) = (self.links.as_ref()?, self.mac_key.as_ref()?);
         Some(links.at(key, j.checked_sub(1)?))
     }
 
@@ -1381,6 +1398,7 @@ impl Store {
             ckpt_records,
             ckpt_decoded,
             line_checked,
+            own_edit,
             step9,
             mac_key,
             pset_root,
@@ -1419,7 +1437,7 @@ impl Store {
             "Store {{ epoch: {epoch:?}, header: {header:?}, graph: {graph:?}, index: {index:?}, names: {names:?}, bare_logs: {bare_logs:?}, \
              limits: {limits:?}, load_raise: {load_raise:?}, \
              write_mutant: {write_mutant:?}, pending: {pending:?}, credit: {credit:?}, ckpt_records: {ckpt_records:?}, ckpt_decoded: {ckpt_decoded:?}, \
-             line_checked: {line_checked:?}, step9: {step9:?}, mac_key: {mac_key}, pset_root: {pset_root}, last_purge: {last_purge:?}, settled_through: {settled_through:?}, runs_taken: {runs_taken:?}, \
+             line_checked: {line_checked:?}, own_edit: {own_edit:?}, step9: {step9:?}, mac_key: {mac_key}, pset_root: {pset_root}, last_purge: {last_purge:?}, settled_through: {settled_through:?}, runs_taken: {runs_taken:?}, \
              runs_settled: {runs_settled:?}, adopted: {adopted:?}, forked: {forked:?}, links: {links:?}, loaded_links: {loaded_links:?}, s_record: {s_record:?}, \
              s_frontier: {s_frontier:?}, s_advances: {s_advances:?}, s_start: {s_start:?}, doc_bytes: {doc_bytes:?}, ckpt_bytes: {ckpt_bytes:?}, replay_decoded: {replay_decoded:?}{test_only} }}"
         )
@@ -1428,7 +1446,7 @@ impl Store {
     /// [`Store::link_before`] for a record as the host's store holds it: after a restamp, under
     /// the chain it was loaded with, until the host rewrites the store.
     fn loaded_link_before(&self, j: u64) -> Option<[u8; 32]> {
-        match (&self.loaded_links, self.mac_key.as_deref()) {
+        match (&self.loaded_links, self.mac_key.as_ref()) {
             (Some(l), Some(key)) => Some(l.at(key, j.checked_sub(1)?)),
             _ => self.link_before(j),
         }
@@ -1455,7 +1473,7 @@ impl Store {
         let (covered, _) = Record::record_mac_split(entry).ok_or(Refusal::Invariant {
             name: "a stamped record without room for its MAC",
         })?;
-        match self.mac_key.as_deref() {
+        match self.mac_key.as_ref() {
             Some(k) => Ok(record_mac(k, covered, chained(link).as_ref())),
             None if test_build!() => Ok([0; crate::codec::RECORD_MAC_BYTES]),
             None => Err(Refusal::StoreSecretMissing),
@@ -1470,6 +1488,24 @@ impl Store {
         })
     }
 
+    /// [`Store::stamped_mac_ok`] under `link` (`link_{j−1}`, which the caller stepped to): the
+    /// un-purge scan's, which walks the chain once. The same checks otherwise.
+    fn stamped_mac_ok_under(&self, j: u64, entry: &[u8], link: Option<[u8; 32]>) -> bool {
+        #[cfg(fuzzing)]
+        if MAC_SKIPPED.with(|c| c.get()) {
+            return true;
+        }
+        let Some(key) = self.mac_key.as_ref() else {
+            return true;
+        };
+        // `j` names the record only to the test builds' count of MAC passes
+        let _ = j;
+        lp_count!(CMacs, 1);
+        lp_count!(CMacBytes, entry.len());
+        Record::record_mac_split(entry)
+            .is_some_and(|(covered, mac)| record_mac_ok(key, covered, chained(link).as_ref(), mac))
+    }
+
     /// Whether `entry` (a stamped log or S record read at index `j`) carries its MAC: under the chain
     /// the host's store was loaded with. With no MAC key (test and fuzz builds' stores with no
     /// secret) there is nothing to verify under, as for a checkpoint.
@@ -1478,7 +1514,7 @@ impl Store {
         if MAC_SKIPPED.with(|c| c.get()) {
             return true;
         }
-        let Some(key) = self.mac_key.as_deref() else {
+        let Some(key) = self.mac_key.as_ref() else {
             return true;
         };
         lp_count!(CMacs, 1);
@@ -1711,8 +1747,8 @@ impl Store {
             name: "an S record at index 0",
         })?;
         let link = match (
-            Links::of(self.mac_key.as_deref(), true, header),
-            self.mac_key.as_deref(),
+            Links::of(self.mac_key.as_ref(), true, header),
+            self.mac_key.as_ref(),
         ) {
             (Some(l), Some(k)) => Some(l.at(k, before)),
             _ => None,
@@ -1724,18 +1760,11 @@ impl Store {
         Ok(Some((rec, sealed)))
     }
 
-    /// `Engine::adopt_cut` (the re-seal): whole or nothing.
-    /// `old` is the host's store as it stands, the old generation: each record past the cut is read
-    /// back from it and verified under the OLD chain at its OLD index (`MPCE-E575` naming it), then
-    /// re-sealed for its index in the new generation, under that generation's chain (its record 0 is
-    /// the cut's header). Nothing of the old generation before the cut is read. The graph is
-    /// untouched: the changes it holds are the generation's.
-    pub(crate) fn adopt_cut(
-        &mut self,
-        cut: &mut crate::history::Cut,
-        old: &dyn RecordSource,
-    ) -> Result<crate::history::CutAdopted, Refusal> {
-        let checks = phase_guard!(AdoptChecks);
+    /// `Engine::adopt_cut`'s first checks, writing nothing: the cut's proof (`MPCE-E188`), then a
+    /// purge since the cut's position or one whose rewrite isn't finished (`MPCE-E568`). The
+    /// records the cut replaces, when both pass. `Doc::adopt_cut` asks them before the purge
+    /// window's barrier too: both stay true after the switch, so they win over `MPCE-E584`.
+    pub(crate) fn adopt_cut_checks(&self, cut: &crate::history::Cut) -> Result<usize, Refusal> {
         let n = cut
             .proof
             .filter(|p| {
@@ -1762,6 +1791,22 @@ impl Store {
         {
             return Err(Refusal::CutPurgePending);
         }
+        Ok(n)
+    }
+
+    /// `Engine::adopt_cut` (the re-seal): whole or nothing.
+    /// `old` is the host's store as it stands, the old generation: each record past the cut is read
+    /// back from it and verified under the OLD chain at its OLD index (`MPCE-E575` naming it), then
+    /// re-sealed for its index in the new generation, under that generation's chain (its record 0 is
+    /// the cut's header). Nothing of the old generation before the cut is read. The graph is
+    /// untouched: the changes it holds are the generation's.
+    pub(crate) fn adopt_cut(
+        &mut self,
+        cut: &mut crate::history::Cut,
+        old: &dyn RecordSource,
+    ) -> Result<crate::history::CutAdopted, Refusal> {
+        let checks = phase_guard!(AdoptChecks);
+        let n = self.adopt_cut_checks(cut)?;
         drop(checks);
         let kept_records = self.index.len() - n;
         // the kept log records (an S record taken since the fork is kept too, and is no log record):
@@ -1781,7 +1826,7 @@ impl Store {
             name: "a cut's header record",
         })?;
         let mut links = Links::of(
-            self.mac_key.as_deref(),
+            self.mac_key.as_ref(),
             is_stamped(&cut.header),
             record0.as_bytes(),
         );
@@ -1881,6 +1926,8 @@ impl Store {
             dropped_records: n as u64,
             kept_records: kept_records as u64,
             resealed,
+            // `Doc::adopt_cut` opens the window
+            switch: crate::erase::SwitchPending::none(),
         })
     }
 
@@ -1945,7 +1992,7 @@ impl Store {
         if !sealed {
             return Ok(open);
         }
-        let link = match (links, self.mac_key.as_deref()) {
+        let link = match (links, self.mac_key.as_ref()) {
             (Some(l), Some(k)) => {
                 let before = at.checked_sub(1).ok_or(Refusal::Invariant {
                     name: "a kept record at index 0",
@@ -2002,7 +2049,7 @@ impl Store {
             return self.seal_at(rec, j);
         };
         let v = if false { GraphVersion::V2 } else { v };
-        let mac_key = self.mac_key.as_deref().ok_or(Refusal::StoreSecretMissing)?;
+        let mac_key = self.mac_key.as_ref().ok_or(Refusal::StoreSecretMissing)?;
         let open = record_at(rec, &self.limits, v).map_err(Refusal::Decode)?;
         #[cfg(debug_assertions)]
         assert_graph_version_rule(self.header.required, open.as_bytes());
@@ -2039,7 +2086,7 @@ impl Store {
             RecordBody::Checkpoint(_)
             | RecordBody::StructuredCheckpoint(_)
             | RecordBody::CheckpointPart(_) => {
-                let mac_key = self.mac_key.as_deref().ok_or(Refusal::StoreSecretMissing)?;
+                let mac_key = self.mac_key.as_ref().ok_or(Refusal::StoreSecretMissing)?;
                 let open = encode::record(rec, &self.limits).map_err(Refusal::Decode)?;
                 let mac = {
                     let (covered, _) = Record::checkpoint_mac_split(open.as_bytes()).ok_or(
@@ -2076,7 +2123,7 @@ impl Store {
         open: Vec<Canonical>,
         record0: &[u8],
     ) -> Result<Vec<Canonical>, Refusal> {
-        let mac_key = self.mac_key.as_deref().ok_or(Refusal::StoreSecretMissing)?;
+        let mac_key = self.mac_key.as_ref().ok_or(Refusal::StoreSecretMissing)?;
         // record 1 + m is sealed with link_m
         let mut links: Vec<Option<[u8; 32]>> = Vec::with_capacity(open.len());
         if let Some(chain) = Links::of(Some(mac_key), self.stamped(), record0) {
@@ -2180,6 +2227,7 @@ impl Store {
                     ckpt_decoded, // through texts: a load's decoded checkpoint parts, drained into texts/structs (both read)
                     replay_decoded, // through texts: a load's decoded record 1 and tail, drained by its replay (texts read)
                     line_checked, // through the graph: one append's flag for which check path the graph takes, false outside it
+                    own_edit, // through the graph: one append's flag (an own edit's direct re-checks), false outside it
                     step9, // through the graph: one append's reused step-9 result for the graph's check, None outside it
                     mac_key, // host storage: the checkpoint MAC key (shapes MAC bytes only)
                     pset_root, // through the graph: the set key's root; the key shapes only the graph's set trees and hashes (no observable)
@@ -2236,7 +2284,7 @@ impl Store {
     /// when it already carries a tag.)
     pub(crate) fn with_gen_tag(&self, h: StoreHeader, at: u64) -> StoreHeader {
         let gen = crate::graph::digest::GEN_TAG;
-        let (Some(key), Ok(rec0)) = (self.mac_key.as_deref(), self.header_record()) else {
+        let (Some(key), Ok(rec0)) = (self.mac_key.as_ref(), self.header_record()) else {
             return h;
         };
         if false {
@@ -2286,7 +2334,7 @@ impl Store {
     /// `header_record()` instead of its `checkpoint_header()`. One more recompute, on a load
     /// that refuses either way.
     pub(crate) fn paired_with_new_header(&self, entry: &[u8], at: u64) -> bool {
-        let (Some(key), true) = (self.mac_key.as_deref(), self.stamped()) else {
+        let (Some(key), true) = (self.mac_key.as_ref(), self.stamped()) else {
             return false;
         };
         let tagged = self.with_gen_tag(self.header.clone(), at);
@@ -2500,7 +2548,15 @@ impl Store {
             },
             _ => check(i),
         };
-        let plan = if self.line_checked {
+        let plan = if self.own_edit {
+            let keep = |e: Refusal| if e == OWN_EDIT_STALE { e } else { typed(e) };
+            phase!(
+                StCheck,
+                self.graph
+                    .check_own_edit(&u, Admission::Relay, credit, site)
+                    .map_err(keep)?
+            )
+        } else if self.line_checked {
             // a reused step-9 result that the walk contradicts is a bug of the caller's, kept as is
             let keep = |e: Refusal| {
                 if e == STEP9_STALE || e == STEP6_STALE {
@@ -2682,7 +2738,7 @@ impl Store {
                         }
                     }
                     for (root, runs) in targets {
-                        self.pending.entry(root).or_default().extend(runs);
+                        purge::add_runs(self.pending.entry(root).or_default(), runs);
                     }
                 }
             }
@@ -3012,7 +3068,10 @@ impl Store {
         body: Body,
         encoded: EncodedRecord,
     ) -> Result<Canonical, Refusal> {
-        self.append_with(body, 0, false, None, encoded)
+        self.own_edit = true;
+        let out = self.append_with(body, 0, false, None, encoded);
+        self.own_edit = false;
+        out
     }
 
     /// [`Store::append_change`] for `Engine::apply`: `body` holds exactly the new runs of an
@@ -3481,6 +3540,7 @@ impl Store {
             replay_decoded: ReplayKept::default(),
             undo: crate::graph::undo::FrontierUndo::default(),
             line_checked: false,
+            own_edit: false,
             step9: None,
             mac_key: self.mac_key.clone(),
             pset_root: self.pset_root.clone(),
@@ -3726,6 +3786,38 @@ impl Store {
 
     pub(crate) fn checkpoint_records(&self) -> u64 {
         self.ckpt_records
+    }
+
+    /// The fuzz rig's prefix exclusion: the store's length at its last purge's switch, as
+    /// loaded: that purge's record, the marker(s) after it and, after a marker, an S record. 0 with
+    /// no purge record in the index, and for a purge that rewrote nothing (no marker after its
+    /// record, which isn't the last). A purge record that is the last record counts (its marker may
+    /// be cut off): it can't be told from one that rewrote nothing. No check, no refusal. Read by the
+    /// fuzz property and by `seed_corpus_check`'s row
+    /// `gen_end_excludes_only_a_generation_or_a_last_record_purge`.
+    #[cfg(fuzzing)]
+    pub(crate) fn gen_end(&self) -> u64 {
+        if self.last_purge == ApplyPos::ZERO {
+            return 0;
+        }
+        let len = self.index.len();
+        let purge = Some(KeptKind::Log {
+            at: self.last_purge,
+        });
+        let Some(j) = (0..len).rev().find(|&j| self.index.kind(j) == purge) else {
+            return 0;
+        };
+        let mut end = j + 1;
+        while self.index.kind(end) == Some(KeptKind::Compaction) {
+            end += 1;
+        }
+        if end == j + 1 {
+            return if end == len { end as u64 } else { 0 };
+        }
+        if self.index.kind(end) == Some(KeptKind::Stable) {
+            end += 1;
+        }
+        end as u64
     }
 
     pub(crate) fn doc_bytes(&self) -> u64 {
@@ -4263,8 +4355,7 @@ pub(crate) fn load_keyed<'a>(
     limits: &Limits,
     epoch: Option<Epoch>,
     src: &'a dyn RecordSource,
-    raise: Option<u64>,
-    resident_cap: u64,
+    bounds: LoadBounds,
 ) -> Result<LoadKept<'a>, LoadFailure> {
     load_secret_kept(
         key,
@@ -4273,10 +4364,7 @@ pub(crate) fn load_keyed<'a>(
         epoch,
         src,
         Mutant::NONE,
-        LoadBounds {
-            raise,
-            resident_cap,
-        },
+        bounds,
     )
 }
 
@@ -4609,7 +4697,7 @@ pub(crate) fn load_secret_kept<'a>(
                 };
                 // the chain of record 0 as stored (its bytes before any restamp): what every later
                 // record's MAC is verified under
-                let links = Links::of(mac_key.as_deref(), is_stamped(&header), &entry);
+                let links = Links::of(mac_key.as_ref(), is_stamped(&header), &entry);
                 let mut s = Store {
                     mac_key: mac_key.clone(),
                     pset_root: pset_root.clone(),

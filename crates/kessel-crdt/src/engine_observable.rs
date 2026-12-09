@@ -46,7 +46,8 @@
 //!   count of the raw walk units the store's checks walked), `Store.load_raise` (the host's raise of a
 //!   record's walk ceiling),
 //!   `Store.write_mutant`, `Store.pending`, `Store.credit`, `Store.ckpt_records`,
-//!   `Store.ckpt_decoded`, `Store.replay_decoded`, `Store.line_checked`, `Store.step9`, `Store.mac_key`,
+//!   `Store.ckpt_decoded`, `Store.replay_decoded`, `Store.line_checked`, `Store.own_edit`,
+//!   `Store.step9`, `Store.mac_key`,
 //!   `Store.last_purge`, `Store.settled_through`, `Store.runs_taken`, `Store.runs_settled`,
 //!   `Store.adopted`, `Store.forked`; `Store.ckpt_bytes` (a load's working state: a checkpoint's field and
 //!   the content its records showed, set only mid-load while its parts come in, `None` after).
@@ -65,6 +66,11 @@
 //!   [`InPathForm`] while it reads, and `Doc::assert_live` doesn't fire under it (printed when a
 //!   poisoned document is read; outside `path_form` it still fires:
 //!   `assert_live_still_fires_on_a_poisoned_document_outside_the_path_form`).
+//! - The purge window (`MPCE-E584`): `Doc.switch`, the id of the store switch the host still owes
+//!   (a purge's, a non-empty rewrite's or an adopted cut's new generation) until
+//!   `Engine::generation_switched` releases it. Set aside as local host protocol state, never
+//!   replicated and never stored: while it is held the head-changing calls refuse E584, and a
+//!   refused call changes no state.
 //! - The last record's seal: `Store.tail`, the
 //!   16-byte MAC tag and the checksum of the last record this store took, as the host's store holds
 //!   it, for the stale-store check. Host storage, derived from the records: set aside, in no digest.
@@ -178,7 +184,13 @@ impl Doc {
                 read: [schema, texts, structs, store, ops],
                 excluded: [
                     config, resident, live, list_walk, refusals,
-                    // local fault state, never replicated and never stored
+                    // the open purge or cut window's id: local host protocol state, never replicated
+                    // and never stored
+                    switch,
+                    // local fault state, never replicated and never stored.
+                    // Kept last, with no comma: the poisoned flag's one-writer
+                    // scan (line4_rows_tests::poisoned_writers) reads a line `poisoned,` as a
+                    // struct literal setting the flag
                     poisoned
                 ]
             }

@@ -35,11 +35,9 @@ use crate::{AgentId, ApplyPos, IdRun};
 pub struct DigestKey([u8; 32]);
 
 impl DigestKey {
-    /// The key's bytes: the ONE door to them. Its callers, all in
-    /// `graph/digest.rs` and `store/mod.rs`: the change digests' HMAC key (`keyed`), the store key
-    /// check (`key_check_mac`), the checkpoint MAC key's and the secret check's HKDF input
-    /// (`checkpoint_mac_key_of`, `secret_check`), and the nonce's guard (`checked_nonce`, a
-    /// comparison). A new caller fails that row until it is documented there.
+    /// The key's bytes: the ONE door to them.
+    /// A new
+    /// caller fails that row until it is documented there.
     pub(crate) fn raw(&self) -> &[u8; 32] {
         &self.0
     }
@@ -64,6 +62,65 @@ impl DigestKey {
     pub const fn from_bytes(bytes: [u8; 32]) -> DigestKey {
         DigestKey(bytes)
     }
+
+    /// The key's 32 bytes written into `out`: their ONE serialization,
+    /// for the easy path's `Keys::to_bytes`, whose `KeyBytes` wipes on drop.
+    #[cfg(feature = "opt-easy")]
+    pub(crate) fn write_to(&self, out: &mut [u8; 32]) {
+        out.copy_from_slice(self.raw());
+    }
+
+    /// Whether the key protects nothing ([`weak_key`]). The check runs here, so the bytes don't
+    /// leave this module.
+    #[cfg(feature = "opt-easy")]
+    pub(crate) fn is_weak(&self) -> bool {
+        weak_key(&self.0)
+    }
+
+    /// An agent id derived from the key: the first 8 bytes
+    /// of HMAC-SHA-256(key, `label`), little-endian, onto `2..=2^53 - 1` ([`agent_value`]), so
+    /// never 0 and never the reserved import agent 1. Only the id leaves this module.
+    #[cfg(feature = "opt-easy")]
+    pub(crate) fn derive_agent(&self, label: &[u8]) -> u64 {
+        use hmac::{Hmac, Mac};
+        let mut m = <Hmac<sha2::Sha256> as Mac>::new_from_slice(&self.0)
+            .unwrap_or_else(|_| <Hmac<sha2::Sha256> as Mac>::new(&Default::default()));
+        m.update(label);
+        let out = m.finalize().into_bytes();
+        let mut x = [0u8; 8];
+        x.copy_from_slice(&out[..8]);
+        agent_value(u64::from_le_bytes(x))
+    }
+}
+
+/// An agent id's value from 8 bytes of an HMAC: onto `2..=2^53 - 1` (never 0, never the import
+/// agent 1).
+#[cfg(feature = "opt-easy")]
+pub(crate) fn agent_value(x: u64) -> u64 {
+    x % (crate::codec::id::MAX_JS_SAFE - 1) + 2
+}
+
+/// The engine's own test keys that aren't one byte repeated (the redaction rows' keys,
+/// `engine_redact_tests.rs`); every other test key the engine uses is one byte repeated.
+#[cfg(feature = "opt-easy")]
+pub(crate) const KNOWN_TEST_KEYS: [[u8; 32]; 2] = [test_pattern(61), test_pattern(149)];
+
+/// `engine_redact_tests.rs`'s `pattern`.
+#[cfg(feature = "opt-easy")]
+const fn test_pattern(seed: u32) -> [u8; 32] {
+    let mut k = [0u8; 32];
+    let mut i = 0;
+    while i < 32 {
+        k[i] = ((seed + i as u32 * 73) % 223 + 17) as u8;
+        i += 1;
+    }
+    k
+}
+
+/// A key that protects nothing: all zeros, one byte repeated, or a known test key.
+#[cfg(feature = "opt-easy")]
+fn weak_key(k: &[u8; 32]) -> bool {
+    k.iter().all(|&x| x == k[0]) || KNOWN_TEST_KEYS.contains(k)
 }
 
 /// A per-store secret: the host generates it once per **store** (not
@@ -98,6 +155,12 @@ impl StoreSecret {
     /// The secret from its bytes (the host's own random 32 bytes).
     pub const fn from_bytes(bytes: [u8; 32]) -> StoreSecret {
         StoreSecret(bytes)
+    }
+
+    /// Whether the secret protects nothing ([`weak_key`]).
+    #[cfg(feature = "opt-easy")]
+    pub(crate) fn is_weak(&self) -> bool {
+        weak_key(&self.0)
     }
 }
 

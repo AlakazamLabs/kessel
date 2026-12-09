@@ -192,9 +192,34 @@ fn seg_of(root: u32, op: &LOp, anchored: bool, restores: Option<EventId>) -> R<S
 /// An undel made earlier in the update: its ID and carried set, sorted.
 type PendUndel = (RawId, Vec<RawId>);
 
+/// The steps an update's structured ops cost at the door, which its sender pays: `undo`, the
+/// undo-redo steps its writes force; `past`, the in-past writes its restores replay; `vv`, the
+/// `in_past` calls its writes' version vectors ask at apply. All three counts are 0 for an
+/// update with no such op.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct StructSteps {
+    pub(super) undo: u64,
+    pub(super) past: u64,
+    pub(super) vv: u64,
+}
+
+impl StructSteps {
+    /// `charge` is built where its callers are (the check and the recheck,
+    /// `Doc::check_decoded_inner` and `Doc::apply_inner`): test or `unstable-multi-writer`.
+    #[cfg(feature = "unstable-multi-writer")]
+    pub(super) fn charge(self, plan: &mut crate::graph::Plan, m: u64) {
+        let n = self.undo.saturating_add(self.past).saturating_add(self.vv);
+        let step_units = crate::graph::work::walk_units(n, m);
+        plan.units = plan.units.saturating_add(step_units);
+        plan.charge = plan.charge.saturating_add(step_units);
+    }
+}
+
 /// What the update being checked makes, per root, ahead of the document.
 #[derive(Default)]
 struct SPending {
+    /// the steps counted so far (`StructSteps`)
+    steps: StructSteps,
     /// slots made (inserts and moves): slot → its element
     slots: BTreeMap<(usize, RawId), RawId>,
     /// elements inserted: elem → key
@@ -271,7 +296,7 @@ impl Doc {
         origin: OpOrigin,
         causal: bool,
         plan: Option<&super::causal_plan::Plans>,
-    ) -> R<()> {
+    ) -> R<StructSteps> {
         let hook = self
             .config
             .hook
@@ -281,34 +306,20 @@ impl Doc {
             .iter()
             .any(|r| r.segments.iter().any(Segment::is_structured))
         {
-            return Ok(());
+            return Ok(StructSteps::default());
         }
         let g = &self.store.graph;
         // a past query past the walk cap: the update is over budget, refused after the op
         let over: std::cell::Cell<Option<Refusal>> = std::cell::Cell::new(None);
         // the update's runs as pending changes on the graph (`not_in_root`'s view, as check_text's)
-        let decoded: Vec<crate::graph::DecodedRun> = runs
-            .iter()
-            .map(|r| crate::graph::DecodedRun {
-                agent: r.agent.get(),
-                start: r.seq.get(),
-                len: r.len().unwrap_or(0),
-                lamport: r.lamport.get(),
-                parents: r.parents.iter().map(|p| raw(*p)).collect(),
-                payload: None,
-                inserts: false,
-                provenance: false,
-                purged: false,
-                merge: false,
-            })
-            .collect();
-        let mut view = crate::graph::causal::View::of(g);
-        for d in &decoded {
-            view.pending.insert((d.agent, d.start), d);
-        }
+        // (the one view, `pending_view`, as integration's)
+        let decoded = pending_runs(runs);
+        let view = pending_view(g, &decoded);
+        let mut pend = SPending {
+            ..SPending::default()
+        };
         // E199's cheap exact cases, run by run in this causal order (as check_text's)
         let mut head = crate::graph::causal::Head::new(g);
-        let mut pend = SPending::default();
         let lam_of = |x: RawId| -> Option<u64> {
             g.lamport_of(x).or_else(|| {
                 runs.iter().find_map(|r| {
@@ -732,7 +743,7 @@ impl Doc {
                 seq = seq.saturating_add(1);
             }
         }
-        Ok(())
+        Ok(pend.steps)
     }
 
     /// Integrate one checked structured segment (event `id`, lamport `lamport`) into root

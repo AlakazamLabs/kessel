@@ -81,7 +81,20 @@ pub const LOAD_BYTES_PER_BYTE: usize = super::LOAD_BYTES_PER_BYTE;
 
 /// The load's properties on `entries`, as a panic naming the property (never input bytes):
 /// - an accepted store re-encodes to exactly its entries, and its prefix without
-///   the last entry loads too;
+///   the last entry loads too, unless that last entry is inside the last purge's new generation
+///   (restated for a purge's new generation; old: every accepted store's prefix was checked; new: not when the cut is
+///   below `Store::gen_end`). The generation is the purge's record, its marker(s) and its S record,
+///   switched in whole or not at all, so its own prefixes are not states a host leaves. The
+///   loader can't tell a purge that rewrote nothing from one whose marker was cut off, so a store
+///   whose LAST record is a purge with no marker after it is not checked here either: exactly
+///   that case, and nothing else (`store::seed_corpus_check`'s row
+///   `gen_end_excludes_only_a_generation_or_a_last_record_purge`, counted on the seeds and the
+///   committed fixtures). What this no longer checks there (a crash state cut inside a purge's
+///   writes) is covered by the write-order row
+///   (`a_prefix_of_a_loaded_store_reopens_at_every_cut_in_write_order`) and the recovery rows
+///   (`recovery_rows_for_seed_09_1_s_refused_cut`,
+///   `as_one_atomic_transaction_every_commit_of_seed_09_1_s_writer_opens`). A later format change
+///   that stores a purge's rewrite count is the way to narrow it again;
 pub fn check(entries: &[Vec<u8>]) {
     let n = entries.len() as u64;
     let src = MemSource(entries.to_vec());
@@ -95,7 +108,12 @@ pub fn check(entries: &[Vec<u8>]) {
                 again == entries,
                 "store property violated: save(load(b)) != b"
             );
-            if let Some(cut) = entries.len().checked_sub(1) {
+            // a prefix that cuts into the last purge's new generation (its record, marker(s)
+            // and S record, switched in whole or not at all) isn't checked
+            let cut = entries.len().checked_sub(1);
+            // a tests-only plant: the old property (no exclusion)
+            let gen_end = if false { 0 } else { s.gen_end() };
+            if let Some(cut) = cut.filter(|&c| c as u64 >= gen_end) {
                 // a prefix that ends inside a checkpoint is refused loudly
                 let inside = (cut as u64) <= s.checkpoint_records() && cut >= 2;
                 match load(&entries[..cut]) {

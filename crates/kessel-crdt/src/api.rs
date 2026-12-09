@@ -25,8 +25,7 @@ use crate::admit::{Admission, Checked};
 use crate::admit::{DigestKey, StoreNonce, StoreSecret};
 use crate::audit::AuditFinding;
 use crate::change::{Change, ChangeId, Edit, EditOptions};
-use crate::codec::format::RecordIndex;
-use crate::erase::{LoadFailure, LoadReport, PurgeSpan, Purged};
+use crate::erase::{LoadFailure, LoadReport, PurgeSpan, Purged, Rewritten, SwitchPending};
 use crate::history::{ChangeShape, Cut, CutAdopted, RecordSource, Settled};
 use crate::meter::{AgentMeter, LoadEstimate, Meter};
 use crate::refusal::Refusal;
@@ -229,6 +228,10 @@ impl Config {
     }
 
     /// With this store's secret (see [`Config::store_secret`]).
+    ///
+    /// Records are authenticated with the store secret: anyone holding it can write records the
+    /// engine will read, so treat the secret as write access to the document. The engine checks
+    /// each record's structure, not the writer's intent.
     pub fn with_store_secret(mut self, secret: StoreSecret) -> Self {
         self.store_secret = Some(secret);
         self
@@ -1059,6 +1062,13 @@ pub trait Engine: ReadText + Sized + Send {
     ///    step 3 returns keeps the old index's free off the edit path, and the `Cut` holds the sealed
     ///    records, the expensive free; a fork kept longer only costs memory.
     ///
+    /// It returns `CutAdopted { .., switch }`. **The window.** Records taken after `adopt_cut` and
+    /// before the directory fsync of the cut's rename are lost by a crash. So from `adopt_cut`'s
+    /// return until the host releases `switch` with [`Engine::generation_switched`] (after that
+    /// fsync), this document refuses head-changing calls with `MPCE-E584`, a second `adopt_cut`
+    /// included. A cut taken before a purge and adopted in the purge's window is `MPCE-E568`
+    /// (true after the switch too).
+    ///
     /// After a successful adopt the `Cut` is spent, good only for dropping: adopting it again is
     /// `MPCE-E188`. On a refusal nothing is taken from it.
     ///
@@ -1114,26 +1124,41 @@ pub trait Engine: ReadText + Sized + Send {
     /// - **`records` is the host's store**, holding exactly the records this document took:
     ///   the records to rewrite are read back through it (`MPCE-E561` if it can't give one or
     ///   the door refuses it, `MPCE-E563` if it gives another record).
-    /// - **Returns** `Purged {change, rewrite}`: `change.record` is the purge's record (index n
-    ///   = `records.len()`); `rewrite` is every earlier record that held erased content, with
-    ///   its new bytes, in index order, then the compaction marker at n + 1 (no position, no
+    /// - **Returns** `Purged { change, rewrite, switch }`: `change.record` is the purge's record
+    ///   (index n = `records.len()`); `rewrite` is every earlier record that held erased content,
+    ///   with its new bytes, in index order, then the compaction marker at n + 1 (no position, no
     ///   seq, never a change); in a stamped-log store a sealed one, listing each rewritten
     ///   record's new MAC tag, and several consecutive markers when one would pass the record
-    ///   limit. The store MUST move from its state before the purge to its state after it (the
-    ///   record, the rewrites and the marker, with the host's own rows) as ONE atomic step: after
-    ///   a crash it holds all of them or none. A host on files does it as a cut does
-    ///   ([`Engine::adopt_cut`]'s steps 4 and 5: the new state under a new name, fsync the file,
-    ///   rename it over the store, fsync the directory, a leftover removed at startup; up to about
-    ///   twice the store's size on disk meanwhile), and a record the document takes after the purge
-    ///   is durable only once that switch is. A host on a transactional database may instead write
-    ///   them in place inside one transaction. Until the purge completes, a host that can't do
-    ///   either keeps the copy of its store from before the purge. What a host that broke this
-    ///   gets after a crash part-way through writing a purge: the store may load to the state
-    ///   after the purge, or before it (the purge undone), or load with the content erased and no
-    ///   purge in its history, with no refusal; or be refused (`MPCE-E575`, `MPCE-E561`,
-    ///   `MPCE-E562` at a rewrite written by truncating and rewriting, then cut off, or
-    ///   `MPCE-E563` at the purge's record), with no recovery through this API: open the copy of
-    ///   the store from before the purge and run the purge again.
+    ///   limit. `switch` is the purge's switch token.
+    /// - **The new generation, then the switch.** The host writes the purge as a new generation G'
+    ///   of its store, never over the old one G: [`Engine::purge_generation`] builds G' record by
+    ///   record (each record G' copies is read back through the door, so a damaged record of G is
+    ///   refused before anything is written). A host on files writes G' under a new name, fsyncs
+    ///   that file, renames it over the store, then fsyncs the directory; at startup it removes
+    ///   any leftover new store. A host on a transactional database writes the same records in one
+    ///   transaction. Up to about twice the store's size is on disk meanwhile.
+    /// - **The window.** From the purge's return until the host releases its token with
+    ///   [`Engine::generation_switched`], this document refuses every head-changing call (edits,
+    ///   `apply`, `set_stable`, `purge`, `rewrite_after`, `adopt_cut`) with `MPCE-E584` and takes
+    ///   nothing, so nothing is accepted that a crash before the switch would lose. Reads,
+    ///   `check_update`, forks, cuts, encodes and checkpoints stay open. Release the token only
+    ///   after the switch is durable (the directory fsync, or the transaction's commit). A refusal
+    ///   that stays true after the switch is given first: `adopt_cut` of a cut taken before the
+    ///   purge is `MPCE-E568`, not `MPCE-E584`.
+    /// - From the purge's return, calls that take the store's records expect G'. Given G, which
+    ///   lacks the purge's record, they are refused `MPCE-E1018`. [`Engine::purge_generation`] is
+    ///   the one call that reads G.
+    /// - **If the switch fails** (the write, the rename or a fsync fails): drop this document and
+    ///   load it again from the store, which is G (the purge never happened); run the purge again.
+    ///   Until it is dropped, the document keeps refusing head-changing calls with `MPCE-E584`.
+    ///   The person's erasure is not done until a purge's switch is.
+    /// - **A host that writes a purge over its store in place** instead, outside one transaction,
+    ///   is out of contract. What it gets after a crash part-way through writing a purge: the
+    ///   store may load to the state after the purge, or before it (the purge undone), or load
+    ///   with the content erased and no purge in its history, with no refusal; or be refused
+    ///   (`MPCE-E575`, `MPCE-E561`, `MPCE-E562` at a rewrite written by truncating and rewriting,
+    ///   then cut off, or `MPCE-E563` at the purge's record), with no recovery through this API:
+    ///   open the copy of the store from before the purge and run the purge again.
     /// - **Refused while read snapshots of this instance are live** (`MPCE-E964`): a
     ///   snapshot would still hold the erased content in memory. The host drops them
     ///   and retries; snapshots are never revoked mid-read. Forks and other instances don't
@@ -1161,14 +1186,16 @@ pub trait Engine: ReadText + Sized + Send {
     ) -> Result<Purged, Refusal>;
 
     /// **Interface r1.6 (a).** After an `Engine::apply` whose change held a purge (a relayed
-    /// one), the records the host must rewrite: every earlier record that held the purged
-    /// content, read back through `records` (which must already hold the applied change's
-    /// record) and re-encoded with that content erased, in index order, then a compaction
-    /// marker naming them (an append; no position, no seq, never a change). The host writes
-    /// the list **in the same transaction as the apply's record**; until it does, the next
-    /// load refuses the store (S7, `MPCE-E563`). The store backend must make the record, its
-    /// rewrites and the marker ONE atomic step, by either means [`Engine::purge`] names; a backend
-    /// that can't is out of contract. Empty when nothing is pending.
+    /// one), `Rewritten { rewrite, switch }`: `rewrite` is the records the host must rewrite:
+    /// every earlier record that held the purged content, read back through `records` (which
+    /// must already hold the applied change's record) and re-encoded with that content erased,
+    /// in index order, then a compaction marker naming them (an append; no position, no seq,
+    /// never a change). The host writes the applied record, then the new generation
+    /// [`Engine::rewrite_generation`] builds (the store with each listed record replaced, then
+    /// the markers), and switches it in as [`Engine::purge`] says; then it releases `switch` with
+    /// [`Engine::generation_switched`]. Until then this document refuses head-changing calls
+    /// (`MPCE-E584`). An empty rewrite (nothing pending) opens no window: its token releases at
+    /// once, so a host may always release.
     ///
     /// The purged content leaves memory when the change is applied; this call only rewrites the bytes. It
     /// refuses with `MPCE-E561` (a record the source can't give, or the door refuses) or
@@ -1187,10 +1214,102 @@ pub trait Engine: ReadText + Sized + Send {
     /// last record that fails its own checksum is `MPCE-E561`, one whose MAC fails `MPCE-E575`
     /// (`MPCE-E567` for a checkpoint record): a store fault is never named E1018. Nothing is taken
     /// and the edit stays the caller's: reload, then make it again.
-    fn rewrite_after(
-        &mut self,
-        records: &dyn RecordSource,
-    ) -> Result<Vec<(RecordIndex, Canonical)>, Refusal>;
+    fn rewrite_after(&mut self, records: &dyn RecordSource) -> Result<Rewritten, Refusal>;
+
+    /// Releases the window a purge, a non-empty `rewrite_after` or an `adopt_cut` opened, once its
+    /// new generation is written, durable and switched in. Takes the token by value: it can't be
+    /// released twice. A token from an empty `rewrite_after` releases nothing and returns Ok.
+    ///
+    /// Every `adopt_cut` opens a window, whatever the store holds, so a new document's first cut
+    /// opens one too: from that adopt until the host has written the cut's generation as its store
+    /// and released the token here, the document refuses head-changing calls with `MPCE-E584`.
+    ///
+    /// Refusals, each with nothing changed, and the host's next step:
+    /// - `MPCE-E585 switch_token_mismatch`: the token isn't this document's open window (another
+    ///   document's, one already released, or one never drawn). The document's own window, if it
+    ///   has one, stays open. The host drops the document and opens it again from its store.
+    /// - `MPCE-E990`: the document is poisoned (a commit failed after the store's append). The
+    ///   host drops it and opens it again from its store.
+    ///
+    /// The release never refuses `MPCE-E584`: it is the call that ends the window.
+    ///
+    /// A purge, then a cut, each written as a new store, switched in, then released.
+    /// `write_new_store_and_switch` stands for the host's own step: write the records under a new
+    /// name, fsync the file, rename it over the store, then fsync the directory.
+    ///
+    /// ```no_run
+    /// # use kessel_crdt::erase::PurgeSpan;
+    /// # use kessel_crdt::history::{Cut, RecordSource};
+    /// # use kessel_crdt::refusal::Refusal;
+    /// # use kessel_crdt::{AgentId, Canonical, Doc, Engine};
+    /// # fn write_new_store_and_switch(_records: &[Canonical]) -> Result<(), Refusal> {
+    /// #     Ok(())
+    /// # }
+    /// # fn purge(
+    /// #     doc: &mut Doc,
+    /// #     author: AgentId,
+    /// #     spans: &[PurgeSpan],
+    /// #     store: &dyn RecordSource,
+    /// # ) -> Result<(), Refusal> {
+    /// let purged = doc.purge(author, spans, store)?;
+    /// let new_store = doc.purge_generation(&purged, store)?;
+    /// write_new_store_and_switch(&new_store)?;
+    /// doc.generation_switched(purged.switch)?;
+    /// # Ok(())
+    /// # }
+    /// # fn cut(doc: &mut Doc, mut cut: Cut, store: &dyn RecordSource) -> Result<(), Refusal> {
+    ///
+    /// let adopted = doc.adopt_cut(&mut cut, store)?;
+    /// let mut new_store = cut.records().unwrap_or_default().to_vec();
+    /// new_store.extend(adopted.resealed);
+    /// write_new_store_and_switch(&new_store)?;
+    /// doc.generation_switched(adopted.switch)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn generation_switched(&mut self, switch: SwitchPending) -> Result<(), Refusal>;
+
+    /// The purge's new generation G', record by record: each record of `old` (G) read back
+    /// through the door and copied, or its rewrite; then the purge's record; then the marker(s);
+    /// then the S record, if the purge wrote one. Records G' copies are byte-equal to G's. Open in
+    /// the window; changes nothing: the document, its window and the purge's token stay as they
+    /// were.
+    ///
+    /// The copy checks each record's framing and identity, not its MAC: each is read back through
+    /// the door (its own checksum, and one whole record) and must be the record this document took
+    /// (its checksum and kind in the index; record 0 by its kind alone, as a restamp changes its
+    /// checksum). The next load of G' verifies every MAC; this call is not a full verify.
+    ///
+    /// Refusals, before anything is written, and the host's next step. On each, the host doesn't
+    /// switch: G stays the store, and it still holds the purged content.
+    /// - `MPCE-E561 store_corrupt`: `old` is shorter than G (at its first missing record), can't
+    ///   give a record of G that G' copies, or the door refuses it. `MPCE-E563 load_check`: such a
+    ///   record isn't the one this document took (its checksum or kind), or `old` is longer than G
+    ///   (at G's length: this document took no record of G there). For either, `old` is
+    ///   damaged or isn't this document's store: the host drops the document, opens the store
+    ///   again (restoring it from another copy if it refuses to open) and runs the purge again.
+    /// - `MPCE-E990`: the document is poisoned, or an engine invariant broke (a copied record that
+    ///   doesn't re-encode to the bytes read: a bug). The host reports it, drops the document,
+    ///   opens it again from its store and runs the purge again.
+    fn purge_generation(
+        &self,
+        purged: &Purged,
+        old: &dyn RecordSource,
+    ) -> Result<Vec<Canonical>, Refusal>;
+
+    /// The same as [`Engine::purge_generation`] for a relayed purge: `old` holds the applied
+    /// record; G' is `old` with each listed record replaced, then the markers.
+    ///
+    /// The same checks (not the MAC) and the same refusals, before anything is written and with
+    /// nothing changed: `MPCE-E561` for an `old` shorter than G, `MPCE-E563` for one longer, either
+    /// one for a record of `old` that G' copies, and `MPCE-E990`. On any of them the host doesn't
+    /// switch; it discards this replica and reloads it from the purged primary's records, as on a
+    /// refusal of [`Engine::rewrite_after`], and reports an `MPCE-E990`.
+    fn rewrite_generation(
+        &self,
+        rewritten: &Rewritten,
+        old: &dyn RecordSource,
+    ) -> Result<Vec<Canonical>, Refusal>;
 
     /// Advance the stability frontier S. S never moves back
     /// (`MPCE-E187`); the host's sync layer computes it from receipts.

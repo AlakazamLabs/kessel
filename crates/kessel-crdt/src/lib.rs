@@ -23,11 +23,13 @@
 //!   which the host swaps in for the old one ([`api::Engine::adopt_cut`]) as one atomic step
 //!   (see Limits, above).
 //! - **Purge**: [`api::Engine::purge`] removes content, not only hides it: purged content
-//!   leaves the store in the same write as the purge. The host applies that write (the purge's
-//!   record, its rewrites and its marker) as one atomic step, as for a cut; a crash part-way
-//!   through a non-atomic purge can leave a store that refuses to open (`MPCE-E575`,
-//!   `MPCE-E561`, `MPCE-E562` or `MPCE-E563`), or may open with the content erased and no purge in
-//!   its history, so keep the copy from before the purge until it completes (see Limits, above).
+//!   leaves the store in the purge's new generation, which the host builds
+//!   ([`api::Engine::purge_generation`]), switches in for the old one as for a cut, and then
+//!   releases ([`api::Engine::generation_switched`]); until then the document refuses changes
+//!   (`MPCE-E584`). A host that writes a purge over its store in place, outside one transaction,
+//!   is out of contract: after a crash part-way through, its store may refuse to open
+//!   (`MPCE-E575`, `MPCE-E561`, `MPCE-E562` or `MPCE-E563`), or may open with the content erased
+//!   and no purge in its history (see Using it, above).
 //! - **Door**: the one way bytes come in. Every input arrives as [`Untrusted`] and passes the
 //!   codec's checks ([`codec::Door`]) before anything is applied.
 //! - **Relay**: with `unstable-multi-writer`, an update the host forwards from another replica
@@ -41,7 +43,7 @@
 //!   shared by a live document and an [`api::Engine::Snapshot`]), [`api::Engine`] (writes,
 //!   encoding, erasure, the stability frontier, metering) and [`api::History`]
 //!   (reads that go to the store's records).
-//! - [`schema`]: roots, kinds and the per-op schema hook.
+//! - [`schema`]: roots, kinds and the host's own check on each edit ([`schema::SchemaHook`]).
 //! - [`text`]: hunks in UTF-8 byte offsets, relative positions, blame runs, authorship of
 //!   inserted elements.
 //! - [`change`]: edits, change identity, provenance stamps, the applied-change stream.
@@ -207,6 +209,11 @@ pub mod api;
 pub mod audit;
 pub mod change;
 pub mod engine;
+// The easy path (feature `opt-easy`, off by default): one text document with one writer. Built
+// in the crate's own unit tests too. Its docs are easy.rs's inner (`//!`) docs only: an outer
+// doc here would make rustdoc resolve every link in them from the crate root, where they fail.
+#[cfg(feature = "opt-easy")]
+pub mod easy;
 pub mod erase;
 pub mod history;
 pub mod meter;

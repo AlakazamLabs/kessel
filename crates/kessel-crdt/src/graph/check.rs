@@ -178,6 +178,12 @@ pub(crate) const STEP9_STALE: Refusal = Refusal::Invariant {
     name: "a reused step-9 result disagrees with the walk",
 };
 
+/// The refusal a check returns when an own edit's direct re-checks disagree with the full check
+/// (the cross-checking builds, where both run; verify site V15): a bug, never an edit's fault.
+pub(crate) const OWN_EDIT_STALE: Refusal = Refusal::Invariant {
+    name: "an own edit's direct re-checks disagree with the full check",
+};
+
 impl Step9 {
     /// Whether a check of the same runs on `g` with wire size `n` and `credit` would get exactly
     /// this result from its own walk. The graph state must be the one this was computed on (the
@@ -603,6 +609,7 @@ impl Graph {
                         .filter_map(|b| l_of.get(b))
                         .fold(0u64, |x, l| x.saturating_add(*l));
                     if pops > hole_at(l_chunk) {
+                        // (test-only check removed)
                         if let Some(c) = counted {
                             c.add_walk_pops(pops);
                         }
@@ -724,6 +731,7 @@ impl Graph {
                 site: Site::Door,
                 counted: None,
                 limits: None,
+                own: false,
             },
         )
     }
@@ -749,6 +757,7 @@ impl Graph {
                 site: Site::Door,
                 counted: None,
                 limits: None,
+                own: false,
             },
         )
     }
@@ -773,6 +782,7 @@ impl Graph {
                 site,
                 counted: None,
                 limits: None,
+                own: false,
             },
         )
     }
@@ -799,6 +809,7 @@ impl Graph {
                 site: Site::Door,
                 counted: Some(counted),
                 limits: None,
+                own: false,
             },
         )
     }
@@ -826,6 +837,7 @@ impl Graph {
                 site: Site::Door,
                 counted: Some(counted),
                 limits: Some(limits),
+                own: false,
             },
         )
     }
@@ -859,8 +871,69 @@ impl Graph {
                 site,
                 counted: None,
                 limits: None,
+                own: false,
             },
         )
+    }
+
+    /// The store's check of this engine's OWN edit (verify site V15): no trusted path, every check
+    /// kept, as in [`Graph::check_line_checked`]. When the edit is one run built on this graph's
+    /// frontier
+    /// ([`Graph::own_edit_facts`]: its parents ARE the frontier, its first seq is its agent's next
+    /// and its lamport is one past its parents' highest), three steps take direct re-checks: step
+    /// 6's order is the one run's; step 7's lamport and line checks are those facts; step 9's walk
+    /// from the frontier to a base equal to it finds nothing (d = 0, no pop: `View::walk` seeds
+    /// each event of the frontier with both flags at push, so nothing is ever open). Steps 1-5, 8,
+    /// the d-hat terms, the verdict, the units and the charge are computed as ever. The
+    /// cross-checking builds (test, debug, `unstable-verify-shortcuts`) run the full steps too and
+    /// refuse with [`OWN_EDIT_STALE`] on any difference, panicking `[V15]` under
+    /// `unstable-verify-shortcuts`. When the facts don't hold, the full check runs (it refuses a
+    /// record a builder bug made wrong).
+    pub(crate) fn check_own_edit(
+        &self,
+        u: &DecodedUpdate,
+        admission: Admission,
+        credit: u64,
+        site: Site,
+    ) -> Result<Plan, Refusal> {
+        self.check_steps(
+            u,
+            &CheckCtx {
+                admission,
+                credit,
+                skip_line: false,
+                reuse: None,
+                settled: &SettledDigests::new(),
+                site,
+                counted: None,
+                limits: None,
+                own: true,
+            },
+        )
+    }
+
+    /// Whether `u` is one run built on this graph's frontier: its parents are the frontier, its
+    /// first seq is its agent's next and its lamport is one past the highest of its parents' (0
+    /// with none). Allocation-free.
+    pub(crate) fn own_edit_facts(&self, u: &DecodedUpdate) -> bool {
+        let [r] = u.runs.as_slice() else {
+            return false;
+        };
+        if !r.parents.iter().eq(self.frontier.iter()) || self.next_seq(r.agent) != r.start {
+            return false;
+        }
+        let mut want = 0u64;
+        for p in &r.parents {
+            match self.lamport_of(*p) {
+                Some(l) => want = want.max(l.saturating_add(1)),
+                None => return false,
+            }
+        }
+        // planted (tests only, never shipped): the builder's wrong lamport is taken as right here
+        if false {
+            return true;
+        }
+        r.lamport == want
     }
 
     /// The checks in order; `skip_line`: step 7 is not run (see [`Graph::check_line_checked`]);
@@ -875,6 +948,7 @@ impl Graph {
             site,
             counted,
             limits,
+            own,
         } = *cx;
         // outside test builds, nothing is planted
         macro_rules! mutant {
@@ -888,6 +962,26 @@ impl Graph {
         macro_rules! check_skipped {
             ($($t:tt)*) => {
                 false
+            };
+        }
+        // V15: an own edit's direct re-checks disagree with the full steps, a bug, never an
+        // edit's fault: `unstable-verify-shortcuts` panics (unless its plant's check is skipped),
+        // every build refuses with OWN_EDIT_STALE
+        #[cfg(feature = "unstable-verify-shortcuts")]
+        macro_rules! own_edit_disagreed {
+            () => {{
+                let skip = check_skipped!(own_facts);
+                if !skip {
+                    shortcut_disagreed!("V15");
+                }
+                return Err(OWN_EDIT_STALE);
+            }};
+        }
+        // elsewhere the refusal alone
+        #[cfg(not(feature = "unstable-verify-shortcuts"))]
+        macro_rules! own_edit_disagreed {
+            () => {
+                return Err(OWN_EDIT_STALE)
             };
         }
         // 1. each run alone
@@ -1046,6 +1140,11 @@ impl Graph {
                 .map_or((u64::MAX, u64::MAX), |r| (r.agent, r.start))
         };
         let cross_check = shortcuts_checked!();
+        // an own edit's direct re-checks ([`Graph::check_own_edit`]): taken in release builds; in
+        // the cross-checking builds the full steps run and are compared with them (V15)
+        let asked = own && site == Site::Append;
+        let own = asked && self.own_edit_facts(u);
+        let own_direct = own && !cross_check;
         // the token's order (`Step9::order`, by key) for the same runs on the same state: taken when
         // it names exactly the new runs (Kahn's order is a function of the new runs and their
         // parents alone, so the same runs give the same order)
@@ -1179,9 +1278,18 @@ impl Graph {
             Ok(order)
         };
         let order: Vec<usize> = match reused_order {
+            _ if own_direct && new.len() == 1 => new.clone(),
             Some(o) if !cross_check => o,
             _ => {
-                let full = full_order()?;
+                let full = full_order();
+                // V15: the own edit's one-run order is the full sort's
+                if own && new.len() == 1 {
+                    // (test-only check removed)
+                    if !matches!(&full, Ok(o) if *o == new) {
+                        own_edit_disagreed!();
+                    }
+                }
+                let full = full?;
                 if let Some(o) = &reused_order {
                     bench_count!(
                         CheckStep6Reorder,
@@ -1232,6 +1340,7 @@ impl Graph {
         // the agent-line check's cheap exact case: a run whose past holds the predecessor's whole
         // state (`Head`; a catch-up of consecutive changes takes it for every run)
         let mut head = Head::new(self);
+        let skip_line = skip_line || own_direct;
         let line_order: &[usize] = if skip_line { &[] } else { &order };
         if !skip_line {
             ran(site, 7);
@@ -1280,8 +1389,12 @@ impl Graph {
         for x in u.runs.iter().filter(|x| x.merge) {
             merges.entry((x.agent, x.end())).or_insert(x);
         }
-        for &i in line_order {
-            let Some(r) = u.runs.get(i) else { continue };
+        // step 7 over the runs in order; its refusal is kept to compare with an own edit's facts
+        // (the closure's type is the binding's, so its body reads as a plain block)
+        let lined: Result<(), Refusal> = line_order.iter().try_for_each(|&i| {
+            let Some(r) = u.runs.get(i) else {
+                return Ok(());
+            };
             let run_past = phase!(
                 GlTake,
                 head.take(self, r.agent, r.start, r.end(), &r.parents)
@@ -1317,7 +1430,7 @@ impl Graph {
                     // a merge run asks nothing that reads S: its lamport and agent line are the tail's check
                     phase!(GlPending, view.pending.insert((r.agent, r.start), r));
                     prev = Some((r.agent, r.start, r.end(), r.lamport));
-                    continue;
+                    return Ok(());
                 }
                 let chain = self.check_fold_chain(r, &merges, &view, site);
                 chain?;
@@ -1432,7 +1545,17 @@ impl Graph {
             }
             phase!(GlPending, view.pending.insert((r.agent, r.start), r));
             prev = Some((r.agent, r.start, r.end(), r.lamport));
+            Ok(())
+        });
+        // V15: an own edit whose direct facts held passes step 7 by them; the full step refusing
+        // it is a disagreement
+        if own {
+            // (test-only check removed)
+            if lined.is_err() {
+                own_edit_disagreed!();
+            }
         }
+        lined?;
         drop(line);
         let capped = matches!(admission, Admission::Client { .. }) || cap_planted(site, admission);
         if capped && !order.is_empty() && !self.stable.is_empty() {
@@ -1505,6 +1628,7 @@ impl Graph {
             (d_hat_prime, d_hat, d_hat_b3) = (terms.0, terms.1, terms.2);
             walk_logical = logical(terms.0, terms.1);
             if work::walk_units(walk_logical, m) > terms.3 {
+                // (test-only check removed)
                 if let Some(c) = counted {
                     c.spend_at(d_hat, 0);
                 }
@@ -1645,11 +1769,28 @@ impl Graph {
                         } else {
                             &over_f
                         };
-                        let w = View::of(self)
-                            .only_in_above_metered(&self.frontier(), &base, floored_over)
-                            .ok_or(Refusal::Invariant {
-                                name: "base outside the graph",
-                            })?;
+                        // an own edit's direct re-check: the walk from the frontier to a base
+                        // equal to it finds nothing (see `Graph::check_own_edit`)
+                        let w = if own_direct {
+                            Walk::Done {
+                                crossed: Vec::new(),
+                                pops: 0,
+                            }
+                        } else {
+                            View::of(self)
+                                .only_in_above_metered(&self.frontier(), &base, floored_over)
+                                .ok_or(Refusal::Invariant {
+                                    name: "base outside the graph",
+                                })?
+                        };
+                        // V15: the walk found nothing, as the direct re-check says
+                        if own {
+                            // (test-only check removed)
+                            if !matches!(&w, Walk::Done { crossed, pops: 0 } if crossed.is_empty())
+                            {
+                                own_edit_disagreed!();
+                            }
+                        }
                         match w {
                             Walk::Done { crossed, pops } => (crossed, pops, WalkPath::Floored),
                             Walk::BaseLacksStable { crossed, pops, .. }
@@ -1733,7 +1874,19 @@ impl Graph {
                             }
                         }
                     } else {
-                        let (c, p) = metered()?;
+                        // an own edit's direct re-check, as on the floored walk above
+                        let (c, p) = if own_direct {
+                            (Vec::new(), 0)
+                        } else {
+                            metered()?
+                        };
+                        // V15: the walk found nothing, as the direct re-check says
+                        if own {
+                            // (test-only check removed)
+                            if !c.is_empty() || p != 0 {
+                                own_edit_disagreed!();
+                            }
+                        }
                         (c, p, WalkPath::Metered)
                     };
                     let mut per: BTreeMap<u64, u64> = BTreeMap::new();
@@ -1958,6 +2111,9 @@ struct CheckCtx<'a> {
     /// ([`Graph::check_settled`]); a store's own checks and the tests' bare graph checks never count.
     counted: Option<&'a CompactedRefusals>,
     limits: Option<&'a dyn Fn() -> Result<(), Refusal>>,
+    /// The store's append of this engine's own edit ([`Graph::check_own_edit`]): steps 6, 7 and 9
+    /// take direct re-checks when [`Graph::own_edit_facts`] hold (verify site V15).
+    own: bool,
 }
 
 /// Where a graph check runs: what step 8 (the resident cap) needs to know besides the admission.
