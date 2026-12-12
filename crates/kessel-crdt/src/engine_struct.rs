@@ -289,6 +289,8 @@ impl Doc {
 
     /// Check the structured ops of `runs` (in a causal order) against this document plus what
     /// the runs before them make. Nothing changes. See the module docs.
+    /// `in_s`: the S the runs were admitted under, so in each one's past: the graph's S live, at a
+    /// load the S each record was written with (the final one holds events concurrent with it).
     pub(super) fn check_struct(
         &self,
         names: &[String],
@@ -296,6 +298,7 @@ impl Doc {
         origin: OpOrigin,
         causal: bool,
         plan: Option<&super::causal_plan::Plans>,
+        in_s: &dyn Fn(RawId) -> bool,
     ) -> R<StructSteps> {
         let hook = self
             .config
@@ -362,6 +365,7 @@ impl Doc {
                         RefQuery::Unnamed,
                         causal,
                         &holds,
+                        in_s,
                     ) {
                         Ok(b) => b,
                         Err(e) => {
@@ -400,6 +404,7 @@ impl Doc {
                         RefQuery::Named,
                         causal,
                         &holds,
+                        in_s,
                     )? {
                         true => Ok(()),
                         false => Err(Refusal::RefNotInPast {

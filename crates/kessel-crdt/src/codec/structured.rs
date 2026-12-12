@@ -412,12 +412,7 @@ fn restores(r: &mut Reader<'_>, f: u8) -> Result<Option<EventId>, DecodeRefusal>
 }
 
 /// Read a structured segment after its tag (`root` already range-checked by the caller).
-/// The
-/// plant skips it, which `tests/structured_alloc.rs`'s tight-budget check must catch.
 fn charge_box<T>(budget: &mut Budget) -> Result<(), DecodeRefusal> {
-    if false {
-        return Ok(());
-    }
     budget.charge(std::mem::size_of::<T>())
 }
 

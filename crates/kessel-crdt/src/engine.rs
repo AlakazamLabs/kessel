@@ -2311,8 +2311,8 @@ impl Doc {
     /// graph's current S, which is the entry's frame S at a live check.
     /// The judge reads S only
     /// through `in_s` and the root's in-S summaries (`s_marks`, `kids_s`, moved by the same
-    /// advances); every other S read here is causal-only (`causal` is false at a load) or a
-    /// test-build plant.
+    /// advances); the causal queries read it too (a load's text check asks none: `causal` is
+    /// false). Any other S read is a test-build plant.
     ///
     /// `causal`: true only from the multi-writer admission
     /// surface (`check_decoded_inner`, `apply_inner`; feature `unstable-multi-writer`).
@@ -2430,6 +2430,7 @@ impl Doc {
                         RefQuery::Named,
                         causal,
                         &holds,
+                        in_s,
                     )? {
                         true => Ok(()),
                         false => Err(Refusal::RefNotInPast {
@@ -2498,6 +2499,7 @@ impl Doc {
                                 RefQuery::RuleC,
                                 causal,
                                 &holds,
+                                in_s,
                             ) {
                                 Ok(b) => b,
                                 Err(e) => {
@@ -2630,20 +2632,21 @@ impl Doc {
     /// Whether element `t` is in the causal past of event `seq` of `run` (lamport
     /// `lamport_here`). Cheap cases first: an earlier event of the same agent (its line is causal),
     /// a parent on `t`'s agent at or after it (these two read the update alone: the plan counts what
-    /// they leave), a lamport at or above the op's (never in its past), an element in S (every
+    /// they leave), a lamport at or above the op's (never in its past), an element in `in_s` (every
     /// admitted base holds S), an element this replica holds when the run's past holds the whole
     /// graph, or any element held or in an earlier run when the run was built at the head of all
     /// that (`run_past`, from [`Head`](crate::graph::causal::Head)). Then the update's plan
     /// ([`causal_plan`]): the named-target sweep for a target inside the update, one floored walk
     /// per external set for one outside it. A query the plan doesn't answer (none given, or one the
-    /// update doesn't name) takes the capped walk (`MPCE-E960` past its cap). A target the view
+    /// update doesn't name) takes the walk, capped at the door (`MPCE-E960` past its cap) and exact
+    /// at a load, which asks only about the document's own records. A target the view
     /// can't name is not in the past (`MPCE-E199`), never a cost.
     ///
     /// **An unreadable lamport** (`t` compacted below its prefix's kept changes): `t` is in S, and
     /// it is decided in the past ONLY when the
     /// run's own past holds S. At the door (`door`) that is the per-content-run S check's
-    /// precondition (this runs after the graph's check admitted the update; test builds check it);
-    /// elsewhere (a load's structured rules) it is checked, once per run (`holds`). Else typed
+    /// precondition (this runs after the graph's check admitted the update; test builds check it,
+    /// once per run, `holds`); at a load (the structured rules) `in_s` must hold `t`. Else typed
     /// ([`crate::graph::check::UNREAD_LAMPORT_OUTSIDE_S`]); never a stand-in 0.
     #[allow(clippy::too_many_arguments)]
     fn ref_in_past(
@@ -2661,6 +2664,7 @@ impl Doc {
         query: RefQuery,
         door: bool,
         holds: &std::cell::Cell<Option<bool>>,
+        in_s: &dyn Fn(RawId) -> bool,
     ) -> R<bool> {
         span!(CuRefInPast);
         if t.agent == run.agent.get() {
@@ -2676,13 +2680,23 @@ impl Doc {
             return Ok(false);
         };
         let Some(lt) = lt else {
-            return self.unread_ref_in_past(view, parents, lamport_here, door, holds);
+            // (test-only check removed)
+            if !door {
+                // a load: `t` is in the cut the log starts from, and the S of every record after
+                // a cut holds that cut. A record whose S doesn't is refused, never judged by
+                // the document's final S
+                let known = Some(in_s(t));
+                let at = "a load's causal-past check";
+                self.store.graph.unread_lamport_outside_s(known, at)?;
+                return Ok(true);
+            }
+            return self.unread_ref_in_past(view, parents, lamport_here, holds);
         };
         if lt >= lamport_here {
             count!(CountRefLamport, 1);
             return Ok(false);
         }
-        if self.store.graph.in_stable(t) {
+        if in_s(t) {
             count!(CountRefStable, 1);
             return Ok(true);
         }
@@ -2780,7 +2794,10 @@ impl Doc {
                 name: "rule C's exact walk left the view",
             });
         }
-        let r = Self::walk_to(view, Some(head), parents, t, lt, CAUSAL_WALK_CAP);
+        // the door's walk is capped. A load of the document's own records walks as far as it must:
+        // it asks again what the door answered with no walk when the op was made at the head
+        let cap = if door { CAUSAL_WALK_CAP } else { u64::MAX };
+        let r = Self::walk_to(view, Some(head), parents, t, lt, cap);
         self.refusals.add_walk_pops(view.take_pops());
         // the agent-line jump changes the walk's length, never its answer (test builds: every
         // walk, against the walk without it where that one
@@ -2910,22 +2927,21 @@ impl Doc {
         causal_plan::p_count(group.iter().copied(), &held, &self.store.graph.pset_key)
     }
 
-    /// [`Doc::ref_in_past`] for a target whose lamport can't be read (compacted below its prefix's
-    /// kept changes, so in S): in the past exactly when the run's own past holds S, which is the
-    /// door's precondition (`door`; test builds check it) or checked here once per run (`holds`).
+    /// [`Doc::ref_in_past`] at the door, for a target whose lamport can't be read (compacted below
+    /// its prefix's kept changes, so in S): in the past, since the run's own past holds S. That is
+    /// the door's precondition; test builds check it, once per run (`holds`).
     fn unread_ref_in_past(
         &self,
         view: &crate::graph::causal::View<'_>,
         parents: &[RawId],
         lamport_here: u64,
-        door: bool,
         holds: &std::cell::Cell<Option<bool>>,
     ) -> R<bool> {
         if false {
             return Ok(lamport_here > 0);
         }
         let g = &self.store.graph;
-        let known = if door && !test_build!() {
+        let known = if !test_build!() {
             Some(true)
         } else {
             match holds.get() {
@@ -2939,14 +2955,7 @@ impl Doc {
                 }
             }
         };
-        g.unread_lamport_outside_s(
-            known,
-            if door {
-                "the door's causal-past check"
-            } else {
-                "a load's causal-past check"
-            },
-        )?;
+        g.unread_lamport_outside_s(known, "the door's causal-past check")?;
         Ok(true)
     }
 
@@ -3834,7 +3843,7 @@ impl Doc {
             judged.map_err(|_| fail(j))?;
             lp!(
                 RpTailCheckStruct,
-                self.check_struct(&body.roots, &runs, OpOrigin::Store, false, None)
+                self.check_struct(&body.roots, &runs, OpOrigin::Store, false, None, in_s)
             )
             .map_err(|_| fail(j))?;
             lp!(RpTailIntegrate, self.integrate_quiet(&body.roots, &runs)).map_err(
@@ -4681,6 +4690,7 @@ impl Doc {
                 origin_of(token.admission),
                 true,
                 causal.as_ref(),
+                &|id| self.store.graph.in_stable(id),
             )?;
             // the fresh plan takes this recheck's own steps
             now.charge(&mut token.plan, self.store.graph.charge_m());
@@ -5325,7 +5335,8 @@ impl Doc {
                 &new,
                 origin_of(admission),
                 true,
-                causal.as_ref()
+                causal.as_ref(),
+                &|id| self.store.graph.in_stable(id),
             )?
         );
         steps.charge(&mut plan, self.store.graph.charge_m());
@@ -8251,7 +8262,7 @@ impl Doc {
             g.deferred_units
                 .add(crate::graph::work::units(read, 0, g.charge_m()));
         }
-        let body = match self.sr_compacted(records, &owed, exact)? {
+        let body = match self.sr_compacted(records, &owed)? {
             Some((w, units)) => {
                 g.ckpt_compaction.add(units);
                 w.checkpoint_body_of(&owed, v)?
@@ -8280,10 +8291,9 @@ impl Doc {
         &self,
         records: &dyn RecordSource,
         owed: &SettledDigests,
-        standalone: bool,
     ) -> R<Option<Scratch>> {
         let g = &self.store.graph;
-        let skip = false || (standalone && false);
+        let skip = false;
         if !self.config.single_replica || skip || g.changes <= g.compacted {
             return Ok(None);
         }
@@ -8679,7 +8689,7 @@ impl Doc {
             g.deferred_units
                 .add(crate::graph::work::units(read, 0, g.charge_m()));
         }
-        let (open, text) = match self.sr_compacted(records, &owed, exact)? {
+        let (open, text) = match self.sr_compacted(records, &owed)? {
             Some((w, units)) => {
                 g.ckpt_compaction.add(units);
                 w.stream_open(&owed, v)?

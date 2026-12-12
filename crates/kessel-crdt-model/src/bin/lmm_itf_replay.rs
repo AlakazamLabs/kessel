@@ -1,3 +1,7 @@
+//! Replay ITF traces (`quint run --out-itf`) of {list,mlist,map,reg}.qnt on the
+//! reference models built from the two layers (`kessel_crdt_model::{list, mlist, map}` and
+//! `kessel_crdt_reg`).
+//!
 //! `lmm_itf_replay --model list|mlist|map|reg [MUTANT...] [--gap N] [--digests PATH]
 //!  [--expect-mismatch] <trace.itf.json | dir>...`
 //!

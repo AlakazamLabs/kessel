@@ -1,6 +1,7 @@
 //! The automated Def. 4 checker and the strong-list-spec check (it adjudicates oracle
 //! mismatches). Generic over element IDs `K`, whose `Ord` is the ID order.
 //!
+//! Interpretations, as accepted for the Quint model (`text.qnt`):
 //! - a list state is the element sequence *including tombstones*; the origins are those
 //!   recorded at insertion (the paper's section V-A defines the right origin over the
 //!   tombstone-inclusive list);

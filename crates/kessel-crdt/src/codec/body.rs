@@ -893,19 +893,9 @@ pub(crate) fn read_body(
     // runs
     let nruns = st.count(MIN_RUN_BYTES, event_limit, "events_per_update")?;
     // the runs and their authors grow as they are parsed (the peak bound):
-    // a body that declares many runs and is refused partway holds only what it parsed. A test-only
-    // bug reserves them at the declared count
-    let up_front = false;
-    let mut runs: Vec<EventRun> = if up_front {
-        budget.vec(nruns)?
-    } else {
-        Vec::new()
-    };
-    let mut agents: Vec<AgentId> = if up_front {
-        budget.vec(nruns)?
-    } else {
-        Vec::new()
-    };
+    // a body that declares many runs and is refused partway holds only what it parsed
+    let mut runs: Vec<EventRun> = Vec::new();
+    let mut agents: Vec<AgentId> = Vec::new();
     let mut segments_total: u64 = 0;
     for _ in 0..nruns {
         let run_at = st.offset();
@@ -1055,18 +1045,6 @@ const WALK_ROOTS: usize = 64;
 const EPU: &str = "events_per_update";
 const PPE: &str = "parents_per_event";
 
-// outside test builds: never (a call, so no lint folds the walk's conditions around a constant)
-macro_rules! walk_planted {
-    ($p:ident) => {
-        walk_never()
-    };
-}
-
-/// No plant outside test builds.
-const fn walk_never() -> bool {
-    false
-}
-
 /// The update body in `r` read in
 /// [`read_body`]'s order, with [`read_body`]'s checks and its budget charges (charged, never
 /// allocated), each field compared with `body`'s as it is read, and nothing built. `true` only when
@@ -1087,9 +1065,7 @@ pub(crate) fn walk_update_body(
 fn walk_body(r: &mut Reader<'_>, body: &Body, limits: &Limits, b: &mut Budget) -> Option<()> {
     let mut st = section(r, SEC_STRUCTURE).ok()?;
     let mut ct = section(r, SEC_CONTENT).ok()?;
-    // a test-only bug reserves the runs at the declared count (`read_body`): the full decode only
-    let up_front = false;
-    if up_front || r.rest().first() == Some(&SEC_META) {
+    if r.rest().first() == Some(&SEC_META) {
         return None;
     }
     let ev = u64::from(limits.events_per_update);
@@ -1126,7 +1102,7 @@ fn walk_body(r: &mut Reader<'_>, body: &Body, limits: &Limits, b: &mut Budget) -
         let agent = AgentId::new(st.js_nonzero().ok()?)?;
         let seq = st.js().ok()?;
         let lamport = st.js().ok()?;
-        let lamport_ok = lamport == run.lamport.get() || walk_planted!(VerifySkipsLamport);
+        let lamport_ok = lamport == run.lamport.get();
         if agent != run.agent || seq != run.seq.get() || !lamport_ok {
             return None;
         }
@@ -1289,7 +1265,7 @@ fn walk_content(
         let k = match (tag, piece) {
             (PIECE_TEXT, ContentPiece::Text(w)) => {
                 let s = ct.str_view(spb, "string_bytes_per_op", b).ok()?;
-                if s != w && !walk_planted!(VerifySkipsText) {
+                if s != w {
                     return None;
                 }
                 bytes = bytes.saturating_add(s.len());

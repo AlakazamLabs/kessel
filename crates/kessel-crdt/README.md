@@ -90,6 +90,8 @@ The refusal codes are part of the API.
   cost isn't bounded, so it isn't for updates from parties you don't trust (see Features).
   - concurrent-sibling placement cost grows faster than linearly with the number of writers
     inserting at one position (under investigation); under the unstable multi-writer feature
+  - if you use this feature on an earlier version, upgrade to 0.0.6: a document with a list could
+    refuse to open again (`MPCE-E563`). 0.0.6 opens it.
 - `Limits::agents_per_client_update` and `Limits::nesting_depth` are not enforced.
 - The host's own edits can take a document past `Limits::live_doc_bytes`, which refuses only client
   updates. A cut drops deleted text from that count.

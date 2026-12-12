@@ -11,3 +11,13 @@ lto = false
 inherits = "release"
 lto = "thin"
 codegen-units = 1
+
+[profile.xtask-test]
+inherits = "release"
+debug-assertions = true
+overflow-checks = true
+
+[profile.xtask-r0]
+inherits = "release"
+debug-assertions = false
+overflow-checks = false

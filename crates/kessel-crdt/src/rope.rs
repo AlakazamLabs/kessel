@@ -394,6 +394,10 @@ pub(crate) struct Hidden {
 /// A piece of a run of IDs where it is now: `(first, len, live, start byte, bytes)`.
 pub(crate) type PieceAt = (RawId, u64, bool, u64, u64);
 
+/// A run of the element list ([`RootText::order_runs`]): `(first, len, live)`.
+#[cfg(fuzzing)]
+pub(crate) type OrderRun = (RawId, u64, bool);
+
 /// One batch's walk over a text that doesn't change meanwhile ([`RootText::pieces_keyed_in`]): each
 /// touched leaf and the live bytes before it. A tree map, no hashing.
 #[derive(Default)]
@@ -1625,6 +1629,29 @@ impl RootText {
             for r in leaf.runs.iter() {
                 for k in 0..r.len {
                     out.push((add(r.id, k), r.vis));
+                }
+            }
+        }
+        out
+    }
+
+    /// [`RootText::order`] by runs, for the replica digest (`fuzzing`): each maximal run of one
+    /// agent's consecutive seqs, next to each other in list order and all live or all not, as
+    /// `(first, len, live)`.
+    #[cfg(fuzzing)]
+    pub(crate) fn order_runs(&self) -> Vec<OrderRun> {
+        let mut out: Vec<OrderRun> = Vec::new();
+        for (_, leaf) in self.leaves.iter() {
+            for r in leaf.runs.iter() {
+                match out.last_mut() {
+                    Some((id, len, vis))
+                        if *vis == r.vis
+                            && id.agent == r.id.agent
+                            && id.seq.checked_add(*len) == Some(r.id.seq) =>
+                    {
+                        *len += r.len;
+                    }
+                    _ => out.push((r.id, r.len, r.vis)),
                 }
             }
         }

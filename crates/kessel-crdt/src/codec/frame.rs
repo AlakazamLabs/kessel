@@ -126,16 +126,7 @@ pub(crate) fn walk_update(input: &[u8], body: &Body, limits: &Limits) -> bool {
     if false {
         return false;
     }
-    let blind = false;
-    let mut budget = if blind {
-        let open_ended = Limits {
-            alloc_slack: usize::MAX,
-            ..*limits
-        };
-        Budget::for_input(0, &open_ended)
-    } else {
-        Budget::for_input(input.len(), limits)
-    };
+    let mut budget = Budget::for_input(input.len(), limits);
     let Ok(mut r) = open(input, Kind::Update, limits) else {
         return false;
     };

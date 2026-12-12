@@ -11,7 +11,7 @@
 //! # Families ([`REPLICA`], one list: adding one is one entry)
 //! - **version:** the version and the version vector's bytes.
 //! - **reads, per root in name order:** a text root's text and its elements in list order with
-//!   whether each is live (tombstones included); a list root's listings (`list`, `places`,
+//!   whether each is live (tombstones included), as maximal runs; a list root's listings (`list`, `places`,
 //!   `hidden`, `shadowed`) and per placed key its state, ID, value, left chain, covering undels,
 //!   deletes and the winner of each facet; a map root's entries, nested roots and the winner per
 //!   key; and, apart (`nested reads`), every live nested root's entries.
@@ -200,10 +200,13 @@ fn reads(d: &Doc) -> Vec<Section> {
                 out.push((format!("nested reads {n}"), nested));
             }
             RootKind::Text => {
-                let order = text_root(d, n).map(RootText::order).unwrap_or_default();
+                // by runs: one line per maximal run, never per element
+                let order = text_root(d, n)
+                    .map(RootText::order_runs)
+                    .unwrap_or_default();
                 let mut t = format!("text {:?}\n", d.text(n));
-                for (id, live) in order {
-                    t += &format!("{}.{} {live}\n", id.agent, id.seq);
+                for (id, len, live) in order {
+                    t += &format!("{}.{}+{len} {live}\n", id.agent, id.seq);
                 }
                 out.push((format!("reads {n}"), t));
             }

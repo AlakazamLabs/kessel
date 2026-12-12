@@ -1,4 +1,4 @@
-//! Maps from string keys (the reference model).
+//! Maps from string keys (the reference model). Spec of record: map.qnt.
 //!
 //! - **Per key** (`kessel_crdt_reg::key`): the grow-only set of the key's writes (set a value, set a
 //!   new nested root, delete) and a pure LWW read: the winner is the highest `(lamport, agent)`

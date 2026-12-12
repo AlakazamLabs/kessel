@@ -76,9 +76,6 @@ mod stable_record;
 pub mod structured;
 mod untrusted;
 
-#[cfg(kani)]
-mod kani_proofs;
-
 pub use body::{
     merge_run_max_bytes, Body, ContentPiece, EventRun, LeftOrigin, Merge, ProvPiece, RightOrigin,
     RunMeta, Segment, Side, TextDelete, TextInsert, TextPurge, MAX_CHANGE_META_BYTES,

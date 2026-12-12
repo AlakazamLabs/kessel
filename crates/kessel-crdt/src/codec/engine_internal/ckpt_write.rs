@@ -239,8 +239,7 @@ fn change<S: Sink>(s: &mut S, ch: &CheckpointChange) {
     opt_digest(s, &ch.content_digest);
 }
 
-/// One run's head, as `write_checkpoint` writes it (a test-only bug's site too: the provenance
-/// root one up, `Plant::TextProvUp`).
+/// One run's head, as `write_checkpoint` writes it.
 fn run_head<S: Sink>(s: &mut S, run: &CheckpointRun) {
     id(s, &run.start);
     s.varint(run.len);
@@ -746,22 +745,8 @@ pub fn verify(input: &[u8], limits: &Limits, epoch: Epoch, want: u64) -> Result<
     Ok(())
 }
 
-/// The verify walk's canon: [`crate::codec::checkpoint::canon`], the decoder's own (planted, tests only:
-/// its own older copy of the canon, without the version 3 listed-change rule and the content
-/// bytes rule; the decode-vs-verify agreement row catches it).
+/// The verify walk's canon: [`crate::codec::checkpoint::canon`], the decoder's own.
 fn verify_canon(g: &crate::codec::checkpoint::GraphCanon, text: u64) -> Result<(), DecodeRefusal> {
-    if false {
-        if g.floor_below_agents {
-            return Err(DecodeRefusal::NonCanonical { at: g.floor_at });
-        }
-        if g.floor_nonzero_empty {
-            return Err(DecodeRefusal::NonCanonical { at: g.floor_at });
-        }
-        if g.version == crate::codec::checkpoint::GraphVersion::V3 && g.sr_tiered {
-            return Err(DecodeRefusal::NonCanonical { at: g.prefixes_at });
-        }
-        return Ok(());
-    }
     crate::codec::checkpoint::canon(g, Some(text))
 }
 

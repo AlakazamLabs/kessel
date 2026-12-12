@@ -526,6 +526,9 @@ fn read_prefix(
         if start >= next || recent.last().is_some_and(|(s, _)| s.get() >= start) {
             return Err(DecodeRefusal::NonCanonical { at: rat });
         }
+        // the writer's canon for the lamports a load derives from these pairs:
+        // an agent's lamports rise at least one per seq, so each
+        // pair's lamport is at least its start (the last pair's gives the prefix's top lamport) ...
         if lamport < start {
             return Err(DecodeRefusal::NonCanonical { at: rat });
         }
@@ -856,9 +859,6 @@ pub(crate) fn canon(g: &GraphCanon, plain: Option<u64>) -> Result<(), DecodeRefu
 
 /// [`canon`]'s single-replica form rules (versions 3 and 4).
 fn sr_form_canon(g: &GraphCanon) -> Result<(), DecodeRefusal> {
-    if false {
-        return Ok(());
-    }
     if g.version == GraphVersion::V3 && g.sr_tiered {
         return Err(DecodeRefusal::NonCanonical { at: g.prefixes_at });
     }

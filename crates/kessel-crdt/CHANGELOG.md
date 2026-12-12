@@ -4,6 +4,21 @@ Every 0.0.x may still break the API; each one lists its API and refusal-code cha
 Stores written by 0.0.1 stay readable by every later 0.0.x. Any change to that is listed under
 Breaking, with how to migrate.
 
+## 0.0.6
+
+### Fixed
+
+- **With `unstable-multi-writer`, a document with a list could refuse to open again**
+  (`MPCE-E563`). It happened when two writers changed the list without having seen each other's
+  change: for example, both added a row with the same key, or one moved a row next to a row the
+  other had removed for good. These stores are valid and nothing in them is lost: 0.0.6 opens
+  them, with nothing to migrate. They are not the stores 0.0.5's notes describe under Breaking.
+  Documents with only text and map roots, and documents that don't use the feature, were not
+  affected.
+
+No API, refusal-code or store-format changes. 0.0.5 still refuses the documents above, so upgrade
+every host that opens them.
+
 ## 0.0.5
 
 Purge and cut are now crash-safe: they write a new generation that the host switches in and then

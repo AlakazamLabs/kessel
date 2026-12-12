@@ -83,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "kessel-crdt"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "getrandom",
  "hmac",
