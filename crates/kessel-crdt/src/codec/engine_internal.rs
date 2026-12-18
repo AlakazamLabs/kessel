@@ -17,3 +17,28 @@ pub mod ckpt_write;
 /// kinds `0x02` and `0x03`) stays known and is never reused: no published build wrote it, and a
 /// store carrying its old sections is refused, typed.
 pub const STRUCTURED_ROOTS: u64 = 1 << 5;
+
+/// The least `record_bytes` a document takes at `frame_bytes`: three frames and 4 KiB. A log
+/// record that holds one update of at most `frame_bytes` grows, when its text is erased in the
+/// worst pattern (every second character of one-byte text), to at most 2.5 times the frame plus
+/// the record's own fields, so a record of that kind fits at or above this after any erase.
+pub const fn least_record_bytes(frame_bytes: usize) -> usize {
+    frame_bytes.saturating_mul(3).saturating_add(4096)
+}
+
+/// Whether `entry`, one record as a store hands it over, really is longer than
+/// [`crate::codec::Limits::record_bytes`]: its header gives exactly `entry`'s length and its checksum is
+/// right. `false` for a header that gives another length, for a record that fails its checksum and
+/// for a history archive's record (it has a limit of its own). Read in place, one checksum pass,
+/// nothing allocated; the header is read by the one reader every decode uses.
+pub fn whole_record_over_limit(entry: &[u8], limits: &crate::codec::Limits) -> bool {
+    if entry.len() <= limits.record_bytes {
+        return false;
+    }
+    let room = limits.with_record_bytes(entry.len());
+    let mut r = crate::codec::cursor::Reader::new(entry, 0);
+    let Ok(f) = crate::codec::record::read_frame(entry, &mut r, 0, &room, false) else {
+        return false;
+    };
+    f.body_start.saturating_add(f.len).saturating_add(4) == entry.len()
+}

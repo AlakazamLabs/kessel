@@ -1,6 +1,3 @@
-//! Replay ITF traces of `text.qnt` (from `quint run --out-itf`) on the text
-//! reference model.
-//!
 //! `itf_replay [--rule fuguemax|fugue] [--expect-mismatch] <trace.itf.json | dir>...`
 //!
 //! Each step of a trace is classified by its state diff:

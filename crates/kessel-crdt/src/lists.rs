@@ -83,10 +83,150 @@ pub(crate) enum KSide {
 
 #[derive(Clone, Debug)]
 struct Node {
+    /// The right origin; [`ROOT`], which is no slot's ID: the end.
+    ro: RawId,
+    kids: Kids,
+}
+
+/// A slot's children. Most slots have none, or one on one side.
+#[derive(Clone, Debug, Default)]
+enum Kids {
+    #[default]
+    None,
+    Left(RawId),
+    Right(RawId),
+    Many(Box<Sides>),
+}
+
+/// The children of a slot with more than one, in sibling order on each side.
+#[derive(Clone, Debug, Default)]
+struct Sides {
+    left: Ids,
+    right: Ids,
+}
+
+impl Node {
+    fn new(ro: Option<RawId>) -> Node {
+        Node {
+            ro: ro.unwrap_or(ROOT),
+            kids: Kids::None,
+        }
+    }
+
     /// The right origin (`None`: the end).
-    ro: Option<RawId>,
-    left: Vec<RawId>,
-    right: Vec<RawId>,
+    fn ro(&self) -> Option<RawId> {
+        (self.ro != ROOT).then_some(self.ro)
+    }
+
+    fn left(&self) -> &[RawId] {
+        match &self.kids {
+            Kids::Left(x) => std::slice::from_ref(x),
+            Kids::Many(s) => &s.left,
+            _ => &[],
+        }
+    }
+
+    fn right(&self) -> &[RawId] {
+        match &self.kids {
+            Kids::Right(x) => std::slice::from_ref(x),
+            Kids::Many(s) => &s.right,
+            _ => &[],
+        }
+    }
+
+    /// Child `x` put in at index `at` of its side (the end when past it). The bytes the node's
+    /// heap grew by.
+    fn insert(&mut self, side: KSide, at: usize, x: RawId) -> u64 {
+        let before = self.heap();
+        let mut s = match std::mem::take(&mut self.kids) {
+            Kids::None => {
+                self.kids = match side {
+                    KSide::Left => Kids::Left(x),
+                    KSide::Right => Kids::Right(x),
+                };
+                return 0;
+            }
+            Kids::Left(y) => Box::new(Sides {
+                left: Ids::One(y),
+                right: Ids::None,
+            }),
+            Kids::Right(y) => Box::new(Sides {
+                left: Ids::None,
+                right: Ids::One(y),
+            }),
+            Kids::Many(s) => s,
+        };
+        match side {
+            KSide::Left => s.left.insert(at, x),
+            KSide::Right => s.right.insert(at, x),
+        };
+        self.kids = Kids::Many(s);
+        self.heap().saturating_sub(before)
+    }
+
+    /// The heap held.
+    fn heap(&self) -> u64 {
+        match &self.kids {
+            Kids::Many(s) => std::mem::size_of::<Sides>() as u64 + s.left.heap() + s.right.heap(),
+            _ => 0,
+        }
+    }
+}
+
+/// A short list of IDs in order: none or one held in place, more in a vector. Most slots have at
+/// most one child on a side, and most keys one element.
+#[derive(Clone, Default)]
+enum Ids {
+    #[default]
+    None,
+    One(RawId),
+    Many(Vec<RawId>),
+}
+
+impl Ids {
+    /// `x` put in at index `at` (the end when past it). The bytes the list's heap grew by.
+    fn insert(&mut self, at: usize, x: RawId) -> u64 {
+        match self {
+            Ids::None => {
+                *self = Ids::One(x);
+                0
+            }
+            Ids::One(y) => {
+                *self = Ids::Many(if at == 0 { vec![x, *y] } else { vec![*y, x] });
+                self.heap()
+            }
+            Ids::Many(v) => {
+                let cap = v.capacity();
+                v.insert(at.min(v.len()), x);
+                ((v.capacity() - cap) * std::mem::size_of::<RawId>()) as u64
+            }
+        }
+    }
+
+    /// The heap held.
+    fn heap(&self) -> u64 {
+        match self {
+            Ids::Many(v) => (v.capacity() * std::mem::size_of::<RawId>()) as u64,
+            _ => 0,
+        }
+    }
+}
+
+impl std::ops::Deref for Ids {
+    type Target = [RawId];
+    fn deref(&self) -> &[RawId] {
+        match self {
+            Ids::None => &[],
+            Ids::One(x) => std::slice::from_ref(x),
+            Ids::Many(v) => v,
+        }
+    }
+}
+
+impl std::fmt::Debug for Ids {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
 }
 
 /// A list placement's budget for one update (as the text layer's `RootText::walk` and
@@ -134,14 +274,7 @@ pub(crate) struct Slots {
 impl Default for Slots {
     fn default() -> Self {
         let mut nodes = ChunkMap::new();
-        nodes.insert(
-            ROOT,
-            Node {
-                ro: None,
-                left: Vec::new(),
-                right: Vec::new(),
-            },
-        );
+        nodes.insert(ROOT, Node::new(None));
         Slots {
             nodes,
             child_bytes: 0,
@@ -186,7 +319,7 @@ impl Slots {
         let has_right = self
             .nodes
             .get(&left.unwrap_or(ROOT))
-            .is_some_and(|n| !n.right.is_empty());
+            .is_some_and(|n| !n.right().is_empty());
         if has_right {
             // Thm 1's proof: the right origin is then a descendant of left, so an element
             right.ok_or(bug("a left child of the end (Thm 1)"))?;
@@ -214,7 +347,7 @@ impl Slots {
             KSide::Left => id < s,
             KSide::Right if self.plain_fugue => id < s,
             KSide::Right => {
-                let so = self.nodes.get(&s).ok_or(bug("a sibling"))?.ro;
+                let so = self.nodes.get(&s).ok_or(bug("a sibling"))?.ro();
                 match self.cmp_ro(right, so)? {
                     std::cmp::Ordering::Greater => true,
                     std::cmp::Ordering::Equal => id < s,
@@ -286,9 +419,9 @@ impl Slots {
             span!(StructNodesGet);
             let n = self.nodes.get(&parent).ok_or(bug("a slot's parent"))?;
             let sibs = if side == KSide::Left {
-                &n.left
+                n.left()
             } else {
-                &n.right
+                n.right()
             };
             // the search's charge: its bound over the siblings (a function of the tree), up front
             if !false {
@@ -322,26 +455,8 @@ impl Slots {
             span!(StructNodesPut);
             let n = phase!(StructNodesGetMut, self.nodes.get_mut(&parent))
                 .ok_or(bug("a slot's parent"))?;
-            let kids = if side == KSide::Left {
-                &mut n.left
-            } else {
-                &mut n.right
-            };
-            let cap = kids.capacity();
-            kids.insert(at, id);
-            let grew = (kids.capacity() - cap) * std::mem::size_of::<RawId>();
-            self.child_bytes += grew as u64;
-            phase!(
-                StructNodesInsert,
-                self.nodes.insert(
-                    id,
-                    Node {
-                        ro: right,
-                        left: Vec::new(),
-                        right: Vec::new()
-                    }
-                )
-            );
+            self.child_bytes += n.insert(side, at, id);
+            phase!(StructNodesInsert, self.nodes.insert(id, Node::new(right)));
         }
         span!(StructSeqInsert);
         self.seq
@@ -356,13 +471,7 @@ impl Slots {
 
     /// The child vectors' bytes, counted whole (a load).
     pub(crate) fn recount_children(&mut self) {
-        self.child_bytes = self
-            .nodes
-            .iter()
-            .map(|(_, n)| {
-                ((n.left.capacity() + n.right.capacity()) * std::mem::size_of::<RawId>()) as u64
-            })
-            .sum();
+        self.child_bytes = self.nodes.iter().map(|(_, n)| n.heap()).sum();
     }
 
     /// The visible index of a shown slot.
@@ -424,15 +533,83 @@ impl ElemMap {
     }
 }
 
+/// A write: its lamport and its ID. Its stamp is the lamport and the ID's agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Write {
+    lam: u64,
+    id: RawId,
+}
+
+impl Write {
+    fn of((st, id): (Stamp, RawId)) -> Write {
+        debug_assert_eq!(st.1, id.agent, "a write's stamp names its agent");
+        Write { lam: st.0, id }
+    }
+
+    fn stamp(self) -> Stamp {
+        (self.lam, self.id.agent)
+    }
+
+    fn get(self) -> (Stamp, RawId) {
+        (self.stamp(), self.id)
+    }
+
+    /// A later write than the insert, boxed: most rows hold none (`None`: `w` is the insert).
+    fn later(w: (Stamp, RawId), ins: (Stamp, RawId)) -> Option<Box<Write>> {
+        (w != ins).then(|| Box::new(Write::of(w)))
+    }
+}
+
 /// One list element: its key, its winning registers and its existence ops.
 #[derive(Clone, Debug)]
 pub(crate) struct Elem {
     pub(crate) key: Key,
-    ins: (Stamp, RawId),
-    /// The winning position write (insert or move): its stamp and slot (= its ID).
-    pos: (Stamp, RawId),
-    /// The winning value write: its stamp, ID and value.
-    val: (Stamp, RawId, Value),
+    ins: Write,
+    /// The winning move: its slot is its ID (`None`: the insert holds the position).
+    pos: Option<Box<Write>>,
+    /// The winning set (`None`: the insert holds the value).
+    val: Option<Box<Write>>,
+    value: Value,
+    /// Its deletes, undels, drops and restoring writes.
+    hist: Hist,
+}
+
+/// An element's existence ops and restoring writes. Most elements have none, most deleted ones
+/// exactly one delete, held in the element itself, most dropped ones that and one drop, and an
+/// undone delete leaves the delete and its undel: two small boxes. Anything else is the general
+/// form. A history only grows, so its form is a function of what it holds ([`Full::small`]).
+#[derive(Clone, Debug)]
+enum Hist {
+    /// Nothing: the element is live, its insert the holder.
+    None,
+    /// One delete no undel carries, and nothing else: the element is hidden.
+    Del(Write),
+    /// One delete no undel carries and one drop, and nothing else.
+    Dropped(Box<Dropped>),
+    /// One delete and one undel carrying exactly it, and nothing else but the undel's own
+    /// `restores_write`: the element is live, the undel the holder.
+    Undone(Box<Undone>),
+    /// Anything else.
+    Many(Box<Full>),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Dropped {
+    del: Write,
+    drop: Write,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Undone {
+    del: Write,
+    undel: Write,
+    /// The write the undel restores ([`ROOT`], which is no write's ID: none named).
+    restored: RawId,
+}
+
+/// A history in its general form.
+#[derive(Clone, Debug, Default)]
+struct Full {
     dels: BTreeMap<RawId, (Stamp, bool)>,
     /// Undels: stamp, and the deletes of this element it covers (carried in its content,
     /// sorted). Covering reads this set, never the causal past.
@@ -441,12 +618,12 @@ pub(crate) struct Elem {
     drops: BTreeMap<RawId, Stamp>,
     /// The writes of this element that carry `restores_write`.
     restores: BTreeMap<RawId, RawId>,
-    ex: Option<Box<ExCache>>,
+    ex: ExCache,
 }
 
 /// What existence reads, kept as the element's existence ops arrive (the maps only grow, and a
 /// delete's covered flag only turns on, so each is kept exactly). Every field is a function of
-/// `dels`, `undels` and `drops`; `Elem::cache_by_scan` recomputes it (tests).
+/// `dels`, `undels` and `drops`; `Full::ex_by_scan` recomputes it (tests).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct ExCache {
     /// The highest drop.
@@ -460,11 +637,98 @@ struct ExCache {
     cover_ids: u64,
 }
 
-impl ExCache {
-    /// The heap the cache holds: its box and its set of uncovered deletes, at the most its tree can
-    /// hold ([`uncovered_set_bytes`]).
+impl Hist {
+    /// The one form of a history.
+    fn of(
+        dels: BTreeMap<RawId, (Stamp, bool)>,
+        undels: BTreeMap<RawId, (Stamp, Box<[RawId]>)>,
+        drops: BTreeMap<RawId, Stamp>,
+        restores: BTreeMap<RawId, RawId>,
+    ) -> Hist {
+        let mut f = Full {
+            dels,
+            undels,
+            drops,
+            restores,
+            ex: ExCache::default(),
+        };
+        f.small().unwrap_or_else(|| {
+            f.ex = f.ex_by_scan();
+            Hist::Many(Box::new(f))
+        })
+    }
+}
+
+impl Full {
+    /// This history's small form, if it has one. O(1).
+    fn small(&self) -> Option<Hist> {
+        if self.dels.len().max(self.undels.len()) > 1
+            || self.drops.len().max(self.restores.len()) > 1
+        {
+            return None;
+        }
+        let del = self
+            .dels
+            .first_key_value()
+            .map(|(i, (st, c))| (Write::of((*st, *i)), *c));
+        let drop = self
+            .drops
+            .first_key_value()
+            .map(|(i, st)| Write::of((*st, *i)));
+        let restored = self.restores.first_key_value();
+        match (del, self.undels.first_key_value(), drop, restored) {
+            (None, None, None, None) => Some(Hist::None),
+            (Some((d, false)), None, None, None) => Some(Hist::Del(d)),
+            (Some((del, false)), None, Some(drop), None) => {
+                Some(Hist::Dropped(Box::new(Dropped { del, drop })))
+            }
+            (Some((del, true)), Some((u, (st, c))), None, r)
+                if **c == [del.id] && r.is_none_or(|(w, _)| w == u) =>
+            {
+                Some(Hist::Undone(Box::new(Undone {
+                    del,
+                    undel: Write::of((*st, *u)),
+                    restored: r.map_or(ROOT, |(_, x)| *x),
+                })))
+            }
+            _ => None,
+        }
+    }
+
+    /// The heap it holds: its box, its maps (`ElemMap::meter`, each at its most) and the cache's
+    /// set of uncovered deletes ([`uncovered_set_bytes`]); the carried sets counted apart.
     fn heap(&self) -> u64 {
-        std::mem::size_of::<ExCache>() as u64 + uncovered_set_bytes(self.uncovered.len())
+        std::mem::size_of::<Full>() as u64
+            + uncovered_set_bytes(self.ex.uncovered.len())
+            + ElemMap::Dels.meter(self.dels.len())
+            + ElemMap::Undels.meter(self.undels.len())
+            + ElemMap::Drops.meter(self.drops.len())
+            + ElemMap::Restores.meter(self.restores.len())
+    }
+
+    /// The existence cache built from the maps: a checkpoint's import, once per element, O(its
+    /// history); and the tests' recount.
+    fn ex_by_scan(&self) -> ExCache {
+        let undel = |nonempty: bool| {
+            max_by_stamp(
+                self.undels
+                    .iter()
+                    .filter(|(_, (_, c))| !nonempty || !c.is_empty())
+                    .map(|(i, (st, _))| (*i, *st)),
+            )
+        };
+        ExCache {
+            max_drop: max_by_stamp(self.drops.iter().map(|(i, s)| (*i, *s))),
+            max_undel: undel(false),
+            max_cov_undel: undel(true),
+            uncovered: self
+                .dels
+                .iter()
+                .filter(|(_, (_, c))| !*c)
+                .map(|(i, (st, _))| (*st, *i))
+                .collect(),
+            cover_ids: self.undels.values().map(|(_, c)| c.len() as u64).sum(),
+        }
     }
 }
 
@@ -475,68 +739,156 @@ pub(crate) enum ExRule {
     Correct,
 }
 
-fn max_by_stamp<'a>(it: impl Iterator<Item = (&'a RawId, &'a Stamp)>) -> Option<(Stamp, RawId)> {
-    it.map(|(id, st)| (*st, *id)).max()
+fn max_by_stamp(it: impl Iterator<Item = (RawId, Stamp)>) -> Option<(Stamp, RawId)> {
+    it.map(|(id, st)| (st, id)).max()
 }
 
 impl Elem {
+    /// The insert: its stamp and ID.
+    fn ins(&self) -> (Stamp, RawId) {
+        self.ins.get()
+    }
+
+    /// The winning position write (insert or move): its stamp and slot (= its ID).
+    fn pos(&self) -> (Stamp, RawId) {
+        self.pos.as_deref().unwrap_or(&self.ins).get()
+    }
+
+    /// The winning value write: its stamp and ID.
+    fn val(&self) -> (Stamp, RawId) {
+        self.val.as_deref().unwrap_or(&self.ins).get()
+    }
+
+    /// The general form of the history (`None`: it is in a small one).
+    fn full(&self) -> Option<&Full> {
+        match &self.hist {
+            Hist::Many(f) => Some(f),
+            _ => None,
+        }
+    }
+
+    /// The history in its general form, a small one moved into it.
+    fn full_mut(&mut self) -> R<&mut Full> {
+        if !matches!(self.hist, Hist::Many(_)) {
+            let mut f = Box::<Full>::default();
+            f.dels = self.dels().map(|(i, s, c)| (i, (s, c))).collect();
+            f.undels = self.undels().map(|(i, s, c)| (i, (s, c.into()))).collect();
+            f.drops = self.drops().collect();
+            f.restores = self.restores().collect();
+            f.ex = f.ex_by_scan();
+            self.hist = Hist::Many(f);
+        }
+        match &mut self.hist {
+            Hist::Many(f) => Ok(f),
+            _ => Err(bug("a row's history")),
+        }
+    }
+
+    /// The deletes, ascending by ID: each with its stamp and whether an undel covers it.
+    fn dels(&self) -> impl Iterator<Item = (RawId, Stamp, bool)> + '_ {
+        let one = match &self.hist {
+            Hist::Del(d) => Some((d, false)),
+            Hist::Dropped(x) => Some((&x.del, false)),
+            Hist::Undone(x) => Some((&x.del, true)),
+            Hist::None | Hist::Many(_) => None,
+        };
+        let many = self.full().into_iter().flat_map(|f| f.dels.iter());
+        one.into_iter()
+            .map(|(d, c)| (d.id, d.stamp(), c))
+            .chain(many.map(|(i, (s, c))| (*i, *s, *c)))
+    }
+
+    /// The undone delete and its undel, held small.
+    fn undone(&self) -> Option<&Undone> {
+        match &self.hist {
+            Hist::Undone(x) => Some(x),
+            _ => None,
+        }
+    }
+
+    /// The undels, ascending by ID: each with its stamp and carried set.
+    fn undels(&self) -> impl Iterator<Item = (RawId, Stamp, &[RawId])> + '_ {
+        let one = self
+            .undone()
+            .map(|x| (x.undel.id, x.undel.stamp(), std::slice::from_ref(&x.del.id)));
+        let many = self.full().into_iter().flat_map(|f| f.undels.iter());
+        one.into_iter()
+            .chain(many.map(|(i, (s, c))| (*i, *s, &c[..])))
+    }
+
+    /// The drops, ascending by ID.
+    fn drops(&self) -> impl Iterator<Item = (RawId, Stamp)> + '_ {
+        let one = match &self.hist {
+            Hist::Dropped(x) => Some((x.drop.id, x.drop.stamp())),
+            _ => None,
+        };
+        let many = self.full().into_iter().flat_map(|f| f.drops.iter());
+        one.into_iter().chain(many.map(|(i, s)| (*i, *s)))
+    }
+
+    /// The restoring writes, ascending by ID: each with the write it restores.
+    fn restores(&self) -> impl Iterator<Item = (RawId, RawId)> + '_ {
+        let one = self.undone().filter(|x| x.restored != ROOT);
+        let many = self.full().into_iter().flat_map(|f| f.restores.iter());
+        one.map(|x| (x.undel.id, x.restored))
+            .into_iter()
+            .chain(many.map(|(w, r)| (*w, *r)))
+    }
+
+    /// The write that `w` restores, if it names one.
+    fn restored_by(&self, w: RawId) -> Option<RawId> {
+        match &self.hist {
+            Hist::Many(f) => f.restores.get(&w).copied(),
+            _ => self.restores().find(|(x, _)| *x == w).map(|(_, r)| r),
+        }
+    }
+
+    /// Whether `d` is a delete of this element.
+    fn has_delete(&self, d: RawId) -> bool {
+        match &self.hist {
+            Hist::Many(f) => f.dels.contains_key(&d),
+            _ => self.dels().any(|(x, _, _)| x == d),
+        }
+    }
+
+    /// The history's one delete, if undel set `cover` carries exactly it: its small form stays.
+    fn undoes(&self, cover: &[RawId]) -> Option<Write> {
+        match self.hist {
+            Hist::Del(d) if *cover == [d.id] => Some(d),
+            _ => None,
+        }
+    }
+
     /// The heap this element holds outside the tree's node: its key's and value's bytes, its
-    /// existence maps and the undels' carried sets (the sender pays). The meter's share,
+    /// boxed history and the undels' carried sets (the sender pays). The meter's share,
     /// kept by difference on every op, so `ListRoot::heap_bytes` stays O(1).
     fn own_heap(&self) -> u64 {
         // (the carried sets' IDs from the cache: no undel walked)
         bench_count!(ListOwnHeap, 0u64);
-        let value = if let Value::Str(s) = &self.val.2 {
+        self.heap_with(|f| f.ex.cover_ids)
+    }
+
+    /// [`Elem::own_heap`], the carried sets' IDs counted by `covers`.
+    fn heap_with(&self, covers: impl Fn(&Full) -> u64) -> u64 {
+        let value = if let Value::Str(s) = &self.value {
             s.capacity() as u64
         } else {
             0
         };
-        let (covers, cache) = self.ex.as_ref().map_or((0, 0), |c| {
-            (c.cover_ids * std::mem::size_of::<RawId>() as u64, c.heap())
-        });
-        self.key.as_str().len() as u64 + value + covers + cache + self.maps_heap()
-    }
-
-    /// The meter's bytes for the element's four maps (`ElemMap::meter`, each at its most).
-    fn maps_heap(&self) -> u64 {
-        ElemMap::Dels.meter(self.dels.len())
-            + ElemMap::Undels.meter(self.undels.len())
-            + ElemMap::Drops.meter(self.drops.len())
-            + ElemMap::Restores.meter(self.restores.len())
-    }
-
-    /// The existence cache built from the maps (`None` with none of the three): a checkpoint's
-    /// import, once per element, O(its history); and the tests' recount.
-    fn cache_by_scan(&self) -> Option<Box<ExCache>> {
-        if self.dels.is_empty() && self.undels.is_empty() && self.drops.is_empty() {
-            return None;
-        }
-        let undel = |nonempty: bool| {
-            max_by_stamp(
-                self.undels
-                    .iter()
-                    .filter(|(_, (_, c))| !nonempty || !c.is_empty())
-                    .map(|(i, (st, _))| (i, st)),
-            )
+        let hist = match &self.hist {
+            Hist::None | Hist::Del(_) => 0,
+            Hist::Dropped(_) => std::mem::size_of::<Dropped>() as u64,
+            Hist::Undone(_) => std::mem::size_of::<Undone>() as u64,
+            Hist::Many(f) => covers(f) * std::mem::size_of::<RawId>() as u64 + f.heap(),
         };
-        Some(Box::new(ExCache {
-            max_drop: max_by_stamp(self.drops.iter()),
-            max_undel: undel(false),
-            max_cov_undel: undel(true),
-            uncovered: self
-                .dels
-                .iter()
-                .filter(|(_, (_, c))| !*c)
-                .map(|(i, (st, _))| (*st, *i))
-                .collect(),
-            cover_ids: self.undels.values().map(|(_, c)| c.len() as u64).sum(),
-        }))
+        let later = u64::from(self.pos.is_some()) + u64::from(self.val.is_some());
+        self.key.as_str().len() as u64 + value + later * std::mem::size_of::<Write>() as u64 + hist
     }
 
     /// Its position slot if it is placed there: `top` (its key's shown element) and not dropped.
     /// Dropped is `existence`'s first case under every rule (a drop held), read in O(1).
     fn placed_slot_if(&self, top: bool) -> Option<RawId> {
-        (top && self.drops.is_empty()).then_some(self.pos.1)
+        (top && self.drops().next().is_none()).then_some(self.pos().1)
     }
 
     /// Existence and its holder (`kessel_crdt_reg::read`), from the existence cache: O(1)
@@ -545,9 +897,14 @@ impl Elem {
         let ExRule::Correct = rule;
         // (the cache: no history entry walked)
         bench_count!(ListExistence, 0u64);
-        let Some(c) = &self.ex else {
-            return (Existence::Live, self.ins.1);
+        let f = match &self.hist {
+            Hist::None => return (Existence::Live, self.ins.id),
+            Hist::Del(d) => return (Existence::Hidden, d.id),
+            Hist::Dropped(x) => return (Existence::Dropped, x.drop.id),
+            Hist::Undone(x) => return (Existence::Live, x.undel.id),
+            Hist::Many(f) => f,
         };
+        let c = &f.ex;
         if let Some((_, d)) = c.max_drop {
             return (Existence::Dropped, d);
         }
@@ -557,24 +914,24 @@ impl Elem {
         }
         // live: the highest undel covering at least one delete (every delete is covered);
         // with no deletes, the highest undel; else the insert
-        let h = if self.dels.is_empty() {
+        let h = if f.dels.is_empty() {
             c.max_undel
         } else {
             c.max_cov_undel
         };
-        (Existence::Live, h.map_or(self.ins.1, |x| x.1))
+        (Existence::Live, h.map_or(self.ins.id, |x| x.1))
     }
 
     fn holder(&self, facet: Facet, rule: ExRule) -> RawId {
         match facet {
-            Facet::Value => self.val.1,
-            Facet::Position => self.pos.1,
+            Facet::Value => self.val().1,
+            Facet::Position => self.pos().1,
             Facet::Existence => self.existence(rule).1,
         }
     }
 
     pub(crate) fn value(&self) -> &Value {
-        &self.val.2
+        &self.value
     }
 }
 
@@ -643,13 +1000,18 @@ pub(crate) fn hb_of(g: &Graph) -> impl Fn(RawId, RawId) -> bool + '_ {
 // ---------------------------------------------------------------------------------------
 // a list root
 
+/// Whether element `x`'s insert is below `ins`, by stamp and then ID.
+fn below(elems: &ChunkMap<RawId, Elem>, x: RawId, ins: (Stamp, RawId)) -> bool {
+    elems.get(&x).is_some_and(|e| e.ins() < ins)
+}
+
 /// One movable-list root's state.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ListRoot {
     pub(crate) slots: Slots,
     elems: ChunkMap<RawId, Elem>,
     /// Key → its elements, by insert stamp ascending (the shown one is the last).
-    by_key: KMap<Key, Vec<(Stamp, RawId)>>,
+    by_key: KMap<Key, Ids>,
     /// The elements' own heap ([`Elem::own_heap`]) and the key index's vectors, by difference.
     extra_bytes: u64,
     pub(crate) rule: ExRule,
@@ -662,7 +1024,7 @@ impl ListRoot {
 
     /// Whether `d` is a delete of element `e`.
     pub(crate) fn has_delete(&self, e: RawId, d: RawId) -> bool {
-        self.elems.get(&e).is_some_and(|x| x.dels.contains_key(&d))
+        self.elems.get(&e).is_some_and(|x| x.has_delete(d))
     }
 
     pub(crate) fn has_elem(&self, e: RawId) -> bool {
@@ -681,7 +1043,7 @@ impl ListRoot {
     pub(crate) fn resolve(&self, key: &Key) -> Option<RawId> {
         phase!(
             StructResolve,
-            self.by_key.get(key).and_then(|v| v.last()).map(|x| x.1)
+            self.by_key.get(key).and_then(|v| v.last()).copied()
         )
     }
 
@@ -693,16 +1055,13 @@ impl ListRoot {
 
     /// The elements of a key (their insert IDs).
     pub(crate) fn elems_of_key(&self, key: &Key) -> Vec<RawId> {
-        self.by_key
-            .get(key)
-            .map(|v| v.iter().map(|x| x.1).collect())
-            .unwrap_or_default()
+        self.by_key.get(key).map(|v| v.to_vec()).unwrap_or_default()
     }
 
     pub(crate) fn drops_of(&self, e: RawId) -> Vec<RawId> {
         self.elems
             .get(&e)
-            .map(|x| x.drops.keys().copied().collect())
+            .map(|x| x.drops().map(|(d, _)| d).collect())
             .unwrap_or_default()
     }
 
@@ -716,7 +1075,7 @@ impl ListRoot {
 
     /// [`ListRoot::shown_slot`] with `top` (whether `e` is its key's shown element) known.
     fn shown_slot_if_top(&self, e: &Elem, top: bool) -> Option<RawId> {
-        (top && e.existence(self.rule).0 == Existence::Live).then_some(e.pos.1)
+        (top && e.existence(self.rule).0 == Existence::Live).then_some(e.pos().1)
     }
 
     /// Whether `e` is its key's shown element: the highest insert of the key by
@@ -726,7 +1085,7 @@ impl ListRoot {
         self.by_key
             .get(&e.key)
             .and_then(|v| v.last())
-            .is_some_and(|x| x.1 == e.ins.1)
+            .is_some_and(|x| *x == e.ins.id)
     }
 
     /// The shadowed elements (a concurrently duplicated key's lower inserts), by key.
@@ -734,7 +1093,7 @@ impl ListRoot {
         let mut out = Vec::new();
         for (k, v) in self.by_key.iter() {
             for x in v.iter().rev().skip(1) {
-                out.push((k.clone(), x.1));
+                out.push((k.clone(), *x));
             }
         }
         out
@@ -782,7 +1141,7 @@ impl ListRoot {
         if el.existence(self.rule).0 == Existence::Dropped {
             return out;
         }
-        let mut s = el.pos.1;
+        let mut s = el.pos().1;
         while out.len() < LEFT_CHAIN_CAP {
             let Some(Some((p, pe))) = self.slots.seq.prev_placed(s) else {
                 break;
@@ -833,7 +1192,7 @@ impl ListRoot {
         if !self.is_top(el) {
             return None;
         }
-        (el.pos.1 == s && el.existence(self.rule).0 != Existence::Dropped).then_some(el)
+        (el.pos().1 == s && el.existence(self.rule).0 != Existence::Dropped).then_some(el)
     }
 
     pub(crate) fn state(&self, key: &Key) -> ElemState {
@@ -855,13 +1214,13 @@ impl ListRoot {
     pub(crate) fn winner_resolved(&self, e: RawId, facet: Facet) -> Option<RawId> {
         let el = self.elems.get(&e)?;
         let w = el.holder(facet, self.rule);
-        Some(el.restores.get(&w).copied().unwrap_or(w))
+        Some(el.restored_by(w).unwrap_or(w))
     }
 
     pub(crate) fn deletes_of(&self, e: RawId) -> Vec<RawId> {
         self.elems
             .get(&e)
-            .map(|x| x.dels.keys().copied().collect())
+            .map(|x| x.dels().map(|(d, _, _)| d).collect())
             .unwrap_or_default()
     }
 
@@ -869,10 +1228,9 @@ impl ListRoot {
         self.elems
             .get(&e)
             .map(|x| {
-                x.dels
-                    .iter()
-                    .filter(|(_, (_, c))| !*c)
-                    .map(|(d, _)| *d)
+                x.dels()
+                    .filter(|(_, _, c)| !*c)
+                    .map(|(d, _, _)| d)
                     .collect()
             })
             .unwrap_or_default()
@@ -883,7 +1241,7 @@ impl ListRoot {
     pub(crate) fn undel_sets(&self, e: RawId) -> Vec<(RawId, &[RawId])> {
         self.elems
             .get(&e)
-            .map(|x| x.undels.iter().map(|(u, (_, c))| (*u, &c[..])).collect())
+            .map(|x| x.undels().map(|(u, _, c)| (u, c)).collect())
             .unwrap_or_default()
     }
 
@@ -891,10 +1249,9 @@ impl ListRoot {
         self.elems
             .get(&e)
             .map(|x| {
-                x.undels
-                    .iter()
-                    .filter(|(_, (_, c))| !c.is_empty())
-                    .map(|(u, _)| *u)
+                x.undels()
+                    .filter(|(_, _, c)| !c.is_empty())
+                    .map(|(u, _, _)| u)
                     .collect()
             })
             .unwrap_or_default()
@@ -926,7 +1283,7 @@ impl ListRoot {
         span!(StructVis);
         let el = self.elems.get(&e)?;
         let i = self.index_of(e)?;
-        Some((i, el.val.2.clone()))
+        Some((i, el.value.clone()))
     }
 
     /// Re-show `e`'s slots after its registers changed: its old shown slot off, its new on.
@@ -974,7 +1331,7 @@ impl ListRoot {
             )
         };
         let own_before = before.map_or(0, Elem::own_heap);
-        let value_before = before.map(|e| e.val.2.clone());
+        let value_before = before.map(|e| e.value.clone());
         let ex_before = before.map(|e| e.existence(self.rule).0);
         let holder_before = before.map(|e| e.holder(facet_of(kind), self.rule));
         // whether the element is its key's shown one: only an insert changes the key map, so for
@@ -1004,7 +1361,7 @@ impl ListRoot {
         let prev_top = match op {
             LOp::Insert { key, .. } => self
                 .resolve(key)
-                .filter(|t| self.elems.get(t).is_some_and(|x| x.ins < (st, id))),
+                .filter(|t| self.elems.get(t).is_some_and(|x| x.ins() < (st, id))),
             _ => None,
         };
         let prev_shown = prev_top
@@ -1033,22 +1390,16 @@ impl ListRoot {
                     id,
                     Elem {
                         key: key.clone(),
-                        ins: (st, id),
-                        pos: (st, id),
-                        val: (st, id, value.clone()),
-                        dels: BTreeMap::new(),
-                        undels: BTreeMap::new(),
-                        drops: BTreeMap::new(),
-                        restores: BTreeMap::new(),
-                        ex: None,
+                        ins: Write::of((st, id)),
+                        pos: None,
+                        val: None,
+                        value: value.clone(),
+                        hist: Hist::None,
                     },
                 );
-                let v = self.by_key.entry_or_insert_with(key, Vec::new);
-                let at = v.partition_point(|x| *x < (st, id));
-                let cap = v.capacity();
-                v.insert(at, (st, id));
-                let grew = (v.capacity() - cap) * std::mem::size_of::<(Stamp, RawId)>();
-                self.extra_bytes += grew as u64;
+                let v = self.by_key.entry_or_insert_with(key, Ids::default);
+                let at = v.partition_point(|x| below(&self.elems, *x, (st, id)));
+                self.extra_bytes += v.insert(at, id);
             }
             LOp::Move {
                 left, right, side, ..
@@ -1058,15 +1409,16 @@ impl ListRoot {
                     self.slots.integrate(id, elem, *left, *right, *side, walk)
                 )?;
                 let el = self.elems.get_mut(&elem).ok_or(bug("elem"))?;
-                let wins = (st, id) > el.pos;
+                let wins = (st, id) > el.pos();
                 if wins {
-                    el.pos = (st, id);
+                    el.pos = Write::later((st, id), el.ins());
                 }
             }
             LOp::Set { value, .. } => {
                 let el = self.elems.get_mut(&elem).ok_or(bug("elem"))?;
-                if (st, id) > (el.val.0, el.val.1) {
-                    el.val = (st, id, value.clone());
+                if (st, id) > el.val() {
+                    el.val = Write::later((st, id), el.ins());
+                    el.value = value.clone();
                 }
             }
             LOp::Delete { .. } => {
@@ -1076,18 +1428,45 @@ impl ListRoot {
                 // check, `an_undel_naming_an_unheld_delete_is_refused`), and a checkpoint's import
                 // one naming no delete it holds; so it arrives uncovered, no undel walked
                 bench_count!(ListDeleteCovered, 0u64);
-                let c = el.ex.get_or_insert_with(Box::default);
-                c.uncovered.insert((st, id));
-                el.dels.insert(id, (st, false));
+                if let Hist::None = el.hist {
+                    el.hist = Hist::Del(Write::of((st, id)));
+                } else {
+                    let f = el.full_mut()?;
+                    f.ex.uncovered.insert((st, id));
+                    f.dels.insert(id, (st, false));
+                    // (a drop that came before the one delete: the same small form)
+                    if let Some(h) = f.small() {
+                        el.hist = h;
+                    }
+                }
+            }
+            LOp::Undel { cover, .. }
+                if self
+                    .elems
+                    .get(&elem)
+                    .is_some_and(|el| el.undoes(cover).is_some()) =>
+            {
+                let el = self.elems.get_mut(&elem).ok_or(bug("elem"))?;
+                let del = el.undoes(cover).ok_or(bug("a row's one delete"))?;
+                el.hist = Hist::Undone(Box::new(Undone {
+                    del,
+                    undel: Write::of((st, id)),
+                    restored: ROOT,
+                }));
             }
             LOp::Undel { cover, .. } => {
                 let el = self.elems.get_mut(&elem).ok_or(bug("elem"))?;
-                let c = el.ex.get_or_insert_with(Box::default);
+                let Full {
+                    dels,
+                    undels,
+                    ex: c,
+                    ..
+                } = el.full_mut()?;
                 let miss = false;
                 // (every carried ID is a held delete: the door's carried-set check) each covered
                 // delete leaves the ordered set, O(log D): the next holder is its maximum
                 for d in cover.iter() {
-                    if let Some(x) = el.dels.get_mut(d) {
+                    if let Some(x) = dels.get_mut(d) {
                         if !x.1 && !miss {
                             c.uncovered.remove(&(x.0, *d));
                         }
@@ -1104,18 +1483,30 @@ impl ListRoot {
                     c.max_cov_undel = c.max_cov_undel.max(Some((st, id)));
                 }
                 c.cover_ids += cover.len() as u64;
-                el.undels.insert(id, (st, cover.clone()));
+                undels.insert(id, (st, cover.clone()));
             }
             LOp::Drop { .. } => {
                 let el = self.elems.get_mut(&elem).ok_or(bug("elem"))?;
-                let c = el.ex.get_or_insert_with(Box::default);
-                c.max_drop = c.max_drop.max(Some((st, id)));
-                el.drops.insert(id, st);
+                if let Hist::Del(del) = el.hist {
+                    el.hist = Hist::Dropped(Box::new(Dropped {
+                        del,
+                        drop: Write::of((st, id)),
+                    }));
+                } else {
+                    let f = el.full_mut()?;
+                    f.ex.max_drop = f.ex.max_drop.max(Some((st, id)));
+                    f.drops.insert(id, st);
+                }
             }
         }
         if let Some(r) = restores {
             if let Some(el) = self.elems.get_mut(&elem) {
-                el.restores.insert(id, r);
+                match &mut el.hist {
+                    Hist::Undone(x) if x.undel.id == id => x.restored = r,
+                    _ => {
+                        el.full_mut()?.restores.insert(id, r);
+                    }
+                }
             }
         }
         let own_after = self.elems.get(&elem).map_or(0, Elem::own_heap);
@@ -1134,7 +1525,7 @@ impl ListRoot {
                 el.existence(self.rule).0,
                 el.holder(facet, self.rule),
                 el.key.clone(),
-                el.val.2.clone(),
+                el.value.clone(),
             )
         };
         // re-show the element's slots (as `refresh`: nothing written when its shown slot didn't
@@ -1492,6 +1883,45 @@ impl Structs {
         Structs { roots }
     }
 
+    /// The Swap: `self`, the structured roots of the loaded new
+    /// generation, about to replace `live`'s; each root's live-only fields are taken from `live`'s
+    /// root of the same index. Every field is classified by an exhaustive destructure:
+    /// - a list root: `slots`, `elems`, `by_key`, `extra_bytes` are its state (the compacted
+    ///   state's own); carried: `rule` (how existence is read; the planted rules are test-only),
+    ///   tests only `show_shadowed`;
+    /// - a map root: `keys`, `extra_bytes`, `nested` are its state; carried, tests only:
+    ///   `no_agent_tiebreak`, `delete_no_tombstone`, `nested_follows_key`;
+    /// - a tree root: all its state (its `conc` flag is the load's, as a reload's).
+    ///
+    /// O(roots): a root is copied only where a carried field differs.
+    pub(crate) fn carry_live(&mut self, live: &Structs) {
+        for (i, root) in self.roots.iter_mut() {
+            match (root, live.roots.get(i)) {
+                (SRoot::List(new), Some(SRoot::List(old))) => {
+                    let ListRoot {
+                        slots: _,
+                        elems: _,
+                        by_key: _,
+                        extra_bytes: _,
+                        rule,
+                    } = &**old;
+                    if new.rule != *rule {
+                        Arc::make_mut(new).rule = *rule;
+                    }
+                }
+                // outside tests a map root carries nothing: the destructure still classifies it
+                (SRoot::Map(_), Some(SRoot::Map(old))) => {
+                    let MapRoot {
+                        keys: _,
+                        extra_bytes: _,
+                        nested: _,
+                    } = &**old;
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub(crate) fn list(&self, i: usize) -> Option<&ListRoot> {
         match self.roots.get(&i) {
             Some(SRoot::List(l)) => Some(l),
@@ -1634,13 +2064,15 @@ impl ListRoot {
                 classified!(
                     n,
                     Node {
-                        read: [ro, left, right],
+                        read: [ro, kids],
                         excluded: []
                     }
                 );
                 *out += &format!(
                     "{s:?} ro {:?} left {:?} right {:?}\n",
-                    n.ro, n.left, n.right
+                    n.ro(),
+                    n.left(),
+                    n.right()
                 );
             } else {
                 *out += &format!("{s:?} no node\n");
@@ -1657,18 +2089,31 @@ impl ListRoot {
             classified!(
                 e,
                 Elem {
-                    read: [key, ins, pos, val, dels, undels, drops, restores],
-                    excluded: [ex,]
+                    read: [key, ins, pos, val, value, hist],
+                    excluded: []
                 }
             );
+            if let Some(f) = e.full() {
+                classified!(
+                    f,
+                    Full {
+                        read: [dels, undels, drops, restores],
+                        excluded: [ex]
+                    }
+                );
+            }
+            let dels: BTreeMap<_, _> = e.dels().map(|(i, s, c)| (i, (s, c))).collect();
+            let undels: BTreeMap<_, _> = e.undels().map(|(i, s, c)| (i, (s, c))).collect();
+            let drops: BTreeMap<_, _> = e.drops().collect();
+            let rest: BTreeMap<_, _> = e.restores().collect();
             let regs = format!(
-                "{id:?} key {:?} ins {:?} pos {:?} val {:?} dels {:?} undels {:?} drops {:?}",
-                e.key, e.ins, e.pos, e.val, e.dels, e.undels, e.drops
+                "{id:?} key {:?} ins {:?} pos {:?} val {:?} dels {dels:?} undels {undels:?} drops {drops:?}",
+                e.key, e.ins(), e.pos(), (e.val().0, e.val().1, &e.value)
             );
-            elems += &format!("{regs} restores {:?}\n", e.restores);
+            elems += &format!("{regs} restores {rest:?}\n");
             bare += &format!("{regs}\n");
-            if !e.restores.is_empty() {
-                restores += &format!("{id:?} {:?}\n", e.restores);
+            if !rest.is_empty() {
+                restores += &format!("{id:?} {rest:?}\n");
             }
         }
         for (k, v) in self.by_key.iter() {
@@ -1740,6 +2185,184 @@ impl MapRoot {
             *writes += &format!("{at}nested {id:?} at {:?}\n", n.key);
             n.map.observe_split(writes, restores, &format!("{at}  "));
         }
+    }
+}
+
+impl Slots {
+    /// The label-free slot order (tombstones included) and the FugueMax tree per slot (right
+    /// origin, left and right children in sibling order), then the node count.
+    pub(crate) fn digest_into(
+        &self,
+        f: &mut crate::engine::cut_digest::Feed,
+    ) -> Result<(), crate::refusal::Refusal> {
+        // the guard written out (`digest_fields!`'s form, lib.rs): read are `nodes` and `seq`;
+        // every other field is set aside by name
+        let Slots {
+            nodes: _,
+            seq: _,
+            child_bytes: _,
+            plain_fugue: _,
+        } = self;
+        let node = |s: RawId, f: &mut crate::engine::cut_digest::Feed| match self.nodes.get(&s) {
+            Some(n) => {
+                digest_fields!(
+                    n,
+                    Node {
+                        read: [ro, kids],
+                        excluded: []
+                    }
+                );
+                f.u8(1);
+                f.put(&n.ro());
+                f.put(n.left());
+                f.put(n.right());
+            }
+            None => f.u8(0),
+        };
+        f.tag(b"slots");
+        node(ROOT, f);
+        self.seq.for_each_slot(|s, e, shown| {
+            f.item()?;
+            f.put(&s);
+            f.put(&e);
+            f.put(&shown);
+            node(s, f);
+            Ok(())
+        })?;
+        f.end();
+        f.u64(self.nodes.len() as u64);
+        Ok(())
+    }
+}
+
+impl ListRoot {
+    /// the slots, every element's registers and existence ops, and the key index.
+    pub(crate) fn digest_into(
+        &self,
+        f: &mut crate::engine::cut_digest::Feed,
+    ) -> Result<(), crate::refusal::Refusal> {
+        // the guard written out (`digest_fields!`'s form, lib.rs): read are `slots`, `elems` and
+        // `by_key`; every other field is set aside by name
+        let ListRoot {
+            slots: _,
+            elems: _,
+            by_key: _,
+            extra_bytes: _,
+            rule: _,
+        } = self;
+        self.slots.digest_into(f)?;
+        f.tag(b"list elems");
+        for (id, e) in self.elems.iter() {
+            // the guard written out (`digest_fields!`'s form, lib.rs): read are `key`, `ins`,
+            // `pos`, `val`, `value` and `hist`; `inc` is set aside by name
+            let Elem {
+                key: _,
+                ins: _,
+                pos: _,
+                val: _,
+                value: _,
+                hist: _,
+            } = e;
+            if let Some(full) = e.full() {
+                digest_fields!(
+                    full,
+                    Full {
+                        read: [dels, undels, drops, restores],
+                        excluded: [ex]
+                    }
+                );
+            }
+            f.item()?;
+            f.put(&id);
+            f.put(&e.key);
+            f.put(&e.ins());
+            f.put(&e.pos());
+            f.put(&e.val());
+            f.put(&e.value);
+            for d in e.dels() {
+                f.item()?;
+                f.put(&d);
+            }
+            f.end();
+            for (u, st, covers) in e.undels() {
+                f.item()?;
+                f.put(&u);
+                f.put(&st);
+                f.put(covers);
+            }
+            f.end();
+            for d in e.drops() {
+                f.item()?;
+                f.put(&d);
+            }
+            f.end();
+            for r in e.restores() {
+                f.item()?;
+                f.put(&r);
+            }
+            f.end();
+        }
+        f.end();
+        f.tag(b"list keys");
+        for (k, v) in self.by_key.iter() {
+            f.item()?;
+            f.put(&k);
+            let ids: &[RawId] = match v {
+                Ids::None => &[],
+                Ids::One(x) => std::slice::from_ref(x),
+                Ids::Many(xs) => xs,
+            };
+            f.put(ids);
+        }
+        f.end();
+        Ok(())
+    }
+}
+
+impl MapRoot {
+    /// per key its winning write (stamp, ID, value, nested-root flag, restored write), and
+    /// every nested root by its making write, replaced ones included, with its own keys.
+    pub(crate) fn digest_into(
+        &self,
+        f: &mut crate::engine::cut_digest::Feed,
+    ) -> Result<(), crate::refusal::Refusal> {
+        // the guard written out (`digest_fields!`'s form, lib.rs): read are `keys` and `nested`;
+        // every other field is set aside by name
+        let MapRoot {
+            keys: _,
+            nested: _,
+            extra_bytes: _,
+        } = self;
+        f.tag(b"map keys");
+        for (k, w) in self.keys.iter() {
+            digest_fields!(
+                w,
+                KeyW {
+                    read: [st, id, value, root, restores],
+                    excluded: []
+                }
+            );
+            f.item()?;
+            f.put(&k);
+            f.put(&w.st);
+            f.put(&w.id);
+            f.put(&w.value);
+            f.put(&w.root);
+            f.put(&w.restores);
+        }
+        f.end();
+        f.tag(b"map nested");
+        for (id, n) in self.nested.iter() {
+            // the guard written out (`digest_fields!`'s form, lib.rs): read are `key` and `map`;
+            // `edits` is set aside by name
+            let Nested { key: _, map: _ } = n;
+            f.item()?;
+            f.put(&id);
+            f.put(n.key.as_str());
+            n.map.digest_into(f)?;
+        }
+        f.end();
+        Ok(())
     }
 }
 

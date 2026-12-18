@@ -140,9 +140,10 @@ pub enum ListOp {
         /// The new value.
         value: Value,
     },
-    /// Hidden forever, absorbing. Its ID, slot and key stay; its content leaves
-    /// the live projection and the steady state; history keeps it. Not erasure. Refused for
-    /// a live element (`MPCE-E864`).
+    /// Hidden forever, absorbing: no undel brings the element back. Its ID, slot and key stay,
+    /// and no read of the list shows its value any more. The value isn't removed yet: it stays
+    /// in memory and in every checkpoint written, until a later format removes a dropped row's
+    /// value at a cut. Not erasure. Refused for a live element (`MPCE-E864`).
     Drop {
         /// The element.
         key: Key,

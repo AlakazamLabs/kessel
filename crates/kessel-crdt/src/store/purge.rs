@@ -1,6 +1,7 @@
 //! Purge at the store level.
 //!
-//! **What a purge is.** One event per root (`Segment::TextPurge`, one seq; the reference
+//! **What a purge is.** An event per root, or several past `events_per_update` target runs
+//! (`Segment::TextPurge`, one seq; the reference
 //! model's purge is one event), by the purging agent, on top of the frontier, naming element
 //! runs. Wherever it is applied it (a) deletes whatever of them is still live (the text
 //! layer's part) and (b) erases the content of every element in them. Its own record and
@@ -28,13 +29,14 @@
 use std::collections::BTreeMap;
 
 use crate::codec::format::RecordIndex;
-use crate::codec::id::{AgentId, EventId, IdRun, Lamport, Seq};
+use crate::codec::id::{AgentId, ApplyPos, EventId, IdRun, Lamport, Seq};
 use crate::codec::{
-    encode, Body, Canonical, ContentPiece, EventRun, Record, RecordBody, RunMeta, Segment,
+    encode, Body, Canonical, ContentPiece, EventRun, Limits, Record, RecordBody, RunMeta, Segment,
     TextPurge,
 };
 
-use super::{Mutant, Store, StoreMutant};
+use super::{CarriedLink, Mutant, Store, StoreMutant};
+use crate::engine::{id_len, vlen};
 use crate::erase::PurgeSpan;
 use crate::graph::RawId;
 use crate::history::RecordSource;
@@ -43,17 +45,38 @@ use crate::refusal::Refusal;
 /// What a store-level purge produced.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StorePurged {
-    /// The purge event's update for the wire: IDs only.
-    pub(crate) update: Canonical,
-    /// The purge event's log record (the next record).
-    pub(crate) record: Canonical,
+    /// The purge's changes, in order: one, unless one record can't hold it.
+    pub(crate) changes: Vec<PurgedChange>,
     /// The records to replace or append, in index order: every earlier record that held
     /// erased content, with its new bytes, then the compaction marker naming them (an
-    /// append, after the purge's record). Empty when no record held any of the content.
+    /// append, after the purge's records). Empty when no record held any of the content.
     pub(crate) rewrite: Vec<(RecordIndex, Canonical)>,
 }
 
-/// Purge targets, per root name: element runs sorted by `(agent, seq)`, disjoint and merged.
+/// One change of a purge, taken.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PurgedChange {
+    /// What the record holds.
+    pub(crate) body: Body,
+    /// Its update for the wire when one update holds it: IDs only.
+    pub(crate) update: Option<Canonical>,
+    /// Its wire parts, in order, when one update can't.
+    pub(crate) parts: Vec<Canonical>,
+    /// Its log record (the next record).
+    pub(crate) record: Canonical,
+    /// Its position.
+    pub(crate) at: ApplyPos,
+    /// The work units its append took.
+    pub(crate) units: u64,
+}
+
+/// How a change of several runs is cut into wire parts, before anything is taken.
+pub(crate) type CutParts<'a> =
+    dyn Fn(&Body, &crate::graph::pset::PSetKey) -> Result<Vec<Canonical>, Refusal> + 'a;
+
+/// Purge targets, per root name: element runs sorted by `(agent, seq)`, disjoint and merged. Every
+/// `Targets` is made by [`targets_of`], [`add_runs`], [`targets_minus`] or `Store::purge`, which
+/// normalize each root ([`normalize`]): [`covered`] and [`overlapping`] search them.
 pub(crate) type Targets = BTreeMap<String, Vec<IdRun>>;
 
 /// Sort and merge runs (overlapping or continuing ones become one).
@@ -95,12 +118,9 @@ pub(crate) fn targets_minus(t: Targets, gone: Targets) -> Targets {
             let a = r.start.agent;
             let mut from = r.start.seq.get();
             let to = from.saturating_add(r.len);
-            for m in minus.iter().filter(|m| m.start.agent == a) {
+            for m in overlapping(&minus, a, from, to) {
                 let ms = m.start.seq.get();
                 let me = ms.saturating_add(m.len);
-                if me <= from || ms >= to {
-                    continue;
-                }
                 if ms > from {
                     left.push(run_of(a, from, ms));
                 }
@@ -134,23 +154,24 @@ fn checkpoint_holds_insert(c: &crate::codec::Checkpoint, targets: &Targets) -> b
         let Some(runs) = targets.get(&root.name) else {
             return false;
         };
-        runs.iter().any(|t| {
-            let a = t.start.agent;
-            let from = t.start.seq.get();
-            let to = from.saturating_add(t.len);
-            let overlaps = |s0: u64, n: u64| s0 < to && from < s0.saturating_add(n);
-            let run = root
-                .runs
-                .iter()
-                .any(|r| r.start.agent == a && overlaps(r.start.seq.get(), r.len));
-            let prefix = c.prefixes.iter().any(|p| p.agent == a && from < p.next);
-            let change = c
-                .changes
-                .iter()
-                .any(|ch| ch.agent == a && overlaps(ch.seq.get(), ch.len));
-            run || prefix || change
-        })
+        let run = root.runs.iter().any(|r| {
+            let first = r.start.seq.get();
+            let end = first.saturating_add(r.len);
+            !overlapping(runs, r.start.agent, first, end).is_empty()
+        });
+        run || runs
+            .iter()
+            .any(|t| prefix_holding(c, t).is_some() || changes_over(c, *t).next().is_some())
     })
+}
+
+/// The compacted prefix of checkpoint `c` that holds an element of `t`.
+fn prefix_holding<'a>(
+    c: &'a crate::codec::Checkpoint,
+    t: &IdRun,
+) -> Option<&'a crate::codec::CheckpointPrefix> {
+    let i = entry_of(&c.prefixes, t.start.agent, |p| p.agent)?;
+    c.prefixes.get(i).filter(|p| t.start.seq.get() < p.next)
 }
 
 /// The run of `agent`'s elements `from..to`.
@@ -189,21 +210,69 @@ fn covered(runs: &[IdRun], agent: AgentId, seq: u64) -> bool {
         .is_some_and(|r| r.start.agent == agent && seq < r.start.seq.get().saturating_add(r.len))
 }
 
+/// One past the last element of `r`.
+fn end_of(r: &IdRun) -> u64 {
+    r.start.seq.get().saturating_add(r.len)
+}
+
+/// Whether every root's runs are sorted by `(agent, seq)`, disjoint and merged, as [`Targets`]
+/// says.
+fn in_order(targets: &Targets) -> bool {
+    targets.values().all(|runs| {
+        runs.iter()
+            .zip(runs.iter().skip(1))
+            .all(|(a, b)| (a.start.agent, end_of(a)) < (b.start.agent, b.start.seq.get()))
+    })
+}
+
+/// The runs of `runs` (sorted, disjoint) that hold an element of `agent`'s `first..end`, in
+/// order: searched for, so the cost is the search and the runs found.
+fn overlapping(runs: &[IdRun], agent: AgentId, first: u64, end: u64) -> &[IdRun] {
+    // the first run that ends past `first`: it may begin before it
+    let from = runs.partition_point(|r| (r.start.agent, end_of(r)) <= (agent, first));
+    let rest = &runs[from..];
+    let found = rest
+        .iter()
+        .take_while(|r| r.start.agent == agent && r.start.seq.get() < end);
+    &rest[..found.count()]
+}
+
+/// Where `agent`'s entry is in `list`: a checkpoint's prefixes or its floor's agents, strictly
+/// ascending by agent (the decoder refuses any other order).
+fn entry_of<T>(list: &[T], agent: AgentId, of: impl Fn(&T) -> AgentId) -> Option<usize> {
+    list.binary_search_by(|e| of(e).cmp(&agent)).ok()
+}
+
+/// The changes checkpoint `c` lists (sorted by `(agent, seq)`, disjoint) that hold an element of
+/// `t`.
+fn changes_over(
+    c: &crate::codec::Checkpoint,
+    t: IdRun,
+) -> impl Iterator<Item = &crate::codec::CheckpointChange> {
+    let (agent, from, to) = (t.start.agent, t.start.seq.get(), end_of(&t));
+    let i = c
+        .changes
+        .partition_point(|ch| (ch.agent, ch.seq.get()) <= (agent, from))
+        .saturating_sub(1);
+    c.changes[i..]
+        .iter()
+        .take_while(move |ch| (ch.agent, ch.seq.get()) < (agent, to))
+        .filter(move |ch| ch.agent == agent && from < ch.seq.get().saturating_add(ch.len))
+}
+
 /// Whether the insert `(root, agent, first, len)` holds an element of `targets`.
 fn intersects(targets: &Targets, root: &str, agent: AgentId, first: u64, len: u64) -> bool {
-    let Some(runs) = targets.get(root) else {
-        return false;
-    };
-    let end = first.saturating_add(len);
-    runs.iter().any(|r| {
-        r.start.agent == agent
-            && r.start.seq.get() < end
-            && first < r.start.seq.get().saturating_add(r.len)
-    })
+    targets
+        .get(root)
+        .is_some_and(|runs| !overlapping(runs, agent, first, first.saturating_add(len)).is_empty())
 }
 
 /// Whether every target element is an insert of its root in the store's index or in `also`
 /// (the record being taken) (S7; `E661` when a host asks for it).
+///
+/// One sorted list of the inserts' keys, their root names borrowed (from the index, the record
+/// being taken, or the records read back), not a map holding a copy of every name: the same
+/// answers as the old map (test builds check every call against it, `all_inserted_old`).
 pub(crate) fn all_inserted(
     store: &Store,
     also: Option<&Record>,
@@ -212,47 +281,70 @@ pub(crate) fn all_inserted(
 ) -> Result<bool, Refusal> {
     bench_tag!("purge::all_inserted");
     let also_kept = also.map(|r| super::kept_of(r, 0, &mut super::RootNames::default()));
-    let mut idx: BTreeMap<(String, AgentId, u64), u64> = BTreeMap::new();
-    let add = |idx: &mut BTreeMap<(String, AgentId, u64), u64>, inserts: &[super::Insert]| {
-        for (root, agent, first, len) in inserts {
-            idx.insert((root.to_string(), *agent, *first), *len);
+    // the records read back (unindexed) are held here, so the keys can borrow their names
+    let mut read: Vec<super::Kept> = Vec::new();
+    let indexed = store.index().all_inserts().flat_map(|(_, ins)| ins.iter());
+    let also_ins = also_kept.iter().flat_map(|k| k.inserts.iter());
+    let mut keys: Vec<InsertKey<'_>> = indexed.chain(also_ins).map(key_of).collect();
+    settle(&mut keys);
+    let new = if all_covered(&keys, targets) {
+        true
+    } else {
+        let unindexed = store.unindexed();
+        match reads {
+            None => !unindexed.is_empty(),
+            Some(src) => {
+                for j in unindexed {
+                    let rec = store.read(src, j)?;
+                    read.push(super::kept_of(&rec, 0, &mut super::RootNames::default()));
+                }
+                // after the others, as the old map took them (a later equal key replaces one)
+                keys.extend(read.iter().flat_map(|k| k.inserts.iter()).map(key_of));
+                settle(&mut keys);
+                all_covered(&keys, targets)
+            }
         }
     };
-    for (_, inserts) in store.index().all_inserts() {
-        add(&mut idx, inserts);
-    }
-    if let Some(k) = &also_kept {
-        add(&mut idx, &k.inserts);
-    }
-    if all_covered(&idx, targets) {
-        return Ok(true);
-    }
-    let unindexed = store.unindexed();
-    let Some(src) = reads else {
-        return Ok(!unindexed.is_empty());
-    };
-    for j in unindexed {
-        let rec = store.read(src, j)?;
-        add(
-            &mut idx,
-            &super::kept_of(&rec, 0, &mut super::RootNames::default()).inserts,
-        );
-    }
-    Ok(all_covered(&idx, targets))
+    Ok(new)
 }
 
-/// Whether the indexed inserts `idx` cover every target element.
-fn all_covered(idx: &BTreeMap<(String, AgentId, u64), u64>, targets: &Targets) -> bool {
+/// One insert as [`all_inserted`] searches it: `(root, agent, first seq)` and its length, its root
+/// name borrowed.
+type InsertKey<'a> = ((&'a str, AgentId, u64), u64);
+
+/// An index insert as its [`InsertKey`].
+fn key_of(ins: &super::Insert) -> InsertKey<'_> {
+    let (root, agent, first, len) = ins;
+    ((root.as_str(), *agent, *first), *len)
+}
+
+/// `keys` sorted by key, equal keys kept once with the LAST one's length (the old map's insert
+/// replaced the value: the sort is stable, so the last of equal keys is the latest taken).
+fn settle(keys: &mut Vec<InsertKey<'_>>) {
+    keys.sort_by_key(|k| k.0);
+    keys.dedup_by(|later, kept| {
+        let same = later.0 == kept.0;
+        if same {
+            kept.1 = later.1;
+        }
+        same
+    });
+}
+
+/// Whether the inserts `keys` (sorted, keys distinct: [`settle`]) cover every target element:
+/// each element's insert is the last key at or before it, as the old map's range search found it.
+fn all_covered(keys: &[InsertKey<'_>], targets: &Targets) -> bool {
     targets.iter().all(|(root, runs)| {
         runs.iter().all(|t| {
             // walk the run through the insert segments that cover it
             let (agent, mut seq) = (t.start.agent, t.start.seq.get());
             let end = seq.saturating_add(t.len);
             while seq < end {
-                let hit = idx.range(..=(root.clone(), agent, seq)).next_back();
-                match hit {
+                let at = (root.as_str(), agent, seq);
+                let i = keys.partition_point(|(k, _)| *k <= at);
+                match i.checked_sub(1).and_then(|i| keys.get(i)) {
                     Some(((r, a, s), len))
-                        if r == root && *a == agent && seq < s.saturating_add(*len) =>
+                        if *r == root.as_str() && *a == agent && seq < s.saturating_add(*len) =>
                     {
                         seq = s.saturating_add(*len);
                     }
@@ -304,6 +396,7 @@ pub(crate) fn changes_holding(graph: &crate::graph::Graph, targets: &Targets) ->
 
 /// The records of the index that hold an insert of a target: the only ones a purge reads.
 pub(crate) fn candidates(store: &Store, targets: &Targets) -> Vec<usize> {
+    debug_assert!(in_order(targets), "targets out of order");
     let mut out: Vec<usize> = store
         .index()
         .all_inserts()
@@ -380,15 +473,134 @@ fn erase_body(body: &mut Body, targets: &Targets) -> Vec<RawId> {
     changed
 }
 
-/// Whether any record (read back through `src`, or `also`) still holds content of a target
-/// (S7 on load). Reads only the records whose inserts the targets touch.
+/// A load's note of the elements its log records hold as text (S7 on load): per root, the element
+/// runs whose content is a text piece in a record as [`Store::take`] decoded it, from that decode
+/// and nothing else (not the index, nothing written earlier), so the check rests on the bytes the
+/// load read. Runs, not a flag a record: a record can hold purged targets beside live text that
+/// was not purged. Made only by a load's first pass ([`TextNote::note`], every log record it
+/// takes) and emptied when the pass ends ([`Store::end_text_note`]); a purge's record is then
+/// checked by a search per target run, with no record read back and decoded a second time.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TextNote {
+    roots: BTreeMap<String, NoteRuns>,
+}
+
+/// One root's runs in a [`TextNote`].
+#[derive(Clone, Debug, Default)]
+struct NoteRuns {
+    /// Element runs held as text, as noted (each joined to the one before it when it continues it).
+    runs: Vec<IdRun>,
+    /// Whether a run was noted out of `(agent, seq)` order since `runs` was last normalized.
+    unsorted: bool,
+}
+
+impl TextNote {
+    /// Note the elements `body` (a log record as the load's first pass decoded it) holds as text.
+    pub(crate) fn note(&mut self, body: &Body) {
+        // test builds' planted bug: the note keeps nothing (a record left unerased must then load)
+        if false {
+            return;
+        }
+        for run in &body.runs {
+            let mut seq = run.seq.get();
+            for seg in &run.segments {
+                let first = seq;
+                seq = seq.saturating_add(seg.len());
+                let Segment::TextInsert(ins) = seg else {
+                    continue;
+                };
+                let Some(root) = body.root_name(ins.root) else {
+                    continue;
+                };
+                // walked as `holds_content` walks it: a text piece takes one seq per char
+                let mut k = first;
+                for piece in &ins.content {
+                    match piece {
+                        ContentPiece::Purged(n) => k = k.saturating_add(*n),
+                        ContentPiece::Text(t) => {
+                            let end = k.saturating_add(t.chars().count() as u64);
+                            self.push(root, run.agent, k, end);
+                            k = end;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Note `agent`'s elements `first..end` of `root` as text.
+    fn push(&mut self, root: &str, agent: AgentId, first: u64, end: u64) {
+        if end <= first {
+            return;
+        }
+        if !self.roots.contains_key(root) {
+            self.roots.insert(root.to_owned(), NoteRuns::default());
+        }
+        let Some(r) = self.roots.get_mut(root) else {
+            return;
+        };
+        if let Some(last) = r.runs.last_mut() {
+            if last.start.agent == agent && end_of(last) == first {
+                last.len = end - last.start.seq.get();
+                return;
+            }
+            if (last.start.agent, end_of(last)) > (agent, first) {
+                r.unsorted = true;
+            }
+        }
+        r.runs.push(run_of(agent, first, end));
+    }
+
+    /// Whether a noted record holds the content (a text piece) of any target element.
+    pub(crate) fn holds_any(&mut self, targets: &Targets) -> bool {
+        targets.iter().any(|(root, want)| {
+            let Some(r) = self.roots.get_mut(root) else {
+                return false;
+            };
+            if r.unsorted {
+                normalize_in_place(&mut r.runs);
+                r.unsorted = false;
+            }
+            want.iter().any(|t| meets(&r.runs, t))
+        })
+    }
+}
+
+/// Whether `runs` (sorted, disjoint) hold an element of `t`.
+fn meets(runs: &[IdRun], t: &IdRun) -> bool {
+    let (agent, first, end) = (t.start.agent, t.start.seq.get(), end_of(t));
+    let i = runs.partition_point(|r| (r.start.agent, end_of(r)) <= (agent, first));
+    match runs.get(i) {
+        Some(r) => first < end && r.start.agent == agent && r.start.seq.get() < end,
+        None => false,
+    }
+}
+
+/// Whether any record taken before the purge's record `also`, or `also` itself, still holds
+/// content of a target (S7 on load). The log records taken before it: from `note`, what the load's
+/// own decode of each found ([`TextNote`]); `also`: its own decode; a checkpoint (record 1): read
+/// back through `src`, as before. Test builds hold every call to the old way, which reads every
+/// candidate record back (`any_unerased_old`).
 pub(crate) fn any_unerased(
     store: &Store,
     src: &dyn RecordSource,
     also: Option<&Record>,
     targets: &Targets,
+    note: &mut TextNote,
 ) -> Result<bool, Refusal> {
     bench_tag!("purge::any_unerased");
+    let new = unerased_noted(store, src, also, targets, note)?;
+    Ok(new)
+}
+
+/// [`any_unerased`]'s verdict.
+fn unerased_noted(
+    store: &Store,
+    src: &dyn RecordSource,
+    also: Option<&Record>,
+    targets: &Targets,
+    note: &mut TextNote,
+) -> Result<bool, Refusal> {
     if let Some(RecordBody::Log { body, .. } | RecordBody::StampedLog { body, .. }) =
         also.map(|r| &r.body)
     {
@@ -396,19 +608,16 @@ pub(crate) fn any_unerased(
             return Ok(true);
         }
     }
-    for j in candidates(store, targets) {
-        match &store.read(src, j)?.body {
-            RecordBody::Log { body, .. } | RecordBody::StampedLog { body, .. }
-                if holds_content(body, targets) =>
-            {
-                return Ok(true)
-            }
-            b @ (RecordBody::Checkpoint(_) | RecordBody::StructuredCheckpoint(_))
-                if b.checkpoint().is_some_and(|c| checkpoint_holds(c, targets)) =>
-            {
-                return Ok(true)
-            }
-            _ => {}
+    let noted = note.holds_any(targets);
+    if noted {
+        return Ok(true);
+    }
+    // the checkpoint, the one record a load's note doesn't cover: read back as before
+    if store.checkpoint_at().is_some() {
+        if let b @ (RecordBody::Checkpoint(_) | RecordBody::StructuredCheckpoint(_)) =
+            &store.read(src, 1)?.body
+        {
+            return Ok(b.checkpoint().is_some_and(|c| checkpoint_holds(c, targets)));
         }
     }
     Ok(false)
@@ -468,6 +677,7 @@ fn erase_checkpoint(
     targets: &Targets,
     keep_hidden: bool,
 ) -> Vec<RawId> {
+    debug_assert!(in_order(targets), "targets out of order");
     let before = crate::doc_bytes::text_checkpoint_bytes(c);
     let changed = erase_checkpoint_content(c, targets, keep_hidden);
     let erased = before.saturating_sub(crate::doc_bytes::text_checkpoint_bytes(c));
@@ -495,7 +705,7 @@ fn erase_checkpoint_content(
             // the target elements this run holds, as ID ranges (hidden runs included, unless
             // planted `KeepHiddenDigests`)
             if !(keep_hidden && run.text.is_none()) {
-                for t in runs.iter().filter(|t| t.start.agent == agent) {
+                for t in overlapping(runs, agent, s0, end) {
                     let (a, b) = (
                         t.start.seq.get().max(s0),
                         t.start.seq.get().saturating_add(t.len).min(end),
@@ -620,19 +830,16 @@ fn erase_checkpoint_content(
             }
             i += 1;
         }
-        if let Some(p) = c
-            .prefixes
-            .iter_mut()
-            .find(|p| p.agent == agent && from < p.next)
-        {
+        let prefix = entry_of(&c.prefixes, agent, |p| p.agent);
+        let prefix = prefix.and_then(|i| c.prefixes.get_mut(i));
+        if let Some(p) = prefix.filter(|p| from < p.next) {
             if p.content.take().is_some() || text_hit {
                 changed.push(RawId::new(agent.get(), 0));
             }
         } else if text_hit
-            && c.floor
-                .agents
-                .iter()
-                .any(|f| f.agent == agent && from < f.next)
+            && entry_of(&c.floor.agents, agent, |f| f.agent)
+                .and_then(|i| c.floor.agents.get(i))
+                .is_some_and(|f| from < f.next)
         {
             // a target of a TIERED agent (its floor, no prefix, no
             // listed change) whose live text this record held: the record changed, so it is
@@ -648,7 +855,7 @@ fn erase_checkpoint_content(
 /// Whether a checkpoint holds the content of any target element, **or the content digest of
 /// a change that held one** (the digest goes with the content; live or hidden in the
 /// checkpoint alike). Reads only.
-fn checkpoint_holds(c: &crate::codec::Checkpoint, targets: &Targets) -> bool {
+pub(crate) fn checkpoint_holds(c: &crate::codec::Checkpoint, targets: &Targets) -> bool {
     let text = c.roots.iter().any(|root| {
         let Some(runs) = targets.get(&root.name) else {
             return false;
@@ -659,43 +866,15 @@ fn checkpoint_holds(c: &crate::codec::Checkpoint, targets: &Targets) -> bool {
                     .any(|k| covered(runs, run.start.agent, run.start.seq.get().saturating_add(k)))
         })
     });
-    let prefix = c.roots.iter().any(|root| {
+    text || c.roots.iter().any(|root| {
         let Some(runs) = targets.get(&root.name) else {
             return false;
         };
         runs.iter().any(|t| {
-            c.prefixes.iter().any(|p| {
-                p.agent == t.start.agent && t.start.seq.get() < p.next && p.content.is_some()
-            })
+            prefix_holding(c, t).is_some_and(|p| p.content.is_some())
+                || changes_over(c, *t).any(|ch| ch.content_digest.is_some())
         })
-    });
-    text || prefix
-        || c.roots.iter().any(|root| {
-            let Some(runs) = targets.get(&root.name) else {
-                return false;
-            };
-            runs.iter().any(|t| {
-                let (agent, from, to) = (
-                    t.start.agent,
-                    t.start.seq.get(),
-                    t.start.seq.get().saturating_add(t.len),
-                );
-                // the changes (sorted by agent, seq) overlapping [from, to): a target element in a
-                // change the checkpoint lists is one of its inserts (S7's `all_inserted`)
-                let i = c
-                    .changes
-                    .partition_point(|ch| (ch.agent, ch.seq.get()) <= (agent, from))
-                    .saturating_sub(1);
-                c.changes[i.min(c.changes.len())..]
-                    .iter()
-                    .take_while(|ch| (ch.agent, ch.seq.get()) < (agent, to))
-                    .any(|ch| {
-                        ch.agent == agent
-                            && ch.content_digest.is_some()
-                            && from < ch.seq.get().saturating_add(ch.len)
-                    })
-            })
-        })
+    })
 }
 
 /// A record's content bytes (`crate::doc_bytes`): a log record's body, a checkpoint's text and
@@ -750,6 +929,9 @@ pub(crate) fn erase_plan(
         let (rec, entry) = store.read_entry(src, j)?;
         read.push((j, rec, super::found_version(&entry)?));
     }
+    // the links of the records rewritten so far, carried on: `candidates` gives the records in
+    // rising order, and a link past the next record's wouldn't be used
+    let mut carried = CarriedLink::default();
     for (j, mut rec, found) in read {
         let held = record_bytes(&rec, &store.limits);
         let changed = match &mut rec.body {
@@ -764,7 +946,10 @@ pub(crate) fn erase_plan(
             continue;
         }
         let erased = held.saturating_sub(record_bytes(&rec, &store.limits));
-        let bytes = store.seal_at_version(&rec, j as u64, found)?;
+        let link = store.link_carried(j as u64, &mut carried);
+        let bytes = store
+            .seal_at_version(&rec, link, found)
+            .map_err(|e| checkpoint_grown(e, &rec, found, &store.limits))?;
         out.push(Planned {
             j,
             bytes,
@@ -795,47 +980,65 @@ pub(crate) fn erase_apply(store: &mut Store, plan: Vec<Planned>) -> Erased {
         store.reseal_tail(j as u64, bytes.as_bytes());
         out.push((j, bytes, changed));
     }
+    // the index summaries over the rewritten checksums (a purge since a
+    // Swap's build fails it by MPCE-E568 first)
+    if !out.is_empty() {
+        store.recommit();
+    }
     out
 }
 
 impl Store {
-    /// Purge `spans` as agent `by`: one purge event per root, on top of the
-    /// frontier, appended as the next record; every earlier record holding the spans' content
+    /// Purge `spans` as agent `by`: its purge events, on top of the
+    /// frontier, appended as the next record (or records); every earlier record holding the spans' content
     /// rewritten; a compaction marker naming them. `MPCE-E660` for no spans or an empty one,
     /// `MPCE-E661` for an element that isn't an insert of its span's root. On a refusal
     /// nothing changes.
     ///
     /// Only a
-    /// marker can refuse after the purge's record is taken, and only on an engine bug: the
+    /// marker can refuse after the purge's record is taken, and only on an engine bug (as many
+    /// markers are written as the limits need, so no purge is too long for one): the
     /// engine then poisons the document (`MPCE-E990`), so nothing is written out of step.
     ///
     /// `spans` may name any
     /// number of roots (each `PurgeSpan` carries its root; spans of one root are merged). The
-    /// purge is **one change, one record**: one purge event (one seq) per root, roots in byte
+    /// purge is **one change, one record** while one record holds it: a purge event (one seq) per root
+    /// and per `events_per_update` target runs of it, roots in byte
     /// order, consecutive seqs of `by`. Every root is checked before anything changes, so a
     /// refusal on any root refuses the whole call: no record, no seq consumed, no rewrite, the
-    /// replica unchanged. One record also keeps it whole on the wire: a replica that applies it
+    /// replica unchanged. One change also keeps it whole: a replica that applies it
     /// erases every root's copy, never some.
     ///
     /// The host writes `record`, then `rewrite` (the rewritten records
     /// and the marker), in one transaction.
-    pub(crate) fn purge(
+    ///
+    /// **Any number of target runs** (no purge is refused for its number of runs):
+    /// [`Store::purge_bodies`] makes one change of it while one record holds it, and several only
+    /// past that. Every change is checked whole, and `cut` makes its wire parts under `author`'s
+    /// bounds, before the first record is taken. The one size refusal: a rewrite of the checkpoint
+    /// (record 1, where all text lives until the store format splits text into parts) past
+    /// `record_bytes`, `MPCE-E980` bound `checkpoint`, also before anything is taken.
+    pub(crate) fn purge_with(
         &mut self,
         by: AgentId,
         spans: &[PurgeSpan],
+        author: &Limits,
+        cut: &CutParts<'_>,
         src: &dyn RecordSource,
     ) -> Result<StorePurged, Refusal> {
         self.in_step(src)?;
         if self.write_mutant.is(StoreMutant::PartialMultiRoot) {
-            return self.purge_root_by_root(by, spans, src);
+            return self.purge_root_by_root(by, spans, author, cut, src);
         }
-        self.purge_inner(by, spans, src)
+        self.purge_inner(by, spans, author, cut, src)
     }
 
     fn purge_inner(
         &mut self,
         by: AgentId,
         spans: &[PurgeSpan],
+        author: &Limits,
+        cut: &CutParts<'_>,
         src: &dyn RecordSource,
     ) -> Result<StorePurged, Refusal> {
         if spans.is_empty()
@@ -845,67 +1048,27 @@ impl Store {
         {
             return Err(Refusal::PurgeEmpty);
         }
-        let mut t: Targets = BTreeMap::new();
-        for s in spans {
-            t.entry(s.root.clone())
-                .or_default()
-                .extend(s.runs.iter().copied());
-        }
-        let targets: Targets = t.into_iter().map(|(k, v)| (k, normalize(v))).collect();
+        let targets = targets_of_spans(spans);
         if !all_inserted(self, None, &targets, Some(src))? {
             return Err(Refusal::PurgeUnknown);
         }
-        let plants = crate::graph::fold::FoldPlants::default();
-        let plan = self
-            .graph
-            .plan_fold(by.get(), self.limits.parents_per_event, plants)?;
-        let (parents, lamport) = (plan.parents.clone(), plan.lamport);
-        let roots: Vec<String> = targets.keys().cloned().collect();
-        let segments = targets
-            .values()
-            .enumerate()
-            .map(|(i, runs)| {
-                Ok(Segment::TextPurge(TextPurge {
-                    root: u32::try_from(i)
-                        .map_err(|_| Refusal::Invariant { name: "root index" })?,
-                    targets: runs.clone(),
-                }))
+        // every change of it, checked whole, and its wire parts, before anything is taken
+        let planned = self
+            .purge_bodies(by, &targets, author)?
+            .into_iter()
+            .map(|body| {
+                let one = body.runs.iter().filter(|r| !is_merge(r)).count() == 1;
+                // one run is one update; a purge past a decoder bound is `ChangeTooLarge`
+                // (MPCE-E980), as a local edit's
+                let (update, parts) = if one {
+                    let u = encode::update(&body, &self.limits).map_err(too_large)?;
+                    (Some(u), Vec::new())
+                } else {
+                    (None, cut(&body, &self.graph.pset_key)?)
+                };
+                Ok((body, update, parts))
             })
             .collect::<Result<Vec<_>, Refusal>>()?;
-        let run = EventRun::new(
-            by,
-            Seq::new(plan.start),
-            Lamport::new(lamport),
-            parents
-                .iter()
-                .map(|p| crate::bridge::event_id(*p))
-                .collect::<Result<_, _>>()?,
-            segments,
-            RunMeta::default(),
-        );
-        let mut runs = Vec::with_capacity(plan.merges.len() + 1);
-        for (seq, lamport, parents) in &plan.merges {
-            runs.push(EventRun::new(
-                by,
-                Seq::new(*seq),
-                Lamport::new(*lamport),
-                parents
-                    .iter()
-                    .map(|p| crate::bridge::event_id(*p))
-                    .collect::<Result<_, _>>()?,
-                vec![crate::codec::Segment::merge()],
-                RunMeta::default(),
-            ));
-        }
-        runs.push(run);
-        // debug and test builds: a purge's runs too
-        #[cfg(debug_assertions)]
-        for r in &runs {
-            crate::graph::check::assert_written_one_per_line(r);
-        }
-        let body = Body::new(roots, runs);
-        // a purge past a decoder bound is `ChangeTooLarge` (MPCE-E980), as a local edit's
-        let update = encode::update(&body, &self.limits).map_err(too_large)?;
         let plan = if self.write_mutant.is(StoreMutant::SkipRewriteAfter) || false {
             None
         } else {
@@ -915,17 +1078,274 @@ impl Store {
             }
             Some(erase_plan(self, src, &all, self.write_mutant)?)
         };
-        let record = self.append_log_inner(body, src)?;
+        let mut changes = Vec::with_capacity(planned.len());
+        for (body, update, parts) in planned {
+            let units0 = self.graph.work_total;
+            let record = self.append_log_inner(body.clone(), src)?;
+            changes.push(PurgedChange {
+                body,
+                update,
+                parts,
+                record,
+                at: self.graph.applied,
+                units: self.graph.work_total.saturating_sub(units0),
+            });
+        }
         let rewrite = match plan {
             Some(plan) => self.finish_rewrite(plan, src)?,
             None => self.rewrite_inner(src)?,
         };
-        Ok(StorePurged {
-            update,
-            record,
-            rewrite,
-        })
+        Ok(StorePurged { changes, rewrite })
     }
+
+    /// [`Store::split_purge`], and in test builds its GUARD: every change it decided fits passes
+    /// the store's own check ([`super::log_record_fits`]) as its append encodes it.
+    fn purge_bodies(
+        &self,
+        by: AgentId,
+        targets: &Targets,
+        author: &Limits,
+    ) -> Result<Vec<Body>, Refusal> {
+        let bodies = self.split_purge(by, targets, author)?;
+        Ok(bodies)
+    }
+
+    /// The changes a purge of `targets` is, in order, on top of the frontier: ONE as long as one
+    /// record holds it (the store's own check, [`super::log_record_fits`]: its length and its room
+    /// within `Limits::record_bytes`), else as few as a greedy fill gives, each naming the one
+    /// before as its parent and each valid alone.
+    ///
+    /// A root's target runs are cut into purge events of at most `events_per_update` runs (the
+    /// most one segment may name), and the events into runs that each fit one update under
+    /// `author`, so every valid peer reads them and the change's wire parts end between them. The
+    /// frontier is folded first when it is wider than `parents_per_event`: the merges travel with
+    /// the first run.
+    ///
+    /// Refused here, or not at all: a purge of several changes has every record encoded and
+    /// checked before the first is taken; a change the store's check refuses is cut to fewer runs,
+    /// and refused only when one run alone does not fit.
+    fn split_purge(
+        &self,
+        by: AgentId,
+        targets: &Targets,
+        author: &Limits,
+    ) -> Result<Vec<Body>, Refusal> {
+        let plants = crate::graph::fold::FoldPlants::default();
+        let plan = self
+            .graph
+            .plan_fold(by.get(), self.limits.parents_per_event, plants)?;
+        // what a frame and a record leave for the events, and the target runs one event may name
+        let room = |whole: usize| whole.saturating_sub(BODY_ROOM.min(whole / 2));
+        let record = room(self.limits.record_bytes);
+        let frame = room(author.frame_bytes).min(record);
+        let most = usize::try_from(author.events_per_update).unwrap_or(usize::MAX);
+        let merges = plan
+            .merges
+            .iter()
+            .map(|(seq, lamport, parents)| {
+                Ok(EventRun::new(
+                    by,
+                    Seq::new(*seq),
+                    Lamport::new(*lamport),
+                    parents_of(parents)?,
+                    vec![Segment::merge()],
+                    RunMeta::default(),
+                ))
+            })
+            .collect::<Result<Vec<_>, Refusal>>()?;
+        let merge_bytes = merges
+            .iter()
+            .map(|m| 64 + m.parents.iter().map(id_len).sum::<usize>())
+            .sum::<usize>();
+        // the runs, each with the bytes it takes: one update holds it, its root names with it
+        let mut runs: Vec<(Vec<Event<'_>>, usize)> = Vec::new();
+        let mut count = merges.len();
+        for (root, all) in targets {
+            let mut rest = all.as_slice();
+            while !rest.is_empty() {
+                let name = root.len() + 16;
+                let mut bytes = 32usize;
+                let n = rest
+                    .iter()
+                    .take(most)
+                    .take_while(|t| {
+                        let more = bytes + id_len(&t.start) + vlen(t.len);
+                        let fits = more + name <= frame;
+                        if fits {
+                            bytes = more;
+                        }
+                        fits
+                    })
+                    .count()
+                    .max(1);
+                let (part, after) = rest.split_at(n);
+                rest = after;
+                match runs.last_mut() {
+                    Some((events, held))
+                        if count < most && held.saturating_add(bytes + name) <= frame =>
+                    {
+                        let new = events.last().is_none_or(|e| e.0 != root);
+                        *held += bytes + if new { name } else { 0 };
+                        events.push((root, part));
+                        count += 1;
+                    }
+                    Some(_) => {
+                        runs.push((vec![(root, part)], bytes + name));
+                        count = 1;
+                    }
+                    None => {
+                        runs.push((vec![(root, part)], merge_bytes + bytes + name));
+                        count += 1;
+                    }
+                }
+            }
+        }
+        let first = Next {
+            seq: plan.start,
+            lamport: plan.lamport,
+            parents: parents_of(&plan.parents)?,
+        };
+        let total = runs.iter().map(|r| r.1).fold(0, usize::saturating_add);
+        // the whole, unless it is surely over a record: what decides then is its exact length
+        let whole = || purge_body(by, first.clone(), merges.clone(), &runs);
+        if total <= record {
+            return Ok(vec![whole()?.0]);
+        }
+        if total / 2 <= self.limits.record_bytes {
+            let rec = self.log_record(self.purge_at(0)?, self.epoch, whole()?.0);
+            let len = encode::record_bytes_unchecked(&rec) as u64;
+            let body = log_body(rec)?;
+            // the store's own check, its room counted: one change only where the append takes it
+            let fits = super::log_record_fits(len, &body, &self.limits).is_ok();
+            if fits {
+                return Ok(vec![body]);
+            }
+        }
+        let mut out = Vec::new();
+        let mut next = first;
+        let mut merges = merges;
+        let mut left = runs.as_slice();
+        while !left.is_empty() {
+            let mut held = 0usize;
+            let mut n = left
+                .iter()
+                .take_while(|r| {
+                    held = held.saturating_add(r.1);
+                    held <= record
+                })
+                .count()
+                .max(1);
+            // split first, refuse last: a change of fewer runs while the store's check refuses
+            // it and it has more than one; refused here or not at all
+            let (body, after) = loop {
+                let (body, after) = purge_body(by, next.clone(), merges.clone(), &left[..n])?;
+                // the record whole, as its append encodes it, and the store's own check
+                let rec = self.log_record(self.purge_at(out.len())?, self.epoch, body.clone());
+                let enc = encode::record(&rec, &self.limits)
+                    .map_err(too_large)
+                    .map(|c| c.as_bytes().len() as u64);
+                match enc.and_then(|len| super::log_record_fits(len, &body, &self.limits)) {
+                    Ok(()) => break (body, after),
+                    Err(_) if n > 1 => n -= 1,
+                    Err(e) => return Err(e),
+                }
+            };
+            merges = Vec::new();
+            out.push(body);
+            next = after;
+            left = &left[n..];
+        }
+        Ok(out)
+    }
+
+    /// The position the `k`th change of a purge (from 0) takes, on top of the frontier.
+    fn purge_at(&self, k: usize) -> Result<ApplyPos, Refusal> {
+        let mut at = self.graph.applied_through();
+        for _ in 0..=k {
+            at = at.checked_next().ok_or(Refusal::CounterOverflow)?;
+        }
+        Ok(at)
+    }
+}
+
+/// A purge's log record's body.
+fn log_body(rec: Record) -> Result<Body, Refusal> {
+    match rec.body {
+        RecordBody::Log { body, .. } | RecordBody::StampedLog { body, .. } => Ok(body),
+        _ => Err(Refusal::Invariant {
+            name: "a purge's log record",
+        }),
+    }
+}
+
+/// What a frame, or a record, keeps free of a purge's events: its own fields, and a run's parents.
+const BODY_ROOM: usize = 8192;
+
+/// One purge event: its root and the target runs it names.
+type Event<'a> = (&'a String, &'a [IdRun]);
+
+/// Where a purge's next run starts.
+#[derive(Clone)]
+struct Next {
+    seq: u64,
+    lamport: u64,
+    parents: Vec<EventId>,
+}
+
+fn parents_of(ids: &[RawId]) -> Result<Vec<EventId>, Refusal> {
+    ids.iter().map(|p| crate::bridge::event_id(*p)).collect()
+}
+
+fn is_merge(r: &EventRun) -> bool {
+    r.segments.iter().all(Segment::is_merge)
+}
+
+/// One change of a purge: `merges`, then `runs` from `next` on, over the roots they name, in byte
+/// order; and where the change after it starts.
+fn purge_body(
+    by: AgentId,
+    mut next: Next,
+    merges: Vec<EventRun>,
+    runs: &[(Vec<Event<'_>>, usize)],
+) -> Result<(Body, Next), Refusal> {
+    let mut roots: Vec<String> = Vec::new();
+    let mut out = merges;
+    for (events, _) in runs {
+        let mut segments = Vec::with_capacity(events.len());
+        for (root, part) in events {
+            if roots.last() != Some(*root) {
+                roots.push((*root).clone());
+            }
+            segments.push(Segment::TextPurge(TextPurge {
+                root: u32::try_from(roots.len().saturating_sub(1))
+                    .map_err(|_| Refusal::Invariant { name: "root index" })?,
+                targets: part.to_vec(),
+            }));
+        }
+        let n = segments.len() as u64;
+        let run = EventRun::new(
+            by,
+            Seq::new(next.seq),
+            Lamport::new(next.lamport),
+            next.parents,
+            segments,
+            RunMeta::default(),
+        );
+        let after = |v: u64| v.checked_add(n).ok_or(Refusal::CounterOverflow);
+        let (seq, lamport) = (after(next.seq)?, after(next.lamport)?);
+        next = Next {
+            seq,
+            lamport,
+            parents: parents_of(&[RawId::new(by.get(), seq.saturating_sub(1))])?,
+        };
+        out.push(run);
+    }
+    // debug and test builds: a purge's runs too
+    #[cfg(debug_assertions)]
+    for r in &out {
+        crate::graph::check::assert_written_one_per_line(r);
+    }
+    Ok((Body::new(roots, out), next))
 }
 
 impl Store {
@@ -935,6 +1355,8 @@ impl Store {
         &mut self,
         by: AgentId,
         spans: &[PurgeSpan],
+        author: &Limits,
+        cut: &CutParts<'_>,
         src: &dyn RecordSource,
     ) -> Result<StorePurged, Refusal> {
         let mut roots: Vec<String> = spans.iter().map(|s| s.root.clone()).collect();
@@ -945,7 +1367,7 @@ impl Store {
         let mut last = Err(Refusal::PurgeEmpty);
         for root in roots {
             let mine: Vec<PurgeSpan> = spans.iter().filter(|s| s.root == root).cloned().collect();
-            last = self.purge_inner(by, &mine, src);
+            last = self.purge_inner(by, &mine, author, cut, src);
             if last.is_err() {
                 break;
             }
@@ -955,17 +1377,87 @@ impl Store {
     }
 }
 
+/// A purge's rewrite of a checkpoint (record 1) refused by its seal for its size: `ChangeTooLarge`
+/// bound `checkpoint` (`MPCE-E980`), `over` the bytes the rewrite comes to past `record_bytes`,
+/// counted by the writer the seal measures ([`rewrite_len_at`], the same bytes); `remedy` is
+/// `NotKnownHere`: the store doesn't compute it (the document does, in `Doc::checkpoint_remedy`,
+/// for `Engine::purge` and `Engine::rewrite_after` alike), never a default here. The decision is
+/// the seal's, unchanged: the same purges are refused as when this was the seal's `MPCE-E171`, and
+/// any other refusal (another bound inside the record, or a record that is not a checkpoint)
+/// stays as it was.
+///
+/// [`rewrite_len_at`]: crate::codec::engine_internal::ckpt::rewrite_len_at
+fn checkpoint_grown(
+    e: Refusal,
+    rec: &Record,
+    found: Option<crate::codec::engine_internal::ckpt::GraphVersion>,
+    limits: &Limits,
+) -> Refusal {
+    let sized = matches!(
+        e,
+        Refusal::Decode(crate::codec::DecodeRefusal::FrameTooLarge)
+    );
+    if !sized || rec.body.checkpoint().is_none() {
+        return e;
+    }
+    let len = crate::codec::engine_internal::ckpt::rewrite_len_at(rec, found) as u64;
+    match len.checked_sub(limits.record_bytes as u64) {
+        Some(over) if over > 0 => Refusal::ChangeTooLarge {
+            bound: "checkpoint",
+            over: Some(over),
+            remedy: crate::refusal::Remedy::NotKnownHere,
+        },
+        _ => e,
+    }
+}
+
+/// Whether a cut first makes room for a purge of `targets` refused `MPCE-E980` bound
+/// `checkpoint`: `record1`, record 1 as a cut would write it now, read back, the purge's erasure
+/// applied to it as the purge's rewrite applies it ([`erase_checkpoint`]), and sized as the
+/// rewrite's seal sizes it ([`checkpoint_grown`]'s count), at the version `record1` holds, is
+/// within `record_bytes`. That is the record 1 "cut, then this purge" writes. `None` where
+/// `record1` doesn't read back as a checkpoint: not known, never a no.
+pub(crate) fn cut_makes_room(record1: &[u8], targets: &Targets, limits: &Limits) -> Option<bool> {
+    let found = super::found_version(record1).ok()?;
+    use crate::codec::Door;
+    let read = crate::codec::Codec::decode_records(crate::codec::Untrusted(record1), limits);
+    let mut rec = read.ok().and_then(|r| r.into_vec().pop())?;
+    let c = rec.body.checkpoint_mut()?;
+    erase_checkpoint(c, targets, false);
+    let len = crate::codec::engine_internal::ckpt::rewrite_len_at(&rec, found);
+    Some(len <= limits.record_bytes)
+}
+
+/// A purge's spans as its targets: spans of one root merged, each root's runs normalized.
+pub(crate) fn targets_of_spans(spans: &[PurgeSpan]) -> Targets {
+    let mut t: Targets = BTreeMap::new();
+    for s in spans {
+        t.entry(s.root.clone())
+            .or_default()
+            .extend(s.runs.iter().copied());
+    }
+    t.into_iter().map(|(k, v)| (k, normalize(v))).collect()
+}
+
 /// A purge's encoding refused by the decoder's own bounds: `ChangeTooLarge` (`MPCE-E980`, naming
 /// the bound), as `Doc::too_large` maps a local edit's; anything else stays the decoder's.
 fn too_large(e: crate::codec::DecodeRefusal) -> Refusal {
     use crate::codec::DecodeRefusal as D;
     match e {
-        D::CountOverBound { bound } => Refusal::ChangeTooLarge { bound },
+        D::CountOverBound { bound } => Refusal::ChangeTooLarge {
+            bound,
+            over: None,
+            remedy: crate::refusal::Remedy::NotApplicable,
+        },
         D::FrameTooLarge => Refusal::ChangeTooLarge {
             bound: "frame_bytes",
+            over: None,
+            remedy: crate::refusal::Remedy::NotApplicable,
         },
         D::Amplification => Refusal::ChangeTooLarge {
             bound: "alloc_per_input_byte",
+            over: None,
+            remedy: crate::refusal::Remedy::NotApplicable,
         },
         other => Refusal::Decode(other),
     }

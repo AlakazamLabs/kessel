@@ -444,6 +444,30 @@ pub(crate) fn checkpoint_mac_linked_ok<K: MacKeyed + ?Sized>(
     m.verify_slice(mac).is_ok()
 }
 
+/// The bytes [`checkpoint_mac_linked_ok_polled`] gives its MAC between two polls.
+pub(crate) const MAC_POLL_BYTES: usize = 64 * 1_024;
+
+/// [`checkpoint_mac_linked_ok`] with `poll` called before each [`MAC_POLL_BYTES`] chunk of
+/// `covered` (its refusal returned as it is): one HMAC fed the same bytes in the same order, so
+/// the same answer.
+pub(crate) fn checkpoint_mac_linked_ok_polled<K: MacKeyed + ?Sized>(
+    key: &K,
+    covered: &[u8],
+    link: Option<&[u8; 32]>,
+    mac: &[u8],
+    poll: &mut dyn FnMut() -> Result<(), crate::refusal::Refusal>,
+) -> Result<bool, crate::refusal::Refusal> {
+    let mut m = key.hmac();
+    for piece in covered.chunks(MAC_POLL_BYTES) {
+        poll()?;
+        m.update(piece);
+    }
+    if let Some(l) = link {
+        m.update(l);
+    }
+    Ok(m.verify_slice(mac).is_ok())
+}
+
 pub(crate) fn store_link0<K: MacKeyed + ?Sized>(key: &K, record0: &[u8]) -> [u8; 32] {
     let mut m = key.hmac();
     m.update(DIGEST_DOMAIN_LINK);

@@ -179,6 +179,11 @@ pub struct Meter {
     /// outside the mode. Upkeep: a refused checkpoint call may move it, and it is no part of the
     /// document's state.
     pub checkpoint_compaction_units: u64,
+    /// The Swap stages refused `MPCE-E1086` (`Refusal::CutSwapDeferred`) on this document since it
+    /// was made or loaded: a stage with records to apply while more than
+    /// [`crate::history::SWAP_STAGE_C_MAX_ABOVE_S`] changes lay above S. Upkeep, no part of the
+    /// document's state.
+    pub cut_swap_deferrals: u64,
 }
 
 /// One agent's counters: what the host's per-principal budget reads.

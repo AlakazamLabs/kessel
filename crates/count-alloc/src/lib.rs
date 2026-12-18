@@ -11,6 +11,14 @@
 //! `alloc` and `alloc_zeroed` by its size, every growing `realloc` by the growth. Frees are
 //! not subtracted, so the count is the total requested, an upper bound on the peak. Counts are
 //! per thread, so parallel tests don't see each other's allocations.
+//!
+//! Every test-build oracle (work a test build adds to check the shipped path, and no shipped build
+//! does: a second way to the same result, a clone kept to compare against, a check that allocates)
+//! runs inside [`uncounted`] wherever a measured call can reach it: built, checked and dropped
+//! there. A bound row measures the shipped path; an oracle's allocations in its count would hide
+//! a shipped regression under the bound's slack, or fake one when the oracle changes. A crate that
+//! has oracles can tell at the start of each oracle body whether it runs inside [`uncounted`]
+//! ([`in_uncounted`]) and count the ones that do not, for a row that wants none.
 #![deny(missing_docs)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -33,6 +41,8 @@ thread_local! {
     static ALLOCATOR_CALLS: Cell<u64> = const { Cell::new(0) };
     static CAPTURE: Cell<bool> = const { Cell::new(false) };
     static SITES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    // how many `uncounted` calls this thread is inside now (`in_uncounted`)
+    static UNCOUNTED: Cell<u32> = const { Cell::new(0) };
 }
 
 fn call() {
@@ -139,6 +149,33 @@ pub fn measure<R>(f: impl FnOnce() -> R) -> (R, usize) {
     let r = f();
     ON.with(|on| on.set(false));
     (r, BYTES.with(|b| b.get()))
+}
+
+/// Run `f` with this thread's counts paused, then put them back as they were: nothing `f`
+/// allocates, reallocates or frees is seen by a [`measure`], [`measure_allocator_calls`],
+/// [`measure_net`], [`measure_calls`], [`measure_peak`] or [`measure_counts`] around it. For a test
+/// build's own checking work (an oracle no shipped build runs) inside a measured call; whatever `f`
+/// allocates should be freed inside `f` too, or a later counted free nets it out. The process-wide
+/// tallies ([`Peak`], `live`) are not paused. Every test-build oracle a measured call can reach
+/// runs in here (the crate docs). Nests; the counts come back as they were even if `f` unwinds.
+pub fn uncounted<R>(f: impl FnOnce() -> R) -> R {
+    /// Puts the counts back and leaves the depth when `uncounted` returns or unwinds.
+    struct Resume(bool);
+    impl Drop for Resume {
+        fn drop(&mut self) {
+            let _ = UNCOUNTED.try_with(|d| d.set(d.get().saturating_sub(1)));
+            let _ = ON.try_with(|on| on.set(self.0));
+        }
+    }
+    UNCOUNTED.with(|d| d.set(d.get().saturating_add(1)));
+    let _resume = Resume(ON.with(|on| on.replace(false)));
+    f()
+}
+
+/// Whether this thread runs inside [`uncounted`] now: what an oracle body checks at its start, so
+/// a test build can count the oracles that run where a measure would see them.
+pub fn in_uncounted() -> bool {
+    UNCOUNTED.with(|d| d.get() > 0)
 }
 
 /// Run `f` and return its result with the allocator calls this thread made meanwhile (`alloc`,
@@ -276,6 +313,41 @@ pub fn peak_live() -> i64 {
 /// With [`Peak`] installed: the most live bytes since the last [`peak_reset`].
 pub fn peak_top() -> i64 {
     PEAK_TOP.load(Ordering::Relaxed)
+}
+
+static PEAK_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+thread_local! {
+    // whether this thread holds `PEAK_SERIAL` (through a `PeakSerial`)
+    static PEAK_HELD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// With [`Peak`] installed: THE one lock for every test row that reads the counter. [`Peak`]
+/// counts every thread's bytes, so rows measuring at once (a parallel test runner) count each
+/// other's; a row holds this for its whole run, and checks [`peak_serial_held`] before each read.
+/// Poison-tolerant: a row that panicked does not stop the rows after it.
+pub fn peak_serial() -> PeakSerial {
+    let guard = PEAK_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    PEAK_HELD.with(|h| h.set(true));
+    PeakSerial { _guard: guard }
+}
+
+/// [`peak_serial`]'s lock, held until dropped (bind it to a named variable, not `_`).
+#[must_use = "the lock is released when this is dropped"]
+pub struct PeakSerial {
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for PeakSerial {
+    fn drop(&mut self) {
+        let _ = PEAK_HELD.try_with(|h| h.set(false));
+    }
+}
+
+/// Whether this thread holds [`peak_serial`]'s lock: a row's premise before it reads [`Peak`]'s
+/// counter.
+pub fn peak_serial_held() -> bool {
+    PEAK_HELD.with(|h| h.get())
 }
 
 static TALLY_ON: AtomicBool = AtomicBool::new(false);

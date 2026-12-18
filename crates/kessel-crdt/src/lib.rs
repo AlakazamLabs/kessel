@@ -88,7 +88,8 @@
 //!
 //! A store fault is never named `MPCE-E1018`: a last record that is read and fails its own checksum
 //! is `MPCE-E561`, and one whose MAC fails at its index `MPCE-E575` (`MPCE-E567` for a checkpoint
-//! record).
+//! record). A whole one that another document wrote under higher limits, over a limit in force here,
+//! is `MPCE-E1083`, as a load of it answers.
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
@@ -97,6 +98,20 @@ pub mod codec;
 // under `fuzzing` (not a test build): the same destructure, nothing recorded
 #[cfg(fuzzing)]
 macro_rules! classified {
+    ($v:expr, $S:ident { read: [$($(#[$rm:meta])* $r:ident),* $(,)?], excluded: [$($(#[$xm:meta])* $x:ident),* $(,)?] }) => {
+        let $S { $($(#[$rm])* $r: _,)* $($(#[$xm])* $x: _,)* } = $v;
+    };
+}
+
+/// Every build, the product build included (the Swap's Stage B calls the digest):
+/// `cut_state_digest`'s field guard
+/// (`engine_cut_digest.rs`). Destructures `$v` (a `&$S`) naming every field, with no `..`: a
+/// new field of `$S` fails every build until it is hashed (`read`) or set aside by name
+/// (`excluded`) at the digest's walk. A struct with a field behind a feature's `cfg` is
+/// destructured the same way written out at its site, the field carrying the same `cfg`, so no
+/// feature `cfg` sits inside this macro's tokens (`engine_cut_digest.rs`'s docs). Records nothing
+/// (the destructure is the guard).
+macro_rules! digest_fields {
     ($v:expr, $S:ident { read: [$($(#[$rm:meta])* $r:ident),* $(,)?], excluded: [$($(#[$xm:meta])* $x:ident),* $(,)?] }) => {
         let $S { $($(#[$rm])* $r: _,)* $($(#[$xm])* $x: _,)* } = $v;
     };
@@ -157,6 +172,25 @@ macro_rules! lp_span {
 // expands to nothing; nothing is measured
 macro_rules! lp_count {
     ($p:ident, $n:expr) => {{}};
+}
+
+// evaluates the expression; nothing is measured
+macro_rules! swph {
+    ($l:expr, $e:expr) => {{
+        $e
+    }};
+}
+
+// evaluates the expression; nothing is measured
+macro_rules! swph_acc {
+    ($l:expr, $e:expr) => {{
+        $e
+    }};
+}
+
+// expands to nothing; nothing is measured
+macro_rules! swph_scope {
+    ($l:expr) => {};
 }
 
 // expands to nothing; nothing is measured

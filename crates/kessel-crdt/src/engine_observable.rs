@@ -44,13 +44,17 @@
 //! - The host's storage as this replica took it: `Store.epoch`, `Store.header`, `Store.index`,
 //!   `Store.full`, `Store.names`, `Store.bare_logs`, `Store.limits`, `Store.walk_raw` (test builds'
 //!   count of the raw walk units the store's checks walked), `Store.load_raise` (the host's raise of a
-//!   record's walk ceiling),
+//!   record's walk ceiling), `Store.last_non_log_stable` and `Store.index_commit` (both derived
+//!   from `Store.index`: one past the last record that is neither a log nor a stable record, and a
+//!   running SHA-256 over each record's position, CRC and kind),
 //!   `Store.write_mutant`, `Store.pending`, `Store.credit`, `Store.ckpt_records`,
-//!   `Store.ckpt_decoded`, `Store.replay_decoded`, `Store.line_checked`, `Store.own_edit`,
+//!   `Store.ckpt_decoded`, `Store.replay_decoded`, `Store.line_checked`, `Store.own_edit`, `Store.own_body`,
 //!   `Store.step9`, `Store.mac_key`,
 //!   `Store.last_purge`, `Store.settled_through`, `Store.runs_taken`, `Store.runs_settled`,
 //!   `Store.adopted`, `Store.forked`; `Store.ckpt_bytes` (a load's working state: a checkpoint's field and
-//!   the content its records showed, set only mid-load while its parts come in, `None` after).
+//!   the content its records showed, set only mid-load while its parts come in, `None` after);
+//!   `Store.text_note` (a load's scratch: S7's note of the text its records hold, emptied when
+//!   the load's first pass ends).
 //! - The stamped-log store's chain and S record: `Store.links` (record 0's MAC link
 //!   chain, MAC bytes only), `Store.loaded_links` (after a restamp, the chain the host's records are
 //!   still sealed under), `Store.s_record` (the latest S record's index, a record position; S is
@@ -314,6 +318,7 @@ fn graph_form(g: &Graph) -> Vec<(String, String)> {
                 hits,
                 deferred_units,
                 ckpt_compaction,
+                swap_deferrals,
                 // the checkpoint gauge's counters (`Meter::checkpoint_bytes_bound`): sizes, never state
                 ckpt_change_bytes,
                 max_agent,
@@ -328,7 +333,9 @@ fn graph_form(g: &Graph) -> Vec<(String, String)> {
             log,
             AgentLog {
                 read: [entries, stable, ext, pfx],
-                excluded: [charged, debited]
+                // ext_child: derived from the held changes (a reopened document may lack a mark
+                // on a change straddling S; the walks read them the same either way)
+                excluded: [charged, debited, ext_child]
             }
         );
         agents += &format!(

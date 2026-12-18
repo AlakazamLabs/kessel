@@ -20,7 +20,7 @@ const KIND_STAMPED_LOG: u8 = 0x06; // stamped-log stores (required bit 3)
 const KIND_STABLE: u8 = 0x07; // an S record (stamped-log stores)
 
 /// The least bytes a header extension takes: tag 1, length 1, one byte.
-const MIN_EXT_BYTES: usize = 3;
+pub(crate) const MIN_EXT_BYTES: usize = 3;
 
 /// The least bytes a record takes: header 10, epoch 1, kind 1, len 1, checksum 4, and a
 /// compaction body of 2 (a header body is ≥ 35, a log body ≥ 7).
@@ -288,7 +288,12 @@ fn crc_t(k: usize, b: u8) -> u32 {
 
 /// CRC-32C of `bytes`: a word (8 bytes) at a time, the rest a byte at a time.
 pub fn crc32c(bytes: &[u8]) -> u32 {
-    let mut c = !0u32;
+    !crc32c_on(!0u32, bytes)
+}
+
+/// [`crc32c`]'s register carried over `bytes` (no pre- or post-inversion): `crc32c(a ++ b)` is
+/// `!crc32c_on(crc32c_on(!0, a), b)`, so a long input can be checked a piece at a time.
+pub(crate) fn crc32c_on(mut c: u32, bytes: &[u8]) -> u32 {
     let (words, rest) = bytes.as_chunks::<8>();
     let (t6, t7) = (6, 7);
     for w in words {
@@ -306,7 +311,7 @@ pub fn crc32c(bytes: &[u8]) -> u32 {
     for &b in rest {
         c = crc_t(0, (c as u8) ^ b) ^ (c >> 8);
     }
-    !c
+    c
 }
 
 // --- decoding
@@ -619,6 +624,9 @@ fn read_record<'a>(
     })
 }
 
+/// The most records the record list's first growth makes room for ([`grow_records`]).
+pub(crate) const FIRST_RECORDS: usize = 4;
+
 /// The record list's next capacity when it is full (`len` records, `cap` room), charged in full to
 /// `budget` before the caller reserves it: it grows geometrically, never past one record per
 /// [`MIN_RECORD_BYTES`] of input. The streaming checkpoint reader charges the first growth alike.
@@ -628,7 +636,7 @@ pub(crate) fn grow_records(
     input_len: usize,
     budget: &mut Budget,
 ) -> Result<usize, DecodeRefusal> {
-    let cap = cap.saturating_mul(2).max(4).min(
+    let cap = cap.saturating_mul(2).max(FIRST_RECORDS).min(
         input_len
             .checked_div(MIN_RECORD_BYTES)
             .unwrap_or(0)

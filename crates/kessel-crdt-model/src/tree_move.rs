@@ -406,7 +406,7 @@ impl From<TreeError> for MoveError {
     }
 }
 
-/// The model or one of the Quint model's mutants (`VARIANT` in `tree.qnt`). Mutants exist to
+/// The model or one of the Quint model's mutants (its `VARIANT`). Mutants exist to
 /// prove the fixtures and property tests have teeth; real replicas use `Correct`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, PartialOrd, Ord)]
 pub enum Variant {
@@ -445,7 +445,6 @@ impl Variant {
         Variant::CompactTreeStructure,
     ];
 
-    /// The name of the variant in `tree.qnt`.
     pub fn quint_name(self) -> &'static str {
         match self {
             Variant::Correct => "correct",

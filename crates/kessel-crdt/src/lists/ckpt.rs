@@ -150,7 +150,7 @@ impl Slots {
         while let Some(v) = stack.pop() {
             match v {
                 V::Emit(x, p, side) => {
-                    let ro = self.nodes.get(&x).ok_or(bug("a slot's node"))?.ro;
+                    let ro = self.nodes.get(&x).ok_or(bug("a slot's node"))?.ro();
                     out.push(SlotAt {
                         id: x,
                         parent: p,
@@ -160,13 +160,13 @@ impl Slots {
                 }
                 V::Enter(x, p, side) => {
                     let n = self.nodes.get(&x).ok_or(bug("a slot's node"))?;
-                    for &c in n.right.iter().rev() {
+                    for &c in n.right().iter().rev() {
                         stack.push(V::Enter(c, x, KSide::Right));
                     }
                     if x != ROOT {
                         stack.push(V::Emit(x, p, side));
                     }
-                    for &c in n.left.iter().rev() {
+                    for &c in n.left().iter().rev() {
                         stack.push(V::Enter(c, x, KSide::Left));
                     }
                 }
@@ -179,17 +179,17 @@ impl Slots {
     }
 }
 
-fn dels_of(m: &BTreeMap<RawId, (Stamp, bool)>) -> R<Vec<ExistenceWrite>> {
-    m.iter()
-        .map(|(id, (st, _))| Ok(ExistenceWrite::delete(eid(*id)?, st.0)))
+fn dels_of(el: &Elem) -> R<Vec<ExistenceWrite>> {
+    el.dels()
+        .map(|(id, st, _)| Ok(ExistenceWrite::delete(eid(id)?, st.0)))
         .collect()
 }
 
-fn undels_of(m: &BTreeMap<RawId, (Stamp, Box<[RawId]>)>) -> R<Vec<ExistenceWrite>> {
-    m.iter()
-        .map(|(id, (st, c))| {
+fn undels_of(el: &Elem) -> R<Vec<ExistenceWrite>> {
+    el.undels()
+        .map(|(id, st, c)| {
             Ok(ExistenceWrite::undel(
-                eid(*id)?,
+                eid(id)?,
                 st.0,
                 c.iter().map(|d| eid(*d)).collect::<R<Vec<_>>>()?,
             ))
@@ -221,23 +221,21 @@ impl ListRoot {
             let mut x = ListElem::new(
                 eid(*id)?,
                 el.key.as_str().to_owned(),
-                el.ins.0 .0,
-                to_content(&el.val.2),
+                el.ins.lam,
+                to_content(&el.value),
             );
             x.moves = mv.into_iter().map(eid).collect::<R<Vec<_>>>()?;
-            x.pos = write(el.pos)?;
-            x.val = write((el.val.0, el.val.1))?;
-            x.dels = dels_of(&el.dels)?;
-            x.undels = undels_of(&el.undels)?;
+            x.pos = write(el.pos())?;
+            x.val = write(el.val())?;
+            x.dels = dels_of(el)?;
+            x.undels = undels_of(el)?;
             x.drops = el
-                .drops
-                .iter()
-                .map(|(d, st)| Ok(DropWrite::new(eid(*d)?, st.0)))
+                .drops()
+                .map(|(d, st)| Ok(DropWrite::new(eid(d)?, st.0)))
                 .collect::<R<Vec<_>>>()?;
             x.restores = el
-                .restores
-                .iter()
-                .map(|(w, r)| Ok(RestoreEntry::new(eid(*w)?, eid(*r)?)))
+                .restores()
+                .map(|(w, r)| Ok(RestoreEntry::new(eid(w)?, eid(r)?)))
                 .collect::<R<Vec<_>>>()?;
             elems.push(x);
         }
@@ -447,24 +445,26 @@ impl ListRoot {
                 ok(g.has(raw(x.write)) && g.has(raw(x.restored)))?;
                 restores.insert(raw(x.write), raw(x.restored));
             }
-            let key = Key::checked(e.key.clone());
-            let mut el = Elem {
-                key: key.clone(),
-                ins,
-                pos,
-                val: (val_w.0, val_w.1, to_value(&e.value)),
-                dels,
-                undels,
-                drops,
-                restores,
-                ex: None,
+            let el = Elem {
+                key: Key::checked(e.key.clone()),
+                ins: Write::of(ins),
+                pos: Write::later(pos, ins),
+                val: Write::later(val_w, ins),
+                value: to_value(&e.value),
+                // (its existence cache built once, from the finished maps)
+                hist: Hist::of(dels, undels, drops, restores),
             };
-            // the existence cache, built once from the element's finished maps (O(its history))
-            el.ex = el.cache_by_scan();
             root.elems.insert(id, el);
-            let v = root.by_key.entry_or_insert_with(&key, Vec::new);
-            let at = v.partition_point(|x| *x < ins);
-            v.insert(at, ins);
+        }
+        // the key index in its own order: its leaves come out full
+        let mut keys: Vec<(&str, RawId)> =
+            elems.iter().map(|e| (e.key.as_str(), raw(e.id))).collect();
+        keys.sort_unstable();
+        for (k, id) in keys {
+            let ins = root.elems.get(&id).ok_or_else(bad)?.ins();
+            let v = root.by_key.entry_or_insert_with(k, Ids::default);
+            let at = v.partition_point(|x| below(&root.elems, *x, ins));
+            v.insert(at, id);
         }
         // an agent's existence lamports rise at least one per seq (`Graph::lamport_ceiling`'s
         // reason), which holds below the prefix too: this section's, in seq order
@@ -515,11 +515,7 @@ impl ListRoot {
         // the meter's by-difference counters, counted whole
         root.slots.recount_children();
         root.extra_bytes = root.elems.iter().map(|(_, e)| e.own_heap()).sum::<u64>()
-            + root
-                .by_key
-                .values()
-                .map(|v| (v.capacity() * std::mem::size_of::<(Stamp, RawId)>()) as u64)
-                .sum::<u64>();
+            + root.by_key.values().map(Ids::heap).sum::<u64>();
         Ok(root)
     }
 
@@ -527,23 +523,14 @@ impl ListRoot {
     /// in FugueMax's sibling order, and the list the tree's in-order walk.
     fn verified(order: &[SlotAt], index: &BTreeMap<RawId, usize>) -> R<Slots> {
         let mut slots = Slots::default();
-        for s in order {
-            slots.nodes.insert(
-                s.id,
-                Node {
-                    ro: s.ro,
-                    left: Vec::new(),
-                    right: Vec::new(),
-                },
-            );
+        // (by ID, the nodes' own order: their leaves come out full)
+        for &i in index.values() {
+            let s = order.get(i).ok_or_else(bad)?;
+            slots.nodes.insert(s.id, Node::new(s.ro));
         }
         for s in order {
             let n = slots.nodes.get_mut(&s.parent).ok_or_else(bad)?;
-            if s.side == KSide::Left {
-                n.left.push(s.id)
-            } else {
-                n.right.push(s.id)
-            }
+            n.insert(s.side, usize::MAX, s.id);
         }
         let pos = |x: Option<RawId>| -> R<usize> {
             match x {
@@ -553,12 +540,12 @@ impl ListRoot {
         };
         for (_, n) in slots.nodes.iter() {
             // left siblings by ID; right siblings: the later right origin first, then by ID
-            ok(n.left.windows(2).all(|w| matches!(w, [a, b] if a < b)))?;
-            for w in n.right.windows(2) {
+            ok(n.left().windows(2).all(|w| matches!(w, [a, b] if a < b)))?;
+            for w in n.right().windows(2) {
                 let [a, b] = w else { continue };
                 let (ra, rb) = (
-                    pos(slots.nodes.get(a).ok_or_else(bad)?.ro)?,
-                    pos(slots.nodes.get(b).ok_or_else(bad)?.ro)?,
+                    pos(slots.nodes.get(a).ok_or_else(bad)?.ro())?,
+                    pos(slots.nodes.get(b).ok_or_else(bad)?.ro())?,
                 );
                 ok(ra > rb || (ra == rb && a < b))?;
             }
@@ -585,6 +572,7 @@ impl Slots {
             Token(Tok, RawId),
         }
         let mut b = TourBuilder::new(seq.len().saturating_mul(3));
+        b.slots(self.nodes.keys().filter(|s| *s != ROOT));
         let mut slots = seq.iter();
         let mut stack = vec![V::Enter(ROOT)];
         // as `walk_unchecked`: every slot is entered from its one parent
@@ -600,19 +588,19 @@ impl Slots {
                 V::Token(t, x) => b.push(t, x, x, false, false).ok_or_else(bad)?,
                 V::Enter(x) => {
                     let n = self.nodes.get(&x).ok_or_else(bad)?;
-                    if x != ROOT && !n.right.is_empty() {
+                    if x != ROOT && !n.right().is_empty() {
                         stack.push(V::Token(Tok::Close, x));
                     }
-                    for &c in n.right.iter().rev() {
+                    for &c in n.right().iter().rev() {
                         stack.push(V::Enter(c));
                     }
                     if x != ROOT {
                         stack.push(V::Token(Tok::Slot, x));
                     }
-                    for &c in n.left.iter().rev() {
+                    for &c in n.left().iter().rev() {
                         stack.push(V::Enter(c));
                     }
-                    if x != ROOT && !n.left.is_empty() {
+                    if x != ROOT && !n.left().is_empty() {
                         stack.push(V::Token(Tok::Open, x));
                     }
                 }
@@ -639,17 +627,17 @@ impl Slots {
                     id: x,
                     parent: p,
                     side,
-                    ro: self.nodes.get(&x).ok_or_else(bad)?.ro,
+                    ro: self.nodes.get(&x).ok_or_else(bad)?.ro(),
                 }),
                 V::Enter(x, p, side) => {
                     let n = self.nodes.get(&x).ok_or_else(bad)?;
-                    for &c in n.right.iter().rev() {
+                    for &c in n.right().iter().rev() {
                         stack.push(V::Enter(c, x, KSide::Right));
                     }
                     if x != ROOT {
                         stack.push(V::Emit(x, p, side));
                     }
-                    for &c in n.left.iter().rev() {
+                    for &c in n.left().iter().rev() {
                         stack.push(V::Enter(c, x, KSide::Left));
                     }
                 }

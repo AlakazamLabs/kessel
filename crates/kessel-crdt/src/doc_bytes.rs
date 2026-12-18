@@ -125,3 +125,51 @@ pub(crate) fn sections_bytes(roots: &[RootSection]) -> u64 {
         })
         .fold(0, u64::saturating_add)
 }
+
+/// The longest string of `rec` that `Limits::string_bytes_per_op` bounds: one insert's text, one
+/// stored run's, or one list or map value's.
+pub(crate) fn longest_string(rec: &crate::codec::Record) -> u64 {
+    use crate::codec::RecordBody as B;
+    let of_text = |roots: &[CheckpointRoot]| {
+        let runs = roots.iter().flat_map(|r| r.runs.iter());
+        runs.map(|r| r.text.as_ref().map_or(0, |t| t.len() as u64))
+            .max()
+    };
+    let of_keys = |keys: &mut dyn Iterator<Item = &MapKeyWrite>| {
+        keys.map(|k| match &k.kind {
+            MapKeyKind::Value(v) => value_bytes(v),
+            _ => 0,
+        })
+        .max()
+    };
+    // `if let`, not a `match` with a catch-all arm: the codec's `SectionBody` is
+    // `#[non_exhaustive]`, so a `match` here needs one, and that arm is unreachable wherever the
+    // codec is in the same crate without tree sections. Every other kind holds no such string.
+    let of_sections = |roots: &[RootSection]| {
+        let each = roots.iter().map(|s| {
+            if let SectionBody::List(l) = &s.body {
+                l.elems.iter().map(|e| value_bytes(&e.value)).max()
+            } else if let SectionBody::Map(m) = &s.body {
+                let inner = m.inner.iter().map(|k| &k.keyw);
+                let nested = m.nested.iter().flat_map(|n| n.keys.iter());
+                of_keys(&mut m.keys.iter().chain(inner).chain(nested))
+            } else {
+                None
+            }
+        });
+        each.flatten().max()
+    };
+    let longest = match &rec.body {
+        B::Log { body, .. } | B::StampedLog { body, .. } => {
+            let ops = body.runs.iter().flat_map(|r| &r.segments);
+            ops.filter(|s| !s.is_merge())
+                .map(|s| segment_bytes(s, &crate::codec::DEFAULT_LIMITS))
+                .max()
+        }
+        B::Checkpoint(c) => of_text(&c.roots),
+        B::StructuredCheckpoint(c) => of_text(&c.text.roots).max(of_sections(&c.roots)),
+        B::CheckpointPart(p) => of_sections(&p.roots),
+        _ => None,
+    };
+    longest.unwrap_or(0)
+}

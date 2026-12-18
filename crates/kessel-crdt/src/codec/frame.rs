@@ -133,6 +133,14 @@ pub(crate) fn walk_update(input: &[u8], body: &Body, limits: &Limits) -> bool {
     walk_update_body(&mut r, body, limits, &mut budget) && r.finish().is_ok()
 }
 
+/// [`walk_update`] of an update's sections without their frame (a record holds them so), with no
+/// more budget than the frame would have.
+pub(crate) fn walk_sections(secs: &[u8], body: &Body, limits: &Limits) -> bool {
+    let mut budget = Budget::for_input(secs.len(), limits);
+    let mut r = Reader::new(secs, 0);
+    walk_update_body(&mut r, body, limits, &mut budget) && r.finish().is_ok()
+}
+
 pub(crate) fn write_update(b: &Body) -> Vec<u8> {
     let mut w = Writer::default();
     write_body(&mut w, b, BodyKind::Update);

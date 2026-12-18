@@ -16,10 +16,10 @@
 //! types (`AgentId`, `EventId`, `Version`, `ApplyPos`, ...) appear only in `bridge.rs`, which
 //! is where the graph meets the public API.
 //!
-//! - Seqs are gap-free per agent from 0 (`core.qnt`'s `seqContiguous`), and an agent's events
-//!   are causally ordered: `(a, s − 1)` is in the past of `(a, s)` (core.qnt's comment on
-//!   `seqContiguous`). A gap is `MissingDeps` of the first missing seq; an agent that forks its
-//!   own line (a run whose predecessor is not in its past) is `Equivocation`.
+//! - Seqs are gap-free per agent from 0, and an agent's events are causally ordered:
+//!   `(a, s − 1)` is in the past of `(a, s)`. A gap is `MissingDeps` of the first missing seq;
+//!   an agent that forks its own line (a run whose predecessor is not in its past) is
+//!   `Equivocation`.
 //! - [`ApplyPos`](crate::codec::id::ApplyPos) advances by one per change that adds events
 //!   and never otherwise.
 #![allow(dead_code)] // the engine calls most of it; tests use all of it

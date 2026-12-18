@@ -195,8 +195,7 @@ impl<K, V> View<K, V> {
     }
 }
 
-/// The read rule. `Correct` is the model; the others are mutants (consistent implementations
-/// of a wrong rule, as reg.qnt's rule variants), kept so that replays and tests have teeth.
+/// The read rule.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ReadRule {
     Correct,

@@ -3,8 +3,8 @@
 //! the chain. It is **built only when a placement walk passes `RootText::WALK_STEPS`**, once for a
 //! document's life in memory, and from then on kept by every integrate and collapse: a document
 //! with no long chain pays nothing. The charge is a function of the tree alone (the walk's first
-//! steps, then a fixed charge), the same whether a replica's tour exists yet, so E960 never
-//! differs between replicas.
+//! steps, then a fixed charge), the same whether a replica's tour exists yet, so E960 for a placement never
+//! differs between replicas (for the placement alone: the graph's walks are metered by what they visit).
 //!
 //! **Nodes are segments of an implicit chain**, not the rope's runs: consecutive elements of which
 //! no inner one has an explicit child. A run's inner element can have an explicit right child

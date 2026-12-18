@@ -236,6 +236,21 @@ impl Graph {
 
     /// Collapse every agent's changes wholly inside S into its prefix.
     pub(crate) fn compact(&mut self) {
+        // with no cancel nothing is polled: the walk can't refuse
+        let r = self.compact_polled(None, &mut 0, crate::history::CancelWalk::CommitStable);
+        debug_assert!(r.is_ok(), "an unpolled compaction refused");
+    }
+
+    /// [`Graph::compact`] on the Swap's throw-away pre-encode copy (only: `cancel` `Some`): its
+    /// cancel polled every [`crate::history::CANCEL_POLL_STRIDE`] changes walked (`walk`, one
+    /// count `ticks` with the step's other walks; `MPCE-E1082`). A cancel leaves the graph part
+    /// compacted: the caller drops the copy, never keeps it.
+    pub(crate) fn compact_polled(
+        &mut self,
+        cancel: Option<&crate::history::CutCancel>,
+        ticks: &mut u64,
+        walk: crate::history::CancelWalk,
+    ) -> Result<(), crate::refusal::Refusal> {
         let keys: Vec<u64> = self.agents.keys().collect();
         // C's maximal events after this compaction: the old ones and the dropped changes' ends,
         // less every event a dropped change names as a parent or follows on its own line (an
@@ -249,6 +264,7 @@ impl Graph {
         let mut covered: BTreeSet<RawId> = BTreeSet::new();
         for (a, log) in self.agents.iter() {
             for e in log.entries.iter().take_while(|e| e.end() <= log.stable) {
+                crate::history::stride_tick(cancel, ticks, walk)?;
                 cand.insert(RawId::new(*a, e.end() - 1));
                 covered.extend(e.parents.iter().copied());
                 if e.start > 0 {
@@ -256,7 +272,12 @@ impl Graph {
                 }
             }
         }
-        let c_max: BTreeSet<RawId> = cand.difference(&covered).copied().collect();
+        // polled per candidate (one agent's changes may be every candidate: sw)
+        let mut c_max: BTreeSet<RawId> = BTreeSet::new();
+        for id in cand.difference(&covered) {
+            crate::history::stride_tick(cancel, ticks, walk)?;
+            c_max.insert(*id);
+        }
         let mut dropped = 0u64;
         let mut ckpt_dropped = 0u64;
         // debug builds: every parent a compacted change names, for the closure check at the end
@@ -277,6 +298,7 @@ impl Graph {
             let want = p.recent.len().saturating_add(i).min(RECENT);
             p.recent.reserve_exact(want.saturating_sub(p.recent.len()));
             for e in log.entries.iter().take(i) {
+                crate::history::stride_tick(cancel, ticks, walk)?;
                 #[cfg(debug_assertions)]
                 named.extend(e.parents.iter().copied());
                 // the change's structure digest is not kept: computed here, once, as it joins the
@@ -309,15 +331,15 @@ impl Graph {
             }
             let mut entries = ChunkVec::default();
             for e in log.entries.iter_from(i) {
+                crate::history::stride_tick(cancel, ticks, walk)?;
                 entries.push(e.clone());
             }
             // the gauge's listed changes: the dropped ones leave it
-            let gone: u64 = log
-                .entries
-                .iter()
-                .take(i)
-                .map(|e| super::metering::ckpt_entry_bytes(a, e))
-                .sum();
+            let mut gone = 0u64;
+            for e in log.entries.iter().take(i) {
+                crate::history::stride_tick(cancel, ticks, walk)?;
+                gone += super::metering::ckpt_entry_bytes(a, e);
+            }
             ckpt_dropped = ckpt_dropped.saturating_add(gone);
             let mut ext = ChunkVec::default();
             for s in log.ext.iter().filter(|s| **s >= p.next) {
@@ -325,11 +347,13 @@ impl Graph {
             }
             log.entries = entries;
             log.ext = ext;
+            // the marks of the dropped changes go with them
+            log.prune_ext_child(p.next);
             log.pfx = Some(Box::new(p));
             dropped += i as u64;
         }
         if dropped == 0 {
-            return;
+            return Ok(());
         }
         // every prefix's top: maximal in C or not (an agent that didn't compact now may have
         // lost its maximality to another's dropped change)
@@ -345,6 +369,7 @@ impl Graph {
         // has no change of its own to drop); O(the covered events), never the whole floor
         bench_count!(CompactFloorM, covered.len());
         for e in &covered {
+            crate::history::stride_tick(cancel, ticks, walk)?;
             if let Some(f) = self.floor.get_mut(&e.agent) {
                 if f.c_max() && f.next.checked_sub(1) == Some(e.seq) {
                     f.set_c_max(false);
@@ -363,6 +388,7 @@ impl Graph {
             .saturating_add(super::work::units(0, 0, m).saturating_mul(dropped));
         let mut order = ChunkVec::default();
         for &(a, s) in self.order.iter() {
+            crate::history::stride_tick(cancel, ticks, walk)?;
             if !self.agents.get(&a).is_some_and(|l| l.compacted(s)) {
                 order.push((a, s));
             }
@@ -375,12 +401,13 @@ impl Graph {
             .map(|(_, l)| l.prefix().max_at.get())
             .max()
             .unwrap_or(0);
-        self.trim_cut_index();
-        self.heap = self.recount_heap();
+        swph_acc!("cs.trim_cut_index", self.trim_cut_index());
+        self.heap = swph_acc!("cs.recount_heap", self.recount_heap());
         #[cfg(debug_assertions)]
         if let Err(e) = self.compacted_closed(&named) {
             panic!("compaction left C open: {e}");
         }
+        Ok(())
     }
 
     /// Right after a compaction: every agent's compacted prefix ends
@@ -460,7 +487,7 @@ impl Graph {
             + self.pos_index.heap_bytes()
             + self.floor.heap_bytes()) as u64;
         for (_, l) in self.agents.iter() {
-            h += (l.entries.heap_bytes() + l.ext.heap_bytes()) as u64;
+            h += (l.entries.heap_bytes() + l.ext.heap_bytes() + l.ext_child_bytes()) as u64;
             if let Some(p) = &l.pfx {
                 h += (std::mem::size_of::<Prefix>()
                     + p.recent.capacity() * std::mem::size_of::<(u64, u64)>())

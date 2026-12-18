@@ -142,8 +142,16 @@
 //! |---|---|
 //! | `E560 store_newer` | a record's format isn't this build's (`StoreNewer`), or the header sets a required feature bit this build doesn't know (`StoreNewerFeatures`, with the unknown bits) |
 //! | `E561 store_corrupt` | an entry fails the door (checksum, structure, magic, an unknown kind), holds no record or more than one, or can't be read |
+//! | `E1083 store_record_over_limit` | a whole, undamaged record (its header's length the entry's, its checksum right) over a limit in force: `record_bytes`, or `string_bytes_per_op` |
 //! | `E562 store_torn` | the **last** entry is cut short (or empty): a crash mid-append |
 //! | `E564 wrong_engine` | another engine's records |
+//!
+//! **Damage or a limit.** `E561` means damage only. A good record over a limit
+//! in force names the limit (`E1083`) wherever it is met: at the load (`door_refusal`) and on
+//! every read back of a record this store took (`Store::decode_entry`, the one function that
+//! decides it: a read back, a recompute's header and records, a checkpoint's fallback read, a
+//! cut's reseal). No shipped build lowers a store's limits after its load, so today only test
+//! builds (`Store::set_limits`) meet a good record over a limit on a read back.
 //!
 //! A purge's compaction markers are sealed the same way and list each rewritten
 //! record's new MAC tag; a record is checked against its LATEST marker, so an in-place un-purge (its
@@ -153,6 +161,11 @@
 //! an older copy of the store undoes every purge after that point. Erasure is guaranteed against
 //! in-place edits, not against restoring old copies: old copies hold the content anyway, and erasing
 //! backups is the host's operational job.
+//!
+//! **Costs, named.** Each record taken steps the link chain once (one HMAC; `Links`). E575's
+//! check after a load's pass reads no record back: it holds each record's tag as the pass took
+//! it, about 16 B a record of a stamped store at the open's peak, never resident (dropped before
+//! the replay).
 //!
 //! **Digests.** A log record holds its runs' structure and content, so every keyed digest
 //! is recomputed from the records under the key the host passes in; none is
@@ -168,7 +181,8 @@ use crate::codec::format::{
 };
 use crate::codec::id::{AgentId, ApplyPos, Epoch, EventId};
 use crate::codec::{
-    encode, Body, Canonical, Codec, DecodeRefusal, Door, Limits, Record, RecordBody, Untrusted,
+    encode, Body, Canonical, Codec, ContentPiece, DecodeRefusal, Door, Limits, Record, RecordBody,
+    Segment, Untrusted,
 };
 
 use crate::admit::{Admission, DigestKey, StoreNonce, StoreSecret};
@@ -245,6 +259,9 @@ pub(crate) enum StoreMutant {
     /// reads the kept records from): a record the host's store holds past the document's is left
     /// out of the new generation.
     AdoptSkipsIndexCheck,
+    /// An index push leaves the index commit unstepped: the Swap's stage
+    /// must refuse, never install, when its fold of the caught-up records and the commit differ.
+    CommitSkipsPushStep,
 }
 
 /// What the store keeps of record `i`: an index entry, never the record's content. The bytes
@@ -437,7 +454,8 @@ const fn decode_oracle() -> bool {
     false
 }
 
-fn crc_of(bytes: &[u8]) -> u32 {
+/// A record's stored CRC-32C: its last four bytes, little-endian (0 for a shorter one).
+pub(crate) fn crc_of(bytes: &[u8]) -> u32 {
     match bytes.len().checked_sub(4).and_then(|n| bytes.get(n..)) {
         Some([a, b, c, d]) => u32::from_le_bytes([*a, *b, *c, *d]),
         _ => 0,
@@ -456,6 +474,26 @@ fn mac_tag(kind: Option<KeptKind>, entry: &[u8]) -> Option<[u8; crate::codec::RE
         _ => return None,
     };
     mac.get(..crate::codec::RECORD_MAC_BYTES)?.try_into().ok()
+}
+
+/// A real tag of all zeros is not a case handled, and that is safe. A tag is the first 16 bytes of
+/// an HMAC-SHA-256 under the store's secret MAC key: all zero with probability 2^-128 a record, and
+/// no one without the key can steer it there (one who has the key can seal any record anyway).
+/// Were it ever to happen, the record would read as having no tag, and E575's check compares that
+/// with the tag the latest committed marker lists for it: no tag is never equal to a listed tag, so
+/// the check REFUSES (`E575` at that record, a store refused that was valid) unless the record is
+/// excused by an open purge, as any record is. Reading zeros as none can only turn a pass into a
+/// refusal, never a refusal into a pass: every record E575 refused before it still refuses. Test
+/// builds check each tag the check uses against the record read back as an `Option` (the old
+/// reading, `read_back_tag`; on every load but the rows that turn the oracle off), so a zero tag
+/// there would fail the oracle, not pass unseen.
+const NO_TAG: [u8; crate::codec::RECORD_MAC_BYTES] = [0; crate::codec::RECORD_MAC_BYTES];
+
+/// An entry of a load's list of E575 tags read back as an `Option` ([`NO_TAG`] is `None`).
+fn pass_tag(
+    t: [u8; crate::codec::RECORD_MAC_BYTES],
+) -> Option<[u8; crate::codec::RECORD_MAC_BYTES]> {
+    (t != NO_TAG).then_some(t)
 }
 
 /// After a refusal at purge record `from` of a stamped-log store being loaded (`s`, through `from −
@@ -520,11 +558,23 @@ fn unpurged_after(
         })
 }
 
-/// How many records one sealed compaction marker names at most under `limits`: each costs at most
-/// a 10-byte index varint and its 16-byte tag, and 64 bytes cover the rest (the record header, the
-/// count, the marker's own MAC, the checksum).
+/// How many records one sealed compaction marker names at most under `limits`, by both bounds its
+/// encoding is checked against. Its length: each record costs at most a 10-byte index varint and its
+/// 16-byte tag, and 64 bytes cover the rest (the record header, the count, the marker's own MAC, the
+/// checksum). Its allocation: each record takes 24 bytes (an index and a tag) and, at 17 bytes or
+/// more, earns 17 times `alloc_per_input_byte`; only where that earns less than it takes (a bound of
+/// 0 or 1; the default is 64) does what `alloc_slack` leaves after the decoder's record list (at most
+/// 4 records for one record) bound it.
 pub(crate) fn marker_capacity(limits: &Limits) -> usize {
-    (limits.record_bytes.saturating_sub(64) / 26).max(1)
+    const TAG: usize = crate::codec::RECORD_MAC_BYTES;
+    let by_bytes = limits.record_bytes.saturating_sub(64) / (10 + TAG);
+    let takes = std::mem::size_of::<RecordIndex>() + TAG;
+    let short = takes.saturating_sub(limits.alloc_per_input_byte.saturating_mul(1 + TAG));
+    let spare = limits
+        .alloc_slack
+        .saturating_sub(4 * std::mem::size_of::<Record>());
+    let by_alloc = spare.checked_div(short).unwrap_or(usize::MAX);
+    by_bytes.min(by_alloc).max(1)
 }
 
 /// What kind of record `rec` is.
@@ -605,9 +655,10 @@ const LINK_STRIDE: u64 = 1024;
 ///
 /// **Cost.** The links aren't stored: one per [`LINK_STRIDE`] records is kept (32 bytes each,
 /// shared by a fork until it appends), and the last one computed. Each record taken (an append, or
-/// a record read on a load) steps the last one once: one HMAC. A link anywhere else (a purge's
-/// rewrite of an earlier record) steps from the nearest kept one: at most `LINK_STRIDE − 1` HMACs
-/// (about a millisecond) per record rewritten.
+/// a record read on a load) steps the last one once: one HMAC. A link anywhere else steps from the
+/// nearest kept one: at most `LINK_STRIDE − 1` HMACs (about a millisecond). A purge's rewrite
+/// carries the link on from one rewritten record to the next ([`CarriedLink`]), so all its links
+/// together cost at most the records between the first and the last it rewrites, and one such start.
 /// Its `Debug` is by hand and shows no link: each is an HMAC under the store's MAC key.
 #[derive(Clone)]
 pub(crate) struct Links {
@@ -617,6 +668,62 @@ pub(crate) struct Links {
     sparse: Arc<Vec<[u8; 32]>>,
     /// The highest link computed: `(j, link_j)`.
     last: (u64, [u8; 32]),
+}
+
+/// The index a Swap's stage replaced ([`Store::swap_stage_install`]), held by the build so the host
+/// drops it off the edit path. O(the old generation's records).
+pub(crate) struct RetiredIndex(RecordTable);
+
+impl RetiredIndex {}
+
+/// A Swap catch-up record ([`Store::swap_reseal`]): its new-generation bytes, and the old
+/// record's checksum and kind for Stage C's check against the live index.
+pub(crate) type SwapResealed = (Canonical, u32, KeptKind);
+
+/// The old chain a Swap catch-up verifies under, and the link its walk carries
+/// ([`Store::swap_reseal`]).
+pub(crate) type OldChainWalk<'a> = (&'a SwapChain, &'a mut CarriedLink);
+
+/// A Swap stage's install ([`Store::swap_stage_install`]): the
+/// replaced graph and index (the host drops both off the edit path).
+pub(crate) type SwapInstalled = (Graph, RetiredIndex);
+
+/// The old generation's chain as a Swap build's copy held it ([`Store::swap_chain`]): the chain
+/// the host's records are sealed under (`loaded_links` after a restamp, else `links`), as
+/// [`Store::stamped_mac_ok`] reads it.
+#[derive(Clone)]
+pub(crate) struct SwapChain {
+    links: Option<Links>,
+    loaded_links: Option<Links>,
+}
+
+impl SwapChain {
+    /// `link_{j−1}` of the old chain (`None` without a chain or a secret, or at record 0),
+    /// stepped from `carried` (the link the walk took last) when that is nearer than the chain's
+    /// own start, and carried on: a catch-up over rising records steps one
+    /// HMAC a record, never back from the chain's start (that was O(delta²) a round).
+    fn link_before(
+        &self,
+        key: Option<&MacKey>,
+        j: u64,
+        carried: &mut CarriedLink,
+    ) -> Option<[u8; 32]> {
+        let l = self.loaded_links.as_ref().or(self.links.as_ref())?;
+        let link = l.at_carried(key?, j.checked_sub(1)?, carried);
+        Some(link)
+    }
+}
+
+/// One digest the `AdoptSettle` loop settled: counted in `ADOPT_SETTLE_ITERS` in test builds,
+/// nothing otherwise (the count stays outside the `phase!` call's tokens).
+#[inline]
+fn count_adopt_settle() {}
+
+// no link: each is an HMAC under the store's MAC key
+impl std::fmt::Debug for SwapChain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SwapChain").finish_non_exhaustive()
+    }
 }
 
 impl std::fmt::Debug for Links {
@@ -654,22 +761,36 @@ impl Links {
         })
     }
 
-    /// `link_j`: from the last link when it is at or below `j` (O(1) for the next record), else
-    /// from the nearest kept one below `j`.
-    fn at<K: MacKeyed + ?Sized>(&self, mac_key: &K, j: u64) -> [u8; 32] {
-        let (mut k, mut l) = if self.last.0 <= j {
-            self.last
-        } else {
-            let s = j / LINK_STRIDE;
-            match usize::try_from(s).ok().and_then(|i| self.sparse.get(i)) {
-                Some(l) => (s.saturating_mul(LINK_STRIDE), *l),
-                None => (0, self.first),
-            }
-        };
-        while k < j {
-            k += 1;
-            l = store_link_next(mac_key, &l, k);
+    /// Where the steps to `link_j` start: the last link when it is at or below `j` (the next
+    /// record's is then at hand), else the nearest kept one below `j`.
+    fn start(&self, j: u64) -> (u64, [u8; 32]) {
+        if self.last.0 <= j {
+            return self.last;
         }
+        let s = j / LINK_STRIDE;
+        match usize::try_from(s).ok().and_then(|i| self.sparse.get(i)) {
+            Some(l) => (s.saturating_mul(LINK_STRIDE), *l),
+            None => (0, self.first),
+        }
+    }
+
+    /// `link_j`, stepped from [`Links::start`].
+    fn at<K: MacKeyed + ?Sized>(&self, mac_key: &K, j: u64) -> [u8; 32] {
+        step_link(mac_key, self.start(j), j)
+    }
+
+    /// `link_j`, stepped from `carried` when that is nearer than [`Links::start`], and carried on.
+    /// A carried link past `j` isn't used.
+    fn at_carried<K: MacKeyed + ?Sized>(
+        &self,
+        mac_key: &K,
+        j: u64,
+        carried: &mut CarriedLink,
+    ) -> [u8; 32] {
+        let kept = self.start(j);
+        let near = carried.0.filter(|c| kept.0 < c.0 && c.0 <= j);
+        let l = step_link(mac_key, near.unwrap_or(kept), j);
+        carried.0 = Some((j, l));
         l
     }
 
@@ -684,6 +805,24 @@ impl Links {
             self.last = (k, l);
         }
     }
+}
+
+/// The last link a walk over rising records took, `(j, link_j)`, for [`Links::at_carried`]; none
+/// before the first. It belongs to the walk, never to the store. No `Debug`: a link is an HMAC
+/// under the store's MAC key. A Swap build carries one over the old chain from catch-up round to
+/// round (`BuiltCut`'s `old_link`): a copy walks each round, kept only
+/// when the round succeeds.
+#[derive(Default, Clone)]
+pub(crate) struct CarriedLink(Option<(u64, [u8; 32])>);
+
+/// `link_j`, stepped from `from` (`(k, link_k)`, `k ≤ j`).
+fn step_link<K: MacKeyed + ?Sized>(mac_key: &K, from: (u64, [u8; 32]), j: u64) -> [u8; 32] {
+    let (mut k, mut l) = from;
+    while k < j {
+        k += 1;
+        l = store_link_next(mac_key, &l, k);
+    }
+    l
 }
 
 /// The link a record's MAC covers, as the build writes and verifies it: `link` itself, or none
@@ -809,6 +948,15 @@ pub(crate) struct Store {
     /// What is kept per record (index 0: the header), compact (`table`). Persistent: a fork
     /// shares it, O(1), and the first append after one copies one path.
     index: RecordTable,
+    /// One past the last record that is neither a log record nor an S record (0: none), stepped
+    /// at every index push and recomputed when the index is rewritten (`Store::recommit`):
+    /// [`Store::adopt_cut_checks`] asks it in O(1).
+    last_non_log_stable: u64,
+    /// The running SHA-256 chain over the index entries: each push of record
+    /// `j` steps it with `j`, its checksum and its kind ([`index_commit_step`]); recomputed when the
+    /// index is rewritten. The Swap's stage compares it with its own fold of the records it caught
+    /// up, in O(1).
+    index_commit: [u8; 32],
     /// The root names the index's inserts share.
     names: RootNames,
     /// The first `bare_logs` log records hold only
@@ -836,6 +984,10 @@ pub(crate) struct Store {
     /// [`Store::read_checkpoint_kept`]) instead of decoding them again; the tail's up to
     /// [`REPLAY_KEEP_BYTES`] of entries. Emptied by `Doc::load` after the replay.
     replay_decoded: ReplayKept,
+    /// A load's note of the elements the log records it took hold as text, from each record as
+    /// [`Store::take`] decoded it ([`purge::TextNote`]): what a purge's record is checked against
+    /// (S7 on load) with no record read back. Empty outside a load's first pass.
+    text_note: purge::TextNote,
     /// The undo log of an edit's or an apply's append,
     /// armed just before it ([`Store::arm_undo`]) and disarmed after its commit or its refusal
     /// ([`Store::disarm_undo`]); a poisoned document keeps it (`graph::undo`). Local fault
@@ -843,6 +995,9 @@ pub(crate) struct Store {
     pub(crate) undo: crate::graph::undo::FrontierUndo,
     line_checked: bool,
     own_edit: bool,
+    /// The record body of the own edit `take` just wrote (`Store::append_change_encoded` only),
+    /// handed back to the edit for its op log; `None` outside that call.
+    own_body: Option<Body>,
     step9: Option<Step9>,
     /// The store's checkpoint MAC key (`checkpoint_mac_key`): from the
     /// document's digest key and this store's secret; `None` with no secret configured: nothing
@@ -944,6 +1099,13 @@ pub(crate) struct ForkProof {
     records: usize,
     /// The parent's [`Store::adopted`] count.
     adopted: u64,
+}
+
+impl ForkProof {
+    /// The parent's records when it forked: the ones a cut of the fork replaces.
+    pub(crate) fn records(&self) -> u64 {
+        self.records as u64
+    }
 }
 
 /// A record's seal as [`TailSeal`] keeps it: its last [`TAIL_SEAL_BYTES`] bytes.
@@ -1085,6 +1247,28 @@ fn mac_ok(mac_key: &MacKey, j: u64, entry: &[u8], link: Option<&[u8; 32]>) -> bo
         .is_some_and(|(covered, mac)| checkpoint_mac_linked_ok(mac_key, covered, link, mac))
 }
 
+/// [`mac_ok`] with `poll` called before each 64 KiB chunk the MAC reads (its refusal returned
+/// as it is): the same MAC over the same bytes, the same answer.
+fn mac_ok_with(
+    mac_key: &MacKey,
+    j: u64,
+    entry: &[u8],
+    link: Option<&[u8; 32]>,
+    poll: &mut dyn FnMut() -> Result<(), Refusal>,
+) -> Result<bool, Refusal> {
+    #[cfg(fuzzing)]
+    if MAC_SKIPPED.with(|c| c.get()) {
+        return Ok(true);
+    }
+    let _ = j;
+    lp_count!(CMacs, 1);
+    lp_count!(CMacBytes, entry.len());
+    let Some((covered, mac)) = Record::checkpoint_mac_split(entry) else {
+        return Ok(false);
+    };
+    crate::graph::digest::checkpoint_mac_linked_ok_polled(mac_key, covered, link, mac, poll)
+}
+
 /// `f` of each item, in order, on up to 8 threads (one item, or a platform without threads: on
 /// this one). A worker that fails gives `None` for its items.
 fn in_parallel<T: Sync, U: Send>(
@@ -1186,6 +1370,41 @@ const RECOMPUTE_PER_WIRE_BYTE: u64 = 4;
 const RECOMPUTE_SLACK: u64 = 64 << 10;
 
 /// A load-check failure at record `i`.
+/// A store's index summaries: `last_non_log_stable` and `index_commit`.
+pub(crate) type IndexSums = (u64, [u8; 32]);
+
+/// The index commit stepped for record `j`:
+/// `sha256(prev || j.le || crc.le || kind_tag)`, the kind's tag its variant byte and its whole
+/// payload (a log record's or a checkpoint's position, a part's index), so two entries that
+/// [`Store::swap_batch_held`] would tell apart step it apart.
+pub(crate) fn index_commit_step(prev: &[u8; 32], j: u64, crc: u32, kind: KeptKind) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let (tag, payload): (u8, u64) = match kind {
+        KeptKind::Header => (0, 0),
+        KeptKind::Log { at } => (1, at.get()),
+        KeptKind::Compaction => (2, 0),
+        KeptKind::Stable => (3, 0),
+        KeptKind::Checkpoint { at } => (4, at.get()),
+        KeptKind::CheckpointPart { index } => (5, index),
+    };
+    let mut h = Sha256::new();
+    h.update(prev);
+    h.update(j.to_le_bytes());
+    h.update(crc.to_le_bytes());
+    h.update([tag]);
+    h.update(payload.to_le_bytes());
+    h.finalize().into()
+}
+
+/// [`Store`]'s `last_non_log_stable` stepped for record `j` of kind `kind`.
+fn non_log_stable_step(w: u64, j: u64, kind: KeptKind) -> u64 {
+    if matches!(kind, KeptKind::Log { .. } | KeptKind::Stable) {
+        w
+    } else {
+        j + 1
+    }
+}
+
 fn check(i: u64) -> Refusal {
     Refusal::LoadCheck {
         record: RecordIndex(i),
@@ -1207,11 +1426,142 @@ fn restore_refused(why: crate::graph::store::RestoreRefused, i: u64) -> Refusal 
     }
 }
 
-/// The store code for an entry that failed the door. `entry` is only read for the refused
+/// The length fields of a log record that an erase, or a later epoch, can make longer.
+const ERASE_FIELDS: u64 = 64;
+
+/// What a log record of `body` needs free under `record_bytes` when it is written, so that it can
+/// still be rewritten after any erase of its text.
+///
+/// Erasing scattered characters splits the text into pieces, each with 2 bytes of header: a kept
+/// and an erased character cost 4 bytes of headers and save the erased one's width (at least 1), so
+/// at most 3 bytes more for two characters. 1.5 a character is the worst, mixed widths included.
+/// Read from the inserts' own lengths, with no walk over the text.
+///
+/// **A request of several parts**: parts of `P` bytes in all pass when
+/// `P <= 2 * record_bytes / 5 - 128` (said in `Limits::record_bytes` and `Engine::check_update_parts`;
+/// the rows hold both). By the format: every character is at least one byte of its part, so a record
+/// that is as long as its parts needs at most `2.5 * P`. The record can be longer than its parts, in
+/// three places, each inside the 2.5 times its own bytes count for:
+/// - the meta section's byte a run (a run is 9 bytes or more);
+/// - a root's number, one or two bytes more in the merged table (a segment that names a root is 5
+///   bytes or more without its text);
+/// - a run cut at S: its parent and its first insert's left are named anew, at most 32 bytes, for a
+///   run whose own agent and seq take as much again and which lost a character or more.
+///
+/// The fixed part: the record's frame, epoch, position, S, MAC and checksum (67), its sections' tags,
+/// lengths and counts (48), these 64 and a half character: 180, two fifths of which is 72. 128 is the
+/// number given.
+fn erase_room(body: &Body) -> u64 {
+    let chars = body
+        .runs
+        .iter()
+        .flat_map(|r| &r.segments)
+        .filter_map(|s| match s {
+            Segment::TextInsert(t) => Some(t),
+            _ => None,
+        })
+        .map(|t| {
+            t.content.iter().fold(t.len, |n, p| match p {
+                ContentPiece::Purged(gone) => n.saturating_sub(*gone),
+                ContentPiece::Text(_) => n,
+            })
+        })
+        .fold(0, u64::saturating_add);
+    chars
+        .saturating_add(chars.div_ceil(2))
+        .saturating_add(ERASE_FIELDS)
+}
+
+/// A log record over `record_bytes`, or nearer to it than its erase room: `MPCE-E980` with the
+/// bytes over, the room counted (`need` is the record's length and its room).
+fn record_too_large(need: u64, limits: &Limits) -> Refusal {
+    Refusal::ChangeTooLarge {
+        bound: "record_bytes",
+        over: Some(need.saturating_sub(limits.record_bytes as u64)),
+        remedy: crate::refusal::Remedy::NotApplicable,
+    }
+}
+
+/// THE store's size check of a log record of `body`, `len` bytes encoded: its length and its erase
+/// room ([`erase_room`]) within `record_bytes`, else `MPCE-E980` with the bytes over. The store's
+/// append asks it, and so does every writer that sizes a log record before the append (a purge's
+/// split), so what a writer decided fits is what the append takes.
+pub(crate) fn log_record_fits(len: u64, body: &Body, limits: &Limits) -> Result<(), Refusal> {
+    room_fits(len, erase_room(body), limits)
+}
+
+/// [`log_record_fits`] with the room already counted.
+fn room_fits(len: u64, room: u64, limits: &Limits) -> Result<(), Refusal> {
+    let need = len.saturating_add(room);
+    if need > limits.record_bytes as u64 {
+        return Err(record_too_large(need, limits));
+    }
+    Ok(())
+}
+
+/// `MPCE-E1083` where a whole, undamaged record is over a limit in force, `None` otherwise (the
+/// door's own answer stands). Only the refusal path asks (the load's [`door_refusal`], and every
+/// read back of a record the store took, [`Store::decode_entry`]), and only for the two limits a
+/// cut tells a host to raise and keep raised (`MPCE-E1010`):
+/// - `record_bytes`: the record's header gives exactly the length the store handed over, and its
+///   checksum is right;
+/// - `string_bytes_per_op`: the decoder refuses a string's length before it looks whether the bytes
+///   are there, so that refusal alone can't tell a long string from a damaged length. The record
+///   decodes again with that limit at its own length: every check passes, and the longest string is
+///   measured, or the first answer stands.
+///
+/// The checksum and the decode prove no damage. They don't prove the store's writer: the record's MAC
+/// is checked by the load under the raised limit.
+fn over_limit(
+    e: &DecodeRefusal,
+    record: RecordIndex,
+    entry: &[u8],
+    limits: &Limits,
+) -> Option<Refusal> {
+    const STRING: DecodeRefusal = DecodeRefusal::CountOverBound {
+        bound: "string_bytes_per_op",
+    };
+    let (limit, value) = match e {
+        DecodeRefusal::FrameTooLarge => ("record_bytes", limits.record_bytes),
+        e if *e == STRING => ("string_bytes_per_op", limits.string_bytes_per_op),
+        _ => return None,
+    };
+    let trusted = false;
+    let needed = if trusted {
+        value.saturating_add(1) as u64
+    } else if *e == STRING {
+        let room = limits.with_string_bytes_per_op(entry.len());
+        let recs = Codec::decode_records(Untrusted(entry), &room).ok()?;
+        let longest = recs.as_slice().iter().map(crate::doc_bytes::longest_string);
+        longest.max()?
+    } else if crate::codec::engine_internal::whole_record_over_limit(entry, limits) {
+        entry.len() as u64
+    } else {
+        return None;
+    };
+    let value = value as u64;
+    (needed > value).then_some(Refusal::StoreRecordOverLimit {
+        record,
+        limit,
+        value,
+        needed,
+    })
+}
+
+/// The store code for an entry that failed the door. `entry` is read for [`over_limit`] and the refused
 /// format number's detail, after the codec refused exactly that field (offset 4 of a record
-/// whose magic it matched): never to decide anything.
-pub(crate) fn door_refusal(e: &DecodeRefusal, i: u64, last: bool, entry: &[u8]) -> Refusal {
+/// whose magic it matched): never to take anything.
+pub(crate) fn door_refusal(
+    e: &DecodeRefusal,
+    i: u64,
+    last: bool,
+    entry: &[u8],
+    limits: &Limits,
+) -> Refusal {
     let record = RecordIndex(i);
+    if let Some(r) = over_limit(e, record, entry, limits) {
+        return r;
+    }
     let found = || match entry.get(4..6) {
         Some([a, b]) => u16::from_le_bytes([*a, *b]),
         _ => 0,
@@ -1286,6 +1636,8 @@ impl Store {
             header,
             graph: Graph::new(key),
             index: RecordTable::default(),
+            last_non_log_stable: 0,
+            index_commit: [0; 32],
             names: RootNames::default(),
             bare_logs: 0,
             limits,
@@ -1296,9 +1648,11 @@ impl Store {
             ckpt_records: 0,
             ckpt_decoded: Vec::new(),
             replay_decoded: ReplayKept::default(),
+            text_note: purge::TextNote::default(),
             undo: crate::graph::undo::FrontierUndo::default(),
             line_checked: false,
             own_edit: false,
+            own_body: None,
             step9: None,
             mac_key,
             pset_root: None,
@@ -1337,9 +1691,43 @@ impl Store {
     /// Take record `rec` (stored checksum `crc`) as the next index entry.
     fn keep(&mut self, rec: &Record, crc: u32) {
         let k = kept_for_index(rec, crc, &mut self.names);
+        self.step_watermarks(self.index.len() as u64, k.crc, k.kind);
         self.index.push(k);
         // the chain steps with every record taken (one HMAC), so the next record's link is at hand
         self.advance_links();
+    }
+
+    /// The O(1) index summaries stepped for record `j` (checksum `crc`, kind `kind`), pushed next.
+    fn step_watermarks(&mut self, j: u64, crc: u32, kind: KeptKind) {
+        self.last_non_log_stable = non_log_stable_step(self.last_non_log_stable, j, kind);
+        // (test builds: planted CommitSkipsPushStep leaves the commit where it was)
+        if !self.write_mutant.is(StoreMutant::CommitSkipsPushStep) {
+            self.index_commit = index_commit_step(&self.index_commit, j, crc, kind);
+        }
+    }
+
+    /// The index summaries recomputed over the whole index, O(records): after a rewrite of the
+    /// index (`replace_prefix`, `set_crc`), never on the edit path.
+    fn recommit(&mut self) {
+        (self.last_non_log_stable, self.index_commit) = self.scan_sums();
+    }
+
+    /// The index summaries as a walk over the whole index finds them, O(records).
+    fn scan_sums(&self) -> IndexSums {
+        let (mut w, mut c) = (0, [0; 32]);
+        let mut walk = self.index.kind_walk();
+        for j in 0..self.index.len() {
+            if let (Some(kind), Some(crc)) = (walk.kind(j), self.index.crc(j)) {
+                w = non_log_stable_step(w, j as u64, kind);
+                c = index_commit_step(&c, j as u64, crc, kind);
+            }
+        }
+        (w, c)
+    }
+
+    /// The index commit: [`index_commit_step`] over every index entry, O(1).
+    pub(crate) fn index_commit(&self) -> [u8; 32] {
+        self.index_commit
     }
 
     /// The chain stepped to the last record taken.
@@ -1376,6 +1764,13 @@ impl Store {
         Some(links.at(key, j.checked_sub(1)?))
     }
 
+    /// [`Store::link_before`] for a walk over rising records, which owns `carried`: each link is
+    /// stepped from the one before it. The store's own chain isn't changed.
+    pub(crate) fn link_carried(&self, j: u64, carried: &mut CarriedLink) -> Option<[u8; 32]> {
+        let (links, key) = (self.links.as_ref()?, self.mac_key.as_ref()?);
+        Some(links.at_carried(key, j.checked_sub(1)?, carried))
+    }
+
     /// Test builds: the store's whole state as text, every field by name, for `Doc::state_digest`
     /// and the rows that compare one store's state to another's. Its destructure has no `..`, so a
     /// field added to `Store` doesn't compile until it is added here. `mac_key` shows only whether
@@ -1388,6 +1783,8 @@ impl Store {
             header,
             graph,
             index,
+            last_non_log_stable,
+            index_commit,
             names,
             bare_logs,
             limits,
@@ -1417,8 +1814,13 @@ impl Store {
             doc_bytes,
             ckpt_bytes,
             replay_decoded,
+            // a load's scratch (S7's note of the text its records hold), emptied when its pass
+            // ends: in no digest
+            text_note: _,
             // local fault bookkeeping, in no digest
             undo: _,
+            // one own append's body, handed back inside it, in no digest
+            own_body: _,
             // E1018: the last record's seal, what the records hold, in no digest
             tail: _,
         } = self;
@@ -1434,7 +1836,7 @@ impl Store {
         };
         let test_only = String::new();
         format!(
-            "Store {{ epoch: {epoch:?}, header: {header:?}, graph: {graph:?}, index: {index:?}, names: {names:?}, bare_logs: {bare_logs:?}, \
+            "Store {{ epoch: {epoch:?}, header: {header:?}, graph: {graph:?}, index: {index:?}, last_non_log_stable: {last_non_log_stable:?}, index_commit: {index_commit:?}, names: {names:?}, bare_logs: {bare_logs:?}, \
              limits: {limits:?}, load_raise: {load_raise:?}, \
              write_mutant: {write_mutant:?}, pending: {pending:?}, credit: {credit:?}, ckpt_records: {ckpt_records:?}, ckpt_decoded: {ckpt_decoded:?}, \
              line_checked: {line_checked:?}, own_edit: {own_edit:?}, step9: {step9:?}, mac_key: {mac_key}, pset_root: {pset_root}, last_purge: {last_purge:?}, settled_through: {settled_through:?}, runs_taken: {runs_taken:?}, \
@@ -1453,18 +1855,9 @@ impl Store {
     }
 
     /// A stamped log or S record's MAC as record `j` (`MAC_j`, over every byte of `entry` before
-    /// the MAC and `link_{j−1}`). With no MAC key: all zero in test builds (the store-level tests'
-    /// stores with no secret); a release build refuses (`MPCE-E566`: a bit-3 store requires a
-    /// secret, the defensive check behind `Doc::new`'s).
-    fn stamped_mac(
-        &self,
-        entry: &[u8],
-        j: u64,
-    ) -> Result<[u8; crate::codec::RECORD_MAC_BYTES], Refusal> {
-        self.stamped_mac_linked(entry, self.link_before(j))
-    }
-
-    /// [`Store::stamped_mac`] over a given link (`link_{j−1}` of the chain the record is sealed in).
+    /// the MAC and `link`: `link_{j−1}` of the chain it is sealed in). With no MAC key: all zero in
+    /// test builds (the store-level tests' stores with no secret); a release build refuses
+    /// (`MPCE-E566`: a bit-3 store requires a secret, the defensive check behind `Doc::new`'s).
     fn stamped_mac_linked(
         &self,
         entry: &[u8],
@@ -1482,7 +1875,16 @@ impl Store {
 
     /// `open` (an encoded stamped log or S record, its MAC all zero) sealed as record `j`.
     fn seal_stamped(&self, open: Canonical, j: u64) -> Result<Canonical, Refusal> {
-        let mac = self.stamped_mac(open.as_bytes(), j)?;
+        self.seal_stamped_under(open, self.link_before(j))
+    }
+
+    /// [`Store::seal_stamped`] under `link` (`link_{j−1}`).
+    fn seal_stamped_under(
+        &self,
+        open: Canonical,
+        link: Option<[u8; 32]>,
+    ) -> Result<Canonical, Refusal> {
+        let mac = self.stamped_mac_linked(open.as_bytes(), link)?;
         Record::seal_record_encoded(open, &mac).ok_or(Refusal::Invariant {
             name: "a stamped record without room for its MAC",
         })
@@ -1598,6 +2000,24 @@ impl Store {
         )
         .map_err(Refusal::Decode)?;
         Ok((update, self.seal_stamped(open, self.index.len() as u64)?))
+    }
+
+    /// [`Store::encode_change`]'s record, with no update written: single-replica mode, where nobody is
+    /// sent one. A refusal says only that the body isn't one the short way takes.
+    pub(crate) fn encode_record_alone(
+        &self,
+        body: &Body,
+        at: ApplyPos,
+        epoch: Epoch,
+        limits: &Limits,
+    ) -> Result<Canonical, Refusal> {
+        let stable = self.stamped().then(|| self.named_s());
+        let record = encode::log_record_alone(body, at, stable, epoch, limits);
+        let record = record.map_err(Refusal::Decode)?;
+        match stable {
+            Some(_) => self.seal_stamped(record, self.index.len() as u64),
+            None => Ok(record),
+        }
     }
 
     /// The record index's heap bytes (for the meter), O(1): its entries, the log positions,
@@ -1760,6 +2180,214 @@ impl Store {
         Ok(Some((rec, sealed)))
     }
 
+    /// The chain this store's records are sealed under, copied for a Swap build: what its
+    /// catch-up verifies the old generation's records with, off the edit
+    /// path. Two `Links` (each an `Arc` and two links), no record.
+    pub(crate) fn swap_chain(&self) -> SwapChain {
+        SwapChain {
+            links: self.links.clone(),
+            loaded_links: self.loaded_links.clone(),
+        }
+    }
+
+    /// The old chain's link a Swap's first catch-up starts from:
+    /// `link_{covered−1}` of `chain` (the build's copy of the old generation's chain), stepped
+    /// ONCE here under this store's secret (the one [`Store::swap_reseal`] verifies under), then
+    /// carried from round to round.
+    pub(crate) fn swap_old_link(&self, chain: &SwapChain, covered: u64) -> CarriedLink {
+        let mut c = CarriedLink::default();
+        let _ = chain.link_before(self.mac_key.as_ref(), covered, &mut c);
+        c
+    }
+
+    /// The new generation's chain (this store's, a staged generation's load), to seal catch-up
+    /// records with.
+    pub(crate) fn swap_links(&self) -> Option<Links> {
+        self.links.clone()
+    }
+
+    /// The Swap's catch-up step on the staged generation's store
+    /// (`self`, its chain and secret): old record `j` read from `old` and re-sealed as record `at`
+    /// of the new generation, as [`Store::reseal_kept`] does, but off the edit path: its MAC is
+    /// verified under the OLD chain (`old_chain`, the build's copy: `MPCE-E575`); it is no
+    /// Log/Stable record (`MPCE-E568`: a purge since the build); and its checksum and kind are
+    /// RETURNED, for the Stage C check against the live index (`MPCE-E563`), as this store's index
+    /// doesn't hold them. `links` is the new chain, stepped forward to `link_{at−1}`. The old
+    /// chain's link is carried in `old_chain.1` (the walk's copy).
+    pub(crate) fn swap_reseal(
+        &self,
+        old: &dyn RecordSource,
+        old_chain: OldChainWalk<'_>,
+        j: u64,
+        links: Option<&mut Links>,
+        at: u64,
+        s_map: &dyn Fn(u64) -> Option<u64>,
+    ) -> Result<SwapResealed, Refusal> {
+        let record = RecordIndex(j);
+        let entry =
+            swph_acc!("reseal.read", old.read(record)).ok_or(Refusal::StoreCorrupt { record })?;
+        let crc = crc_of(&entry);
+        let mut it = swph_acc!(
+            "reseal.decode",
+            self.decode_entry(j as usize, &entry, false)?
+        )
+        .into_iter();
+        let mut rec = match (it.next(), it.next()) {
+            (Some(r), None) => r,
+            _ => return Err(Refusal::StoreCorrupt { record }),
+        };
+        let kind = kind_of(&rec);
+        if !matches!(kind, KeptKind::Log { .. } | KeptKind::Stable) {
+            return Err(Refusal::CutPurgePending);
+        }
+        let sealed = matches!(
+            rec.body,
+            RecordBody::StampedLog { .. } | RecordBody::Stable { .. }
+        );
+        if (matches!(rec.body, RecordBody::Log { .. }) && self.stamped())
+            || (sealed && !self.stamped())
+        {
+            return Err(Refusal::RecordKindMismatch { record });
+        }
+        if sealed
+            && !false
+            && !swph_acc!(
+                "reseal.old_mac_incl_link",
+                self.stamped_mac_ok_under(
+                    j,
+                    &entry,
+                    swph_acc!(
+                        "reseal.old_link_at",
+                        old_chain
+                            .0
+                            .link_before(self.mac_key.as_ref(), j, old_chain.1)
+                    ),
+                )
+            )
+        {
+            return Err(Refusal::RecordMac { record });
+        }
+        if let RecordBody::StampedLog { stable, .. } = &mut rec.body {
+            stable.0 = s_map(stable.0).ok_or(Refusal::CheckpointDropsSRecord { record })?;
+        }
+        let open = encode::record(&rec, &self.limits).map_err(|_| Refusal::Invariant {
+            name: "a record read back re-encodes",
+        })?;
+        if !sealed {
+            return Ok((open, crc, kind));
+        }
+        let link = match (links, self.mac_key.as_ref()) {
+            (Some(l), Some(k)) => {
+                let before = at.checked_sub(1).ok_or(Refusal::Invariant {
+                    name: "a kept record at index 0",
+                })?;
+                swph_acc!("reseal.new_link_advance", l.advance(k, before));
+                Some(swph_acc!("reseal.new_link_at", l.at(k, before)))
+            }
+            _ => None,
+        };
+        let mac = swph_acc!(
+            "reseal.new_mac",
+            self.stamped_mac_linked(open.as_bytes(), link)?
+        );
+        let sealed = Record::seal_record_encoded(open, &mac).ok_or(Refusal::Invariant {
+            name: "a stamped record without room for its MAC",
+        })?;
+        Ok((sealed, crc, kind))
+    }
+
+    /// The Swap's incremental replay on the staged generation's store
+    /// (`self`, loaded): record `i`, a catch-up or delta record this store's chain re-sealed
+    /// (`sealed`), taken as a load's pass takes it (`Mode::Load`: an S record moves S and leaves
+    /// its advance for [`Store::take_s_advances`]). The decoded record, for the replay. `MPCE-E568`
+    /// on a record that is no change or S record, or a purge; nothing is taken on a refusal.
+    pub(crate) fn swap_take(
+        &mut self,
+        i: u64,
+        sealed: &Canonical,
+        src: &dyn RecordSource,
+    ) -> Result<Record, Refusal> {
+        if self.index.len() as u64 != i {
+            return Err(check(i));
+        }
+        let bytes = sealed.as_bytes();
+        let mut it = self.decode_entry(i as usize, bytes, false)?.into_iter();
+        let rec = match (it.next(), it.next()) {
+            (Some(r), None) => r,
+            _ => return Err(check(i)),
+        };
+        let change_or_s = matches!(
+            rec.body,
+            RecordBody::Log { .. } | RecordBody::StampedLog { .. } | RecordBody::Stable { .. }
+        );
+        if !change_or_s || purge_targets_of(&rec.body).is_some() {
+            return Err(Refusal::CutPurgePending);
+        }
+        let kept = rec.clone();
+        self.take(
+            i,
+            rec,
+            bytes.len() as u64,
+            Taken::Read(crc_of(bytes), TailSeal::bytes(bytes)),
+            Mutant::NONE,
+            Mode::Load,
+            src,
+        )?;
+        // as after a load's pass: nothing kept for a second pass
+        self.replay_decoded = ReplayKept::default();
+        self.end_text_note();
+        Ok(kept)
+    }
+
+    /// Stage C's check of the catch-up records, under the lock and
+    /// in memory: each recorded `(index, checksum, kind)` against the live index (`MPCE-E563`
+    /// naming the first that differs: another record than the one the host's store took).
+    pub(crate) fn swap_batch_held(&self, caught: &[(u64, u32, KeptKind)]) -> Result<(), Refusal> {
+        for &(j, crc, kind) in caught {
+            let i = j as usize;
+            if self.index.crc(i) != Some(crc) || self.index.kind(i) != Some(kind) {
+                return Err(check(j));
+            }
+        }
+        Ok(())
+    }
+
+    /// Stage C's check of the catch-up records in O(delta): `commit`, the
+    /// build's index commit over the old generation's records `0..covered` (the job's snapshot
+    /// stepped over each caught-up record's `(index, checksum, kind)`), stepped over this index's
+    /// entries from `covered` on and compared with this store's index commit. Only when they
+    /// differ are the caught-up records scanned ([`Store::swap_batch_held`]), naming the first
+    /// that differs with the same `MPCE-E563`; a difference no caught-up record shows is a fault
+    /// (`Invariant`). With `fold_delta` false (the delta past the stage's threshold, refused
+    /// next) the scan runs as it did, so the refusal and its order are unchanged.
+    pub(crate) fn swap_caught_held(
+        &self,
+        commit: &[u8; 32],
+        covered: u64,
+        caught: &[crate::history::CaughtEntry],
+        fold_delta: bool,
+    ) -> Result<(), Refusal> {
+        if !fold_delta {
+            return self.swap_batch_held(caught);
+        }
+        let mut c = *commit;
+        let mut walk = self.index.kind_walk();
+        for j in covered as usize..self.index.len() {
+            match (walk.kind(j), self.index.crc(j)) {
+                (Some(kind), Some(crc)) => c = index_commit_step(&c, j as u64, crc, kind),
+                _ => return Err(check(j as u64)),
+            }
+        }
+        if c == self.index_commit {
+            return Ok(());
+        }
+        self.swap_batch_held(caught)?;
+        Err(Refusal::Invariant {
+            name:
+                "a Swap's index commit differs from the live index's, every caught-up record held",
+        })
+    }
+
     /// `Engine::adopt_cut`'s first checks, writing nothing: the cut's proof (`MPCE-E188`), then a
     /// purge since the cut's position or one whose rewrite isn't finished (`MPCE-E568`). The
     /// records the cut replaces, when both pass. `Doc::adopt_cut` asks them before the purge
@@ -1776,15 +2404,11 @@ impl Store {
             .map(|p| p.records)
             .ok_or(Refusal::WrongReplica)?;
         // the checkpoint holds what a purge after it erased, and a marker names records by the
-        // indices this replaces
+        // indices this replaces: any record from `n` on that is neither a log nor an S record,
+        // asked of the watermark in O(1)
         let purge_pending = !self.pending.is_empty()
             || self.last_purge > cut.at
-            || (n..self.index.len()).any(|j| {
-                !matches!(
-                    self.index.kind(j),
-                    Some(KeptKind::Log { .. } | KeptKind::Stable)
-                )
-            });
+            || self.last_non_log_stable > n as u64;
         if purge_pending
             && !self.write_mutant.is(StoreMutant::AdoptIgnoresPendingPurge)
             && !self.write_mutant.is(StoreMutant::AdoptKeepsCutDigests)
@@ -1805,6 +2429,80 @@ impl Store {
         cut: &mut crate::history::Cut,
         old: &dyn RecordSource,
     ) -> Result<crate::history::CutAdopted, Refusal> {
+        self.adopt_with(cut, old)
+    }
+
+    /// The Swap's Stage C checks on the store, under the lock,
+    /// writing nothing: [`Store::adopt_cut`]'s first checks ([`Store::adopt_cut_checks`]: the
+    /// cut's proof `MPCE-E188`, a purge `MPCE-E568`) and the old generation's length against the
+    /// live index (`MPCE-E563`). `caught` is the records the Swap re-sealed off the edit path
+    /// (every catch-up and delta record): with the cut's records they must be the live index's,
+    /// and the caught-up store (`new_len` records) the cut's kept records and them. The records
+    /// the cut drops and keeps.
+    pub(crate) fn swap_stage_checks(
+        &self,
+        cut: &crate::history::Cut,
+        old: &dyn RecordSource,
+        caught: usize,
+        new_len: u64,
+    ) -> Result<(u64, u64), Refusal> {
+        let checks = phase_guard!(AdoptChecks);
+        let n = self.adopt_cut_checks(cut)?;
+        drop(checks);
+        let len = self.index.len() as u64;
+        if old.len() != len && !self.write_mutant.is(StoreMutant::AdoptSkipsIndexCheck) {
+            return Err(check(old.len().min(len)));
+        }
+        if n + caught != self.index.len() || new_len != (cut.kept.len() + caught) as u64 {
+            return Err(Refusal::Invariant {
+                name: "a Swap's caught-up store holds the live store's records",
+            });
+        }
+        Ok((n as u64, len - n as u64))
+    }
+
+    /// The Swap's Stage C install, after [`Store::swap_stage_checks`]:
+    /// `new`, the caught-up document's store (the staged generation loaded, then every catch-up
+    /// and delta record taken: its index, chain, tail and S record are the new generation's),
+    /// installed in place of this one. Nothing of this store is settled or rewritten (no
+    /// `AdoptSettle`, no `replace_prefix`): its graph and index come back whole, for the host to
+    /// drop off the edit path. Only the O(1) live fields [`Store::adopt_cut`] leaves on the live
+    /// store are carried onto `new`: the adoption count (one more), the settled position and runs
+    /// (`max` with the cut's, as `adopt_cut` sets them), the runs taken, the last purge, the fork
+    /// proof, the load raise, the planted bug, the archive anchor, and the graph's live fields
+    /// (`Graph::carry_live`; the set key synced to `new`'s header).
+    pub(crate) fn swap_stage_install(
+        &mut self,
+        mut new: Store,
+        cut: &crate::history::Cut,
+    ) -> SwapInstalled {
+        new.adopted = self.adopted + 1;
+        new.settled_through = self.settled_through.max(cut.at);
+        new.runs_taken = self.runs_taken;
+        new.runs_settled = self.runs_settled.max(cut.runs_taken);
+        new.last_purge = self.last_purge;
+        new.forked = self.forked.take();
+        new.load_raise = self.load_raise;
+        new.write_mutant = std::mem::replace(&mut self.write_mutant, Mutant::NONE);
+        new.graph.carry_live(&self.graph);
+        new.sync_pset_key();
+        // the last record's seal as the live store holds it, no longer a load's
+        new.tail = new.tail.map(TailSeal::unloaded);
+        // the index summaries: `new`'s own, stepped at each of its
+        // index's pushes as it loaded and took the catch-up and delta records, so they describe
+        // the index installed; this store's describe the replaced index and go with it. Nothing
+        // here walks either index: the stage's checks before it are O(1) (the watermark) and
+        // O(delta) (the commit)
+        let replaced = std::mem::replace(self, new);
+        (replaced.graph, RetiredIndex(replaced.index))
+    }
+
+    /// [`Store::adopt_cut`]: whole or nothing.
+    fn adopt_with(
+        &mut self,
+        cut: &mut crate::history::Cut,
+        old: &dyn RecordSource,
+    ) -> Result<crate::history::CutAdopted, Refusal> {
         let checks = phase_guard!(AdoptChecks);
         let n = self.adopt_cut_checks(cut)?;
         drop(checks);
@@ -1821,7 +2519,7 @@ impl Store {
         if old.len() != len && !self.write_mutant.is(StoreMutant::AdoptSkipsIndexCheck) {
             return Err(check(old.len().min(len)));
         }
-        // the new generation's chain: from its record 0, the cut's header (the same nonce)
+        // the new generation's chain from its record 0, the cut's header (the same nonce)
         let record0 = cut.records.first().ok_or(Refusal::Invariant {
             name: "a cut's header record",
         })?;
@@ -1831,7 +2529,8 @@ impl Store {
             record0.as_bytes(),
         );
         let base = cut.kept.len();
-        let mut resealed = Vec::with_capacity(kept_records);
+        let from = n;
+        let mut resealed = Vec::with_capacity(self.index.len() - from);
         // a kept stamped log record's S-record index, in the new generation: one
         // taken since the fork moves with the kept records; the fork's latest is the cut's copy;
         // "none yet" stays none only if the cut keeps none. Anything else names an S record the cut
@@ -1851,7 +2550,7 @@ impl Store {
                 (s == s_from && s_cut != 0).then_some(s_cut)
             }
         };
-        for j in n..self.index.len() {
+        for j in from..self.index.len() {
             resealed.push(self.reseal_kept(
                 old,
                 j,
@@ -1868,6 +2567,7 @@ impl Store {
         phase!(
             AdoptSettle,
             for ((a, s), d) in std::mem::take(&mut cut.settled) {
+                count_adopt_settle();
                 if revive {
                     self.graph.overwrite_digest(RawId::new(a, s), d);
                 } else {
@@ -1890,8 +2590,7 @@ impl Store {
         let dropped_logs = self.index.log_count().saturating_sub(kept_logs);
         self.bare_logs = self.bare_logs.saturating_sub(dropped_logs);
         let prior = phase!(AdoptReplace, {
-            let prior = self.index.clone();
-            self.index.replace_prefix(n, kept);
+            let prior = self.index.replace_prefix(n, kept);
             // the kept records' entries hold their re-sealed bytes' checksums: what the host writes
             for (k, r) in resealed.iter().enumerate() {
                 let crc = crc_of(r.as_bytes());
@@ -1899,6 +2598,9 @@ impl Store {
             }
             prior
         });
+        // the index summaries over the rewritten index (a legacy adopt: not under a Swap's lock)
+        self.recommit();
+        // the replaced index, dropped here
         phase!(AdoptDropOld, drop(prior));
         // the new generation's chain, stepped over its records: the one the kept records were
         // re-sealed under, and every later record is sealed under
@@ -1906,11 +2608,14 @@ impl Store {
         self.relink();
         // the new generation's last record: the last re-sealed one, else the cut's own last
         let last = (self.index.len() as u64).saturating_sub(1);
-        let tail = match resealed.last() {
-            Some(r) => Some(r),
-            None => cut.records.last().filter(|_| cut.records.len() == base),
+        self.tail = match resealed.last() {
+            Some(r) => TailSeal::of(last, r.as_bytes()),
+            None => cut
+                .records
+                .last()
+                .filter(|_| cut.records.len() == base)
+                .and_then(|r| TailSeal::of(last, r.as_bytes())),
         };
-        self.tail = tail.and_then(|r| TailSeal::of(last, r.as_bytes()));
         // the S record's index in the new generation: one taken since the fork moves with the kept
         // records; an earlier one is the cut's own copy, right after its checkpoint
         if self.s_record >= n64 {
@@ -1954,9 +2659,9 @@ impl Store {
         bench_tag!("Store::reseal_kept");
         let record = RecordIndex(j as u64);
         let entry = old.read(record).ok_or(Refusal::StoreCorrupt { record })?;
-        let decoded = Codec::decode_records(Untrusted(&entry), &self.limits)
-            .map_err(|_| Refusal::StoreCorrupt { record })?;
-        let mut it = decoded.into_vec().into_iter();
+        let crc = crc_of(&entry);
+        let took = self.took(j, || crc);
+        let mut it = self.decode_entry(j, &entry, took)?.into_iter();
         let mut rec = match (it.next(), it.next()) {
             (Some(r), None) => r,
             _ => return Err(Refusal::StoreCorrupt { record }),
@@ -1977,7 +2682,7 @@ impl Store {
         if sealed && !false && !self.stamped_mac_ok(j as u64, &entry) {
             return Err(Refusal::RecordMac { record });
         }
-        if self.index.crc(j) != Some(crc_of(&entry)) || self.index.kind(j) != Some(kind_of(&rec)) {
+        if self.index.crc(j) != Some(crc) || self.index.kind(j) != Some(kind_of(&rec)) {
             return Err(check(j as u64));
         }
         // 6. a stamped log record names its S record by the new generation's index. One the
@@ -2021,6 +2726,7 @@ impl Store {
                 .map(|c| crc_of(c.as_bytes()))
                 .unwrap_or(0);
             self.index.set_crc(0, crc);
+            self.recommit();
         }
         // the chain starts from record 0 as it now is (its secret check value in it)
         self.relink();
@@ -2033,20 +2739,21 @@ impl Store {
         j: u64,
         entry: &[u8],
     ) -> Result<Canonical, Refusal> {
-        self.seal_at_version(rec, j, found_version(entry)?)
+        self.seal_at_version(rec, self.link_before(j), found_version(entry)?)
     }
 
-    /// [`Store::seal_at_found`] with the version already read ([`found_version`]; `None`: a record
-    /// with no graph section, sealed as [`Store::seal_at`] does).
+    /// [`Store::seal_at_found`] under `link` (record `j`'s: `link_{j−1}`), with the version already
+    /// read ([`found_version`]; `None`: a record with no graph section, sealed as
+    /// [`Store::seal_at`] does).
     pub(crate) fn seal_at_version(
         &self,
         rec: &Record,
-        j: u64,
+        link: Option<[u8; 32]>,
         found: Option<GraphVersion>,
     ) -> Result<Canonical, Refusal> {
         use crate::codec::engine_internal::ckpt::record_at;
         let Some(v) = found else {
-            return self.seal_at(rec, j);
+            return self.seal_under(rec, link);
         };
         let v = if false { GraphVersion::V2 } else { v };
         let mac_key = self.mac_key.as_ref().ok_or(Refusal::StoreSecretMissing)?;
@@ -2058,11 +2765,7 @@ impl Store {
                 Record::checkpoint_mac_split(open.as_bytes()).ok_or(Refusal::Invariant {
                     name: "a checkpoint record without room for its MAC",
                 })?;
-            let link = if self.stamped() {
-                self.link_before(j)
-            } else {
-                None
-            };
+            let link = link.filter(|_| self.stamped());
             checkpoint_mac_linked(mac_key, covered, link.as_ref())
         };
         Record::seal_encoded(open, &mac).ok_or(Refusal::Invariant {
@@ -2079,9 +2782,14 @@ impl Store {
     /// store's key over every byte before the MAC (and, in a stamped-log store, `link_{j−1}`), so
     /// this store, and only a store with its key, loads it trusted; with no store secret it is
     /// refused (`MPCE-E566`), never sealed under an empty one. A stamped log or S record: its
-    /// 16-byte MAC over every byte before it and `link_{j−1}` ([`Store::stamped_mac`]). Any other
-    /// record as encoded.
+    /// 16-byte MAC over every byte before it and `link_{j−1}` ([`Store::stamped_mac_linked`]). Any
+    /// other record as encoded.
     pub(crate) fn seal_at(&self, rec: &Record, j: u64) -> Result<Canonical, Refusal> {
+        self.seal_under(rec, self.link_before(j))
+    }
+
+    /// [`Store::seal_at`] under `link` (`link_{j−1}`).
+    fn seal_under(&self, rec: &Record, link: Option<[u8; 32]>) -> Result<Canonical, Refusal> {
         match rec.body {
             RecordBody::Checkpoint(_)
             | RecordBody::StructuredCheckpoint(_)
@@ -2094,11 +2802,7 @@ impl Store {
                             name: "a checkpoint record without room for its MAC",
                         },
                     )?;
-                    let link = if self.stamped() {
-                        self.link_before(j)
-                    } else {
-                        None
-                    };
+                    let link = link.filter(|_| self.stamped());
                     checkpoint_mac_linked(mac_key, covered, link.as_ref())
                 };
                 Record::seal_encoded(open, &mac).ok_or(Refusal::Invariant {
@@ -2107,7 +2811,7 @@ impl Store {
             }
             RecordBody::StampedLog { .. } | RecordBody::Stable { .. } => {
                 let open = encode::record(rec, &self.limits).map_err(Refusal::Decode)?;
-                self.seal_stamped(open, j)
+                self.seal_stamped_under(open, link)
             }
             _ => encode::record(rec, &self.limits).map_err(Refusal::Decode),
         }
@@ -2162,16 +2866,50 @@ impl Store {
         j: RecordIndex,
         entry: &[u8],
     ) -> Result<Option<OwnStore>, Refusal> {
+        self.proof_after_mac(j, |k, link| Ok(mac_ok(k, j.0, entry, link)))
+    }
+
+    /// [`Store::verify_mac`] with the Swap's cancel polled between 64 KiB chunks of the bytes
+    /// the MAC covers (`CancelWalk::LoadMac`; `MPCE-E1082`, nothing kept): the same MAC, the
+    /// same answer. With no cancel it is [`Store::verify_mac`].
+    pub(crate) fn verify_mac_polled(
+        &self,
+        j: RecordIndex,
+        entry: &[u8],
+        cancel: Option<&crate::history::CutCancel>,
+    ) -> Result<Option<OwnStore>, Refusal> {
+        if cancel.is_none() {
+            return self.verify_mac(j, entry);
+        }
+        self.proof_after_mac(j, |k, link| {
+            let mut poll =
+                || crate::history::step_poll(cancel, crate::history::CancelWalk::LoadMac);
+            mac_ok_with(k, j.0, entry, link, &mut poll)
+        })
+    }
+
+    /// The one place the proof is built: `check` (record `j`'s MAC under this store's key, over
+    /// `link_{j−1}` in a stamped-log store) runs first and its refusal is returned as it is; a
+    /// MAC that fails is `MPCE-E567`, one that holds is the proof. With no store secret there is
+    /// no key to check under: no check, and no proof.
+    fn proof_after_mac(
+        &self,
+        j: RecordIndex,
+        check: impl FnOnce(&MacKey, Option<&[u8; 32]>) -> Result<bool, Refusal>,
+    ) -> Result<Option<OwnStore>, Refusal> {
         let link = if self.stamped() {
             self.loaded_link_before(j.0)
         } else {
             None
         };
         match &self.mac_key {
-            Some(k) if !mac_ok(k, j.0, entry, link.as_ref()) => {
-                Err(Refusal::CheckpointMac { record: j })
+            Some(k) => {
+                if check(k, link.as_ref())? {
+                    Ok(Some(OwnStore { _verified: () }))
+                } else {
+                    Err(Refusal::CheckpointMac { record: j })
+                }
             }
-            Some(_) => Ok(Some(OwnStore { _verified: () })),
             None => Ok(None),
         }
     }
@@ -2211,9 +2949,11 @@ impl Store {
                 // MACs, record positions), or when its effect reaches an observable only through the graph or
                 // the texts, which are read; a new field is classified by it.
                 excluded: [
-                    epoch,  // host storage: the incarnation records are written in (record framing)
-                    header, // host storage: record 0's body as loaded
-                    index,  // host storage: what is kept per record (positions, kinds, CRCs)
+                    epoch,               // host storage: the incarnation records are written in (record framing)
+                    header,              // host storage: record 0's body as loaded
+                    index, // host storage: what is kept per record (positions, kinds, CRCs)
+                    last_non_log_stable, // host storage: derived from index (the last record whose kind is neither Log nor Stable, + 1)
+                    index_commit, // host storage: derived from index (a running SHA-256 over each record's position, CRC and kind)
                     // host storage: test builds' copy of the index
                     names,     // host storage: the index's interned root names
                     bare_logs, // host storage: how many leading log records keep no insert list
@@ -2228,6 +2968,7 @@ impl Store {
                     replay_decoded, // through texts: a load's decoded record 1 and tail, drained by its replay (texts read)
                     line_checked, // through the graph: one append's flag for which check path the graph takes, false outside it
                     own_edit, // through the graph: one append's flag (an own edit's direct re-checks), false outside it
+                    own_body, // neither: one own edit's record body, handed back to its op log inside the append, None outside it
                     step9, // through the graph: one append's reused step-9 result for the graph's check, None outside it
                     mac_key, // host storage: the checkpoint MAC key (shapes MAC bytes only)
                     pset_root, // through the graph: the set key's root; the key shapes only the graph's set trees and hashes (no observable)
@@ -2247,9 +2988,110 @@ impl Store {
                     s_start,
                     undo, // neither: local fault bookkeeping, one append's undo log, clear outside it but on a poisoned document
                     tail, // host storage: the last record's MAC and checksum as stored, for MPCE-E1018
+                    text_note, // host storage: a load's note of the elements its records hold as text (S7), empty after its pass
                 ]
             }
         );
+        &self.graph
+    }
+
+    /// `cut_state_digest`'s read of the store (every build; `engine_cut_digest.rs`): its graph;
+    /// the rest set aside by name as `Store::observe` sets it aside (the same rule).
+    pub(crate) fn digest_graph(&self) -> &Graph {
+        // the guard written out (`engine_cut_digest.rs`'s docs): read is `graph`; every other
+        // field is set aside by name. The rule: a field is set aside when it only shapes host
+        // storage (bytes, MACs, record positions), or when its effect reaches an observable only
+        // through the graph or the texts, which are read; a new field is classified by it.
+        let Store {
+            graph: _,
+            // host storage: the incarnation records are written in (record framing)
+            epoch: _,
+            // host storage: record 0's body as loaded
+            header: _,
+            // host storage: what is kept per record (positions, kinds, CRCs)
+            index: _,
+            // host storage: derived from index (the last record whose kind is neither Log nor
+            // Stable, + 1)
+            last_non_log_stable: _,
+            // host storage: derived from index (a running SHA-256 over each record's position, CRC
+            // and kind)
+            index_commit: _,
+            // host storage: the index's interned root names
+            names: _,
+            // host storage: how many leading log records keep no insert list
+            bare_logs: _,
+            // host storage: the limits a record is checked against (configuration, no state)
+            limits: _,
+            // host storage: the host's raise of a record's walk ceiling (configuration)
+            load_raise: _,
+            // neither: the planted bug a writing store runs with, tests only (Mutant::NONE
+            // elsewhere)
+            write_mutant: _,
+            // host storage: purge rewrites owed in earlier records (bytes still to rewrite)
+            pending: _,
+            // host storage: one append's work credit for its record, zero outside it
+            credit: _,
+            // host storage: how many records the checkpoint takes (record positions)
+            ckpt_records: _,
+            // through texts: a load's decoded checkpoint parts, drained into texts/structs (both
+            // read)
+            ckpt_decoded: _,
+            // through texts: a load's decoded record 1 and tail, drained by its replay (texts read)
+            replay_decoded: _,
+            // through the graph: one append's flag for which check path the graph takes, false
+            // outside it
+            line_checked: _,
+            // through the graph: one append's flag (an own edit's direct re-checks), false outside
+            // it
+            own_edit: _,
+            // neither: one own edit's record body, handed back to its op log inside the append,
+            // None outside it
+            own_body: _,
+            // through the graph: one append's reused step-9 result for the graph's check, None
+            // outside it
+            step9: _,
+            // host storage: the checkpoint MAC key (shapes MAC bytes only)
+            mac_key: _,
+            // through the graph: the set key's root; the key shapes only the graph's set trees and
+            // hashes (no observable)
+            pset_root: _,
+            // host storage: the last position that took a purge (record positions; a cut's guard)
+            last_purge: _,
+            // host storage: the position through which no digest is owed (digests the records hold)
+            settled_through: _,
+            // host storage: runs taken since made or loaded (a counter over the host's records)
+            runs_taken: _,
+            // host storage: runs_taken at the last settle (a counter over the host's records)
+            runs_settled: _,
+            // host storage: how many cuts this store adopted (record positions; a stale cut's
+            // guard)
+            adopted: _,
+            // host storage: what this store forked from, for a cut's proof
+            forked: _,
+            // host storage: the content bytes the records hold
+            doc_bytes: _,
+            // host storage: a multi-part checkpoint's doc_bytes check during a load, None after
+            ckpt_bytes: _,
+            // host storage: the MAC link chain of record 0 (MAC bytes only)
+            links: _,
+            // host storage: after a restamp, the chain the host's records are still sealed under
+            loaded_links: _,
+            // host storage: the latest S record's index (record positions; S is the graph's)
+            s_record: _,
+            // through the graph: the latest S record's frontier, a copy of S the graph holds
+            s_frontier: _,
+            // through texts: a load's S advances, drained into texts before it returns
+            s_advances: _,
+            s_start: _,
+            // neither: local fault bookkeeping, one append's undo log, clear outside it but on a
+            // poisoned document
+            undo: _,
+            // host storage: the last record's MAC and checksum as stored, for MPCE-E1018
+            tail: _,
+            // host storage: a load's note of the elements its records hold as text (S7), empty
+            // after its pass
+            text_note: _,
+        } = self;
         &self.graph
     }
 
@@ -2380,25 +3222,53 @@ impl Store {
         self.check_read(j, &entry).map(|r| (r, entry))
     }
 
-    /// Entry `j` as read: through the door, and the record this store took.
+    /// Whether an entry read back as record `j` is the very record this store took: its stored
+    /// checksum (`crc`, asked only when needed) is the index's; record 0, the header, is exempt (a
+    /// restamp changes it).
+    fn took(&self, j: usize, crc: impl FnOnce() -> u32) -> bool {
+        (j == 0 && matches!(self.index.kind(j), Some(KeptKind::Header)))
+            || self.index.crc(j) == Some(crc())
+    }
+
+    /// THE RULE for an entry read back after the load, in one place for every
+    /// reader of it ([`Store::check_read`], so [`Store::read_entry`], [`Store::recompute_runs`] and
+    /// [`Store::read_checkpoint_kept`]'s fallback; [`Store::reseal_kept`]; the header
+    /// [`Store::recompute_runs`] reads): entry `j`'s records through the door under this store's
+    /// limits. An entry the door refuses that is the record this store took (`took`,
+    /// [`Store::took`]) and a whole, undamaged record over a limit in force gets the load's answer,
+    /// `MPCE-E1083` ([`over_limit`]: its header's length and its checksum, read in place); anything
+    /// else the door refuses is `MPCE-E561`, which means damage only.
+    fn decode_entry(&self, j: usize, entry: &[u8], took: bool) -> Result<Vec<Record>, Refusal> {
+        let record = RecordIndex(j as u64);
+        let decoded = Codec::decode_records(Untrusted(entry), &self.limits).map_err(|e| {
+            let over = if took {
+                over_limit(&e, record, entry, &self.limits)
+            } else {
+                None
+            };
+            over.unwrap_or(Refusal::StoreCorrupt { record })
+        })?;
+        Ok(decoded.into_vec())
+    }
+
+    /// Entry `j` as read: through the door ([`Store::decode_entry`]), and the record this store
+    /// took.
     fn check_read(&self, j: usize, entry: &[u8]) -> Result<Record, Refusal> {
         let record = RecordIndex(j as u64);
-        let (crc, kind) = match (self.index.crc(j), self.index.kind(j)) {
-            (Some(c), Some(k)) => (c, k),
+        let kind = match (self.index.crc(j), self.index.kind(j)) {
+            (Some(_), Some(k)) => k,
             _ => return Err(Refusal::LoadCheck { record }),
         };
         lp_count!(CDecodes, 1);
         lp_count!(CDecodeBytes, entry.len());
         lp_count!(CDecodeRec1, u8::from(j == 1));
-        let decoded = Codec::decode_records(Untrusted(entry), &self.limits)
-            .map_err(|_| Refusal::StoreCorrupt { record })?;
-        let mut it = decoded.into_vec().into_iter();
+        let took = self.took(j, || crc_of(entry));
+        let mut it = self.decode_entry(j, entry, took)?.into_iter();
         let rec = match (it.next(), it.next()) {
             (Some(r), None) => r,
             _ => return Err(Refusal::StoreCorrupt { record }),
         };
-        let header_restamped = j == 0 && matches!(kind, KeptKind::Header);
-        if (crc_of(entry) != crc && !header_restamped) || kind_of(&rec) != kind {
+        if !took || kind_of(&rec) != kind {
             return Err(Refusal::LoadCheck { record });
         }
         Ok(rec)
@@ -2707,13 +3577,20 @@ impl Store {
                     {
                         return Err(fail());
                     }
-                    if mode == Mode::Load
-                        && !mutant.is(StoreMutant::SkipPurgeCheck)
-                        && purge::any_unerased(self, src, Some(&rec), &targets)
-                            .map_err(|_| check(i))?
-                    {
-                        return Err(check(i));
+                    if mode == Mode::Load && !mutant.is(StoreMutant::SkipPurgeCheck) {
+                        let mut note = std::mem::take(&mut self.text_note);
+                        let unerased =
+                            purge::any_unerased(self, src, Some(&rec), &targets, &mut note);
+                        self.text_note = note;
+                        if unerased.map_err(|_| check(i))? {
+                            return Err(check(i));
+                        }
                     }
+                }
+                // S7's note: the elements this record holds as text, from this decode (a load's
+                // first pass; a later purge's record is checked against it)
+                if mode == Mode::Load {
+                    self.text_note.note(body);
                 }
                 drop(pre);
                 lp!(StTakeLog, self.admit_log(i, at, body, bytes, mutant, mode))?;
@@ -2833,15 +3710,15 @@ impl Store {
                 }
             }
             RecordBody::Compaction { rewritten, .. } => {
-                // only earlier log records (and a checkpoint a purge rewrote)
+                let named_ok = |k: Option<KeptKind>| {
+                    k.is_some_and(|k| {
+                        matches!(k, KeptKind::Log { .. } | KeptKind::Checkpoint { .. })
+                    })
+                };
+                let mut walk = self.index.kind_walk();
                 let ok = rewritten.iter().all(|ix| {
-                    ix.0 < i
-                        && usize::try_from(ix.0)
-                            .ok()
-                            .and_then(|k| self.index.kind(k))
-                            .is_some_and(|k| {
-                                matches!(k, KeptKind::Log { .. } | KeptKind::Checkpoint { .. })
-                            })
+                    let k = usize::try_from(ix.0).ok();
+                    ix.0 < i && named_ok(k.and_then(|k| walk.kind(k)))
                 });
                 if !ok {
                     return Err(check(i));
@@ -2941,7 +3818,15 @@ impl Store {
         } else if matches!(mode, Mode::Load) && self.replay_decoded.room_for(&rec.body, bytes) {
             self.replay_decoded.keep(i, rec, bytes);
         } else {
-            lp!(StDropRecord, drop(rec));
+            // an own edit's body, as written (no erasure of its own), goes back to the edit
+            match rec.body {
+                RecordBody::Log { body, .. } | RecordBody::StampedLog { body, .. }
+                    if self.own_edit && !changed && matches!(mode, Mode::Write) =>
+                {
+                    self.own_body = Some(body);
+                }
+                body => lp!(StDropRecord, drop(body)),
+            }
         }
         Ok(out)
     }
@@ -3035,6 +3920,11 @@ impl Store {
         self.replay_decoded = ReplayKept::default();
     }
 
+    /// After a load's first pass: its note of the text its records hold (S7), dropped.
+    fn end_text_note(&mut self) {
+        self.text_note = purge::TextNote::default();
+    }
+
     /// Append a log record holding `body`'s runs as the next change (the save side: what
     /// `Engine::edit_as` and `Engine::apply` will write as `Change::record`). `src` is the
     /// host's store, which must hold exactly the records taken so far. The runs pass the same
@@ -3067,11 +3957,12 @@ impl Store {
         &mut self,
         body: Body,
         encoded: EncodedRecord,
-    ) -> Result<Canonical, Refusal> {
+    ) -> Result<(Canonical, Option<Body>), Refusal> {
         self.own_edit = true;
         let out = self.append_with(body, 0, false, None, encoded);
         self.own_edit = false;
-        out
+        let given = self.own_body.take();
+        out.map(|c| (c, given))
     }
 
     /// [`Store::append_change`] for `Engine::apply`: `body` holds exactly the new runs of an
@@ -3104,8 +3995,39 @@ impl Store {
         src: &dyn RecordSource,
         exact: bool,
     ) -> Result<(SettledDigests, u64), Refusal> {
-        let wanted = self.owed_records();
-        self.recompute(src, &wanted, exact, None)
+        self.all_owed_polled(src, exact, None)
+    }
+
+    /// [`Store::all_owed`] for the Swap's build (only: `cancel` `Some`): its cancel polled every
+    /// [`crate::history::CANCEL_POLL_STRIDE`] records of the read (`CancelWalk::AllOwed`,
+    /// `MPCE-E1082`). Reads only: a cancel leaves nothing to put back.
+    pub(crate) fn all_owed_polled(
+        &self,
+        src: &dyn RecordSource,
+        exact: bool,
+        cancel: Option<&crate::history::CutCancel>,
+    ) -> Result<(SettledDigests, u64), Refusal> {
+        let wanted = swph_acc!("all_owed.owed_records", self.owed_records());
+        swph_acc!(
+            "all_owed.recompute",
+            self.recompute(src, &wanted, exact, None, cancel)
+        )
+    }
+
+    /// The resident changes whose digest is still owed (`ContentDigest::Owed`), counted over
+    /// the graph: the Swap's staged read-back asserts none (every checkpoint change loads Known
+    /// or Erased).
+    pub(crate) fn owed_change_count(&self) -> usize {
+        self.graph
+            .agents
+            .iter()
+            .map(|(_, l)| {
+                l.entries
+                    .iter()
+                    .filter(|e| e.content == ContentDigest::Owed)
+                    .count()
+            })
+            .sum()
     }
 
     /// The log records after `settled_through`: every owed digest is held by one of them, so zero
@@ -3191,7 +4113,7 @@ impl Store {
         }
         let records = self.records_holding(wanted)?;
         let only: std::collections::BTreeSet<(u64, u64)> = wanted.iter().copied().collect();
-        self.recompute_runs(src, &records, true, Some(bound), Some(&only))
+        self.recompute_runs(src, &records, true, Some(bound), Some(&only), None)
     }
 
     /// The records holding the digests of `wanted`, ascending, each once.
@@ -3226,15 +4148,17 @@ impl Store {
     /// decoder and integrates like a wire update, and is the same bytes an eager reload would read.
     /// A pending purge is erased from what is read first, so its content is never hashed: such a run
     /// settles as erased. Each record is read once. Returns the record bytes read for the caller to
-    /// meter.
+    /// meter. `cancel` (the Swap's build only) is polled every
+    /// [`crate::history::CANCEL_POLL_STRIDE`] records read.
     fn recompute(
         &self,
         src: &dyn RecordSource,
         records: &[usize],
         exact: bool,
         bound: Option<u64>,
+        cancel: Option<&crate::history::CutCancel>,
     ) -> Result<(SettledDigests, u64), Refusal> {
-        let (out, bytes, _) = self.recompute_runs(src, records, exact, bound, None)?;
+        let (out, bytes, _) = self.recompute_runs(src, records, exact, bound, None, cancel)?;
         Ok((out, bytes))
     }
 
@@ -3247,6 +4171,7 @@ impl Store {
         exact: bool,
         bound: Option<u64>,
         wanted: Option<&std::collections::BTreeSet<(u64, u64)>>,
+        cancel: Option<&crate::history::CutCancel>,
     ) -> Result<(SettledDigests, u64, Vec<Body>), Refusal> {
         bench_tag!("Store::recompute_runs");
         let mut out = SettledDigests::new();
@@ -3278,11 +4203,8 @@ impl Store {
             let header = src.read(RecordIndex(0)).ok_or(Refusal::StoreCorrupt {
                 record: RecordIndex(0),
             })?;
-            let decoded = Codec::decode_records(Untrusted(&header), &self.limits)
-                .map_err(|_| Refusal::StoreCorrupt {
-                    record: RecordIndex(0),
-                })?
-                .into_vec();
+            let took = self.took(0, || crc_of(&header));
+            let decoded = self.decode_entry(0, &header, took)?;
             // an absent check value is a malformed header (E563); another key's is E571
             match decoded.first().map(|r| &r.body) {
                 Some(RecordBody::Header(h)) if h.key_check == [0; 32] => return Err(check(0)),
@@ -3295,7 +4217,9 @@ impl Store {
             Ok::<(), Refusal>(())
         })?;
         let mut bytes = 0u64;
+        let mut ticks = 0u64;
         for &j in records {
+            crate::history::stride_tick(cancel, &mut ticks, crate::history::CancelWalk::AllOwed)?;
             let record = RecordIndex(j as u64);
             let entry = src.read(record).ok_or(Refusal::StoreCorrupt { record })?;
             bytes = bytes.saturating_add(entry.len() as u64);
@@ -3477,7 +4401,7 @@ impl Store {
         wanted: &[(u64, u64)],
     ) -> Result<(), Refusal> {
         let records = self.records_holding(wanted)?;
-        let (digests, bytes) = self.recompute(src, &records, true, None)?;
+        let (digests, bytes) = self.recompute(src, &records, true, None, None)?;
         let units = if bytes == 0 {
             0
         } else {
@@ -3493,6 +4417,46 @@ impl Store {
             self.graph.settle_digest(RawId::new(*a, *s), d);
         }
         self.graph.maintenance_total = self.graph.maintenance_total.saturating_add(units);
+        Ok(())
+    }
+
+    /// The Swap's replay of a change record: the keyed content digest of each run of `body` (the
+    /// record's decoded body, in memory) put in `stash`, the graph untouched (the change stays
+    /// owed, as a full load leaves one above S). A purged run has no digest and is not stashed (a
+    /// replayed record is never a purge). Not metered: the replay is off the edit path.
+    pub(crate) fn stash_replayed(
+        &self,
+        body: Body,
+        stash: &mut crate::history::ReplayedDigests,
+    ) -> Result<(), Refusal> {
+        let mut out = SettledDigests::new();
+        self.walk_digests(body, &mut out)?;
+        for (k, d) in out {
+            if let Some(d) = d {
+                stash.insert(k, d);
+            }
+        }
+        Ok(())
+    }
+
+    /// A compacting S step of the Swap's replay: exactly the owed digests `wanted` (the changes
+    /// moving into S) settled from `stash`, and taken out of it; no record is read. One the stash
+    /// doesn't hold refuses (`MPCE-E990`) before anything is settled. Not metered: the replay is
+    /// off the edit path.
+    pub(crate) fn settle_stashed(
+        &mut self,
+        stash: &mut crate::history::ReplayedDigests,
+        wanted: &[(u64, u64)],
+    ) -> Result<(), Refusal> {
+        if wanted.iter().any(|k| !stash.contains_key(k)) {
+            return Err(Refusal::Invariant {
+                name: "an owed digest the Swap's replay did not stash",
+            });
+        }
+        for (a, s) in wanted {
+            let d = stash.remove(&(*a, *s));
+            self.graph.settle_digest(RawId::new(*a, *s), d);
+        }
         Ok(())
     }
 
@@ -3528,6 +4492,8 @@ impl Store {
             header: self.header.clone(),
             graph: self.graph.fork(),
             index: self.index.clone(),
+            last_non_log_stable: self.last_non_log_stable,
+            index_commit: self.index_commit,
             names: self.names.clone(),
             bare_logs: self.bare_logs,
             limits: self.limits,
@@ -3538,9 +4504,11 @@ impl Store {
             ckpt_records: self.ckpt_records,
             ckpt_decoded: Vec::new(),
             replay_decoded: ReplayKept::default(),
+            text_note: purge::TextNote::default(),
             undo: crate::graph::undo::FrontierUndo::default(),
             line_checked: false,
             own_edit: false,
+            own_body: None,
             step9: None,
             mac_key: self.mac_key.clone(),
             pset_root: self.pset_root.clone(),
@@ -3565,6 +4533,60 @@ impl Store {
             ckpt_bytes: None,
             // a fork's copy: no longer the load's own record
             tail: self.tail.map(TailSeal::unloaded),
+        }
+    }
+
+    /// The Swap's scratch copy: this store as it stands, the SAME replica (its graph cloned, not
+    /// forked: no new replica number), its fork proof, chain, tail and S unchanged.
+    /// O(roots + frontier): the index and the graph's lines are copy on write. Taken between
+    /// records, where the edit and replay scratch (own body, step 9, undo, the replay's kept
+    /// records, the text note, S advances) is at rest: those start empty, as a
+    /// fork's.
+    pub(crate) fn clone_same_identity(&self) -> Store {
+        debug_assert!(
+            self.s_advances.is_empty() && self.own_body.is_none() && self.step9.is_none(),
+            "SWAP-SCRATCH: a store copied with scratch in flight"
+        );
+        Store {
+            epoch: self.epoch,
+            header: self.header.clone(),
+            graph: self.graph.clone(),
+            index: self.index.clone(),
+            last_non_log_stable: self.last_non_log_stable,
+            index_commit: self.index_commit,
+            names: self.names.clone(),
+            bare_logs: self.bare_logs,
+            limits: self.limits,
+            load_raise: self.load_raise,
+            write_mutant: self.write_mutant,
+            pending: self.pending.clone(),
+            credit: self.credit,
+            ckpt_records: self.ckpt_records,
+            ckpt_decoded: self.ckpt_decoded.clone(),
+            replay_decoded: ReplayKept::default(),
+            text_note: purge::TextNote::default(),
+            undo: crate::graph::undo::FrontierUndo::default(),
+            line_checked: false,
+            own_edit: false,
+            own_body: None,
+            step9: None,
+            mac_key: self.mac_key.clone(),
+            pset_root: self.pset_root.clone(),
+            last_purge: self.last_purge,
+            settled_through: self.settled_through,
+            runs_taken: self.runs_taken,
+            runs_settled: self.runs_settled,
+            adopted: self.adopted,
+            forked: self.forked,
+            links: self.links.clone(),
+            loaded_links: self.loaded_links.clone(),
+            s_record: self.s_record,
+            s_frontier: self.s_frontier.clone(),
+            s_advances: Vec::new(),
+            s_start: self.s_start.clone(),
+            doc_bytes: self.doc_bytes,
+            ckpt_bytes: self.ckpt_bytes,
+            tail: self.tail,
         }
     }
 
@@ -3788,6 +4810,12 @@ impl Store {
         self.ckpt_records
     }
 
+    /// The store's records as this document holds them (its index's length): what the Swap's
+    /// `prepare_cut` records as the job's snapshot.
+    pub(crate) fn record_count(&self) -> u64 {
+        self.index.len() as u64
+    }
+
     /// The fuzz rig's prefix exclusion: the store's length at its last purge's switch, as
     /// loaded: that purge's record, the marker(s) after it and, after a marker, an S record. 0 with
     /// no purge record in the index, and for a purge that rewrote nothing (no marker after its
@@ -3875,7 +4903,8 @@ impl Store {
 
     /// A planned rewrite ([`purge::erase_plan`]) taken: the pending targets cleared, the
     /// rewritten records' checksums kept, and the marker(s) naming them appended. A marker
-    /// refuses only on an engine bug (the records it names were just sealed by this store).
+    /// refuses only on an engine bug: the records it names were just sealed by this store, and
+    /// [`marker_capacity`] splits the names so that each marker is within the limits.
     fn finish_rewrite(
         &mut self,
         plan: Vec<purge::Planned>,
@@ -3906,7 +4935,8 @@ impl Store {
             } else {
                 named.len()
             };
-            for part in named.chunks(chunk.max(1)) {
+            let parts = named.chunks(chunk.max(1));
+            for part in parts {
                 let ix: Vec<RecordIndex> = part.iter().map(|(i, _)| *i).collect();
                 let tags = if self.stamped() {
                     Some(
@@ -3937,6 +4967,18 @@ impl Store {
         self.append_log_encoded(body, src, None)
     }
 
+    /// A change whose record is over `Limits::record_bytes`: `MPCE-E980`, with the bytes over,
+    /// its erase room (`room`) counted. Nothing was written.
+    fn over(&self, e: Refusal, rec: &Record, room: u64) -> Refusal {
+        match e {
+            Refusal::Decode(crate::codec::DecodeRefusal::FrameTooLarge) => record_too_large(
+                (encode::record_bytes_unchecked(rec) as u64).saturating_add(room),
+                &self.limits,
+            ),
+            e => e,
+        }
+    }
+
     /// [`Store::append_log_inner`], with the record's bytes already made for `(position,
     /// epoch)` (see [`Store::append_checked_change`]).
     fn append_log_encoded(
@@ -3965,15 +5007,26 @@ impl Store {
             None => None,
         };
         let i = self.index.len() as u64;
+        let room = erase_room(&body);
         // a stamped log record in a stamped-log store, sealed as record `i` (`MPCE-E566` there with
         // no store secret, in a release build)
         let rec = self.log_record(at, self.epoch, body);
         // encoded (and checked) once: its length meters the walk, its bytes are the record's
         let enc = match enc {
             Some(b) => b,
-            None => phase!(StEncodeLen, self.seal_at(&rec, i)?),
+            None => {
+                phase!(StEncodeLen, self.seal_at(&rec, i)).map_err(|e| self.over(e, &rec, room))?
+            }
         };
         let len = enc.len() as u64;
+        // every log record, whatever makes it (an edit, a restore, an applied update, a request of
+        // parts, a purge), asked here alone, before anything is taken. A purge's own record holds no
+        // text (its room is the fixed part alone) and is its update and some 90 bytes. It fits only
+        // because a purge is cut by this same check ([`log_record_fits`]): one change while its
+        // record and its room are within `record_bytes`, several past that (the rows at the least
+        // `record_bytes` a document takes: `tests/purge_several_release.rs`,
+        // `tests/purge_room_release.rs`)
+        room_fits(len, room, &self.limits)?;
         // `take` changes nothing unless every check passed (the graph's check, then its apply;
         // a purge's reads come before either)
         match self.take(
@@ -4150,7 +5203,8 @@ impl Store {
     /// (nothing written, re-sealed or adopted after it, and not a fork's copy), at the same
     /// position with the same length and seal, skips that CRC-32C, since the load checked its
     /// checksum as it took it; so the first call after loading a large checkpoint doesn't hash it
-    /// twice. On a seal mismatch, one that fails its decode is `MPCE-E561`, a sealed one whose MAC
+    /// twice. On a seal mismatch, one that fails its decode gets the load's answer ([`Store::tail_fault`]:
+    /// `MPCE-E561`, or `MPCE-E1083` for a whole record over a limit in force here), a sealed one whose MAC
     /// doesn't verify at its index `MPCE-E575` (`MPCE-E567` for a checkpoint record), and only a
     /// whole, valid record that isn't this store's is `MPCE-E1018`. Off under a test-only bug.
     pub(crate) fn head_held(&self, src: &dyn RecordSource) -> Result<(), Refusal> {
@@ -4217,15 +5271,20 @@ impl Store {
     }
 
     /// The fault a last record `j` that isn't this store's shows, if any (the refusal path of
-    /// [`Store::head_held`] only): `MPCE-E561` when it fails the door (its checksum or its decode);
-    /// a sealed one whose MAC doesn't verify at `j`: `MPCE-E575` for a stamped log, S or sealed
+    /// [`Store::head_held`] only). One that fails its decode gets the load's own answer
+    /// ([`door_refusal`]), so the two can't differ on a record another document wrote: `MPCE-E1083`
+    /// for a whole one over a limit in force here, `MPCE-E560` and `MPCE-E564` for a newer format's
+    /// and another engine's, else `MPCE-E561`. (Never `MPCE-E562`, a load's answer to a last record
+    /// that ends early: cutting the store there is a load's next step, not a writer's.)
+    /// A sealed one whose MAC doesn't verify at `j`: `MPCE-E575` for a stamped log, S or sealed
     /// marker record (under the chain the host's records are sealed in), `MPCE-E567` for a
     /// checkpoint record (as a load and an adopt name it). `None`: a whole, valid record, another
     /// writer's.
     fn tail_fault(&self, j: u64, entry: &[u8]) -> Option<Refusal> {
         let record = RecordIndex(j);
-        let Ok(decoded) = Codec::decode_records(Untrusted(entry), &self.limits) else {
-            return Some(Refusal::StoreCorrupt { record });
+        let decoded = match Codec::decode_records(Untrusted(entry), &self.limits) {
+            Ok(d) => d,
+            Err(e) => return Some(door_refusal(&e, j, false, entry, &self.limits)),
         };
         let mut recs = decoded.into_vec();
         if recs.len() != 1 {
@@ -4355,7 +5414,7 @@ pub(crate) fn load_keyed<'a>(
     limits: &Limits,
     epoch: Option<Epoch>,
     src: &'a dyn RecordSource,
-    bounds: LoadBounds,
+    bounds: LoadBounds<'_>,
 ) -> Result<LoadKept<'a>, LoadFailure> {
     load_secret_kept(
         key,
@@ -4418,6 +5477,7 @@ pub(crate) fn load_with(
         LoadBounds {
             raise: None,
             resident_cap: crate::graph::RESIDENT_CAP,
+            cancel: None,
         },
     )
 }
@@ -4426,9 +5486,12 @@ pub(crate) fn load_with(
 /// [`record_walk_ceiling`] alone, never no ceiling) and the resident cap the graph holds from the first
 /// record replayed.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct LoadBounds {
+pub(crate) struct LoadBounds<'c> {
     pub(crate) raise: Option<u64>,
     pub(crate) resident_cap: u64,
+    /// The Swap's cancel, polled every [`crate::history::CANCEL_POLL_STRIDE`] records of the
+    /// pass (`MPCE-E1082`; the staged read-back's load). `None`: every other load.
+    pub(crate) cancel: Option<&'c crate::history::CutCancel>,
 }
 
 // **Cost note: per record, a load walks no more than its append, or exactly its base** (load <=
@@ -4536,7 +5599,7 @@ pub(crate) fn load_secret(
     epoch: Option<Epoch>,
     src: &dyn RecordSource,
     mutant: Mutant,
-    bounds: LoadBounds,
+    bounds: LoadBounds<'_>,
 ) -> Result<(Store, LoadReport), LoadFailure> {
     load_secret_kept(key, check_of, limits, epoch, src, mutant, bounds).map(|(s, r, _)| (s, r))
 }
@@ -4550,12 +5613,13 @@ pub(crate) fn load_secret_kept<'a>(
     epoch: Option<Epoch>,
     src: &'a dyn RecordSource,
     mutant: Mutant,
-    bounds: LoadBounds,
+    bounds: LoadBounds<'_>,
 ) -> Result<LoadKept<'a>, LoadFailure> {
     bench_tag!("store::load_secret");
     let LoadBounds {
         raise,
         resident_cap,
+        cancel,
     } = bounds;
     let secret = match &check_of {
         SecretCheck::Keyed(s) => *s,
@@ -4599,6 +5663,7 @@ pub(crate) fn load_secret_kept<'a>(
     // the sealed markers' tags: record → its latest marker's tag for it
     let mut tags: std::collections::BTreeMap<u64, [u8; crate::codec::RECORD_MAC_BYTES]> =
         std::collections::BTreeMap::new();
+    let mut pass_tags: Vec<[u8; crate::codec::RECORD_MAC_BYTES]> = Vec::new();
     let markers = std::cell::RefCell::new(Vec::<MarkerTags>::new());
     let purges = std::cell::RefCell::new(Vec::<PurgeTargets>::new());
     let finish_failed = |store: Option<Store>, f: LoadFailure, mutant: Mutant| {
@@ -4609,7 +5674,15 @@ pub(crate) fn load_secret_kept<'a>(
     // record 1's proof, as `Store::verify_mac` built it in this pass (none with no store secret)
     let mut proof1: Option<OwnStore> = None;
     let mut i = 0u64;
+    // the Swap's cancel, polled every CANCEL_POLL_STRIDE records (MPCE-E1082; nothing kept)
+    let mut ticks = 0u64;
     while i < n {
+        crate::history::stride_tick(cancel, &mut ticks, crate::history::CancelWalk::LoadRecords)
+            .map_err(|refusal| LoadFailure {
+                refusal,
+                record: Some(RecordIndex(i)),
+                valid_prefix: 0,
+            })?;
         let last = i.saturating_add(1) == n;
         let Some(entry) = ahead.remove(&i).or_else(|| src.read_cow(RecordIndex(i))) else {
             return finish_failed(
@@ -4627,13 +5700,27 @@ pub(crate) fn load_secret_kept<'a>(
         lp_count!(CDecodes, 1);
         lp_count!(CDecodeBytes, entry.len());
         lp_count!(CDecodeRec1, u8::from(i == 1));
-        let decoded = lp!(StDecode, decode_first_pass(&entry, i, last, limits, mutant));
+        let decoded = swph_acc!(
+            "ld.st_decode",
+            lp!(
+                StDecode,
+                decode_first_pass(&entry, i, last, limits, mutant, cancel)
+            )
+        );
         let rec = match decoded {
             Ok(Some(rec)) => rec,
             Ok(None) => {
                 // the SkipBadRecord mutant: pass over it
                 i = i.saturating_add(1);
                 continue;
+            }
+            // the Swap's cancel, polled inside record 1's decode (MPCE-E1082; nothing kept)
+            Err(Refusal::CutCancelled) => {
+                return Err(LoadFailure {
+                    refusal: Refusal::CutCancelled,
+                    record: Some(RecordIndex(i)),
+                    valid_prefix: 0,
+                });
             }
             Err(r) => return finish_failed(store, fail(r, i, inside), mutant),
         };
@@ -4813,7 +5900,19 @@ pub(crate) fn load_secret_kept<'a>(
                             // the proof it builds goes on to the replay in `Verified`;
                             // the parts after it are verified together, in parallel
                             lp_count!(CMacRec1, 1);
-                            match lp!(StMac, s.verify_mac(RecordIndex(1), &entry)) {
+                            match swph_acc!(
+                                "ld.st_mac1",
+                                lp!(StMac, s.verify_mac_polled(RecordIndex(1), &entry, cancel))
+                            ) {
+                                // the Swap's cancel, polled between the MAC's 64 KiB chunks
+                                // (MPCE-E1082; nothing kept)
+                                Err(Refusal::CutCancelled) => {
+                                    return Err(LoadFailure {
+                                        refusal: Refusal::CutCancelled,
+                                        record: Some(RecordIndex(1)),
+                                        valid_prefix: 0,
+                                    });
+                                }
                                 Ok(p) => proof1 = p,
                                 Err(r) => {
                                     // MPCE-E1039, on this failure path
@@ -4835,7 +5934,7 @@ pub(crate) fn load_secret_kept<'a>(
                             }
                             let all: Vec<MacEntry<'_>> =
                                 ahead.iter().map(|(k, e)| (*k, &e[..], link(*k))).collect();
-                            mac_failed = lp!(StMac, macs_bad(mk, &all));
+                            mac_failed = swph_acc!("ld.st_macs", lp!(StMac, macs_bad(mk, &all)));
                         }
                         let link = if s.stamped() { s.link_before(i) } else { None };
                         let bad = if i <= macs_through {
@@ -4868,18 +5967,23 @@ pub(crate) fn load_secret_kept<'a>(
                             | RecordBody::StructuredCheckpoint(_)
                     );
                 s.load_raise = raise;
+                let tag_kind = Some(kind_of(&rec))
+                    .filter(|k| matches!(k, KeptKind::Log { .. } | KeptKind::Checkpoint { .. }));
                 let purge_targets = purge_targets_of(&rec.body);
                 let is_purge = purge_targets.is_some();
-                let taken = lp!(
-                    StTake,
-                    s.take(
-                        i,
-                        rec,
-                        bytes,
-                        Taken::Read(crc_of(&entry), TailSeal::bytes(&entry)),
-                        mutant,
-                        Mode::Load,
-                        src
+                let taken = swph_acc!(
+                    "ld.st_take",
+                    lp!(
+                        StTake,
+                        s.take(
+                            i,
+                            rec,
+                            bytes,
+                            Taken::Read(crc_of(&entry), TailSeal::bytes(&entry)),
+                            mutant,
+                            Mode::Load,
+                            src
+                        )
                     )
                 );
                 if let Err(r) = taken {
@@ -4905,6 +6009,19 @@ pub(crate) fn load_secret_kept<'a>(
                     };
                     return finish_failed(store, fail(r, at, inside), mutant);
                 }
+                // E575's tags (the check after the pass): each record's as this pass took it, its
+                // own MAC's tag, so no record is read back for it. A store without stamped records
+                // holds no sealed marker.
+                if let (true, Ok(at)) = (stamped, usize::try_from(i)) {
+                    // sized once, from the count it will hold (one entry a record of the store),
+                    // never grown by doubling; a count too large to reserve grows as it goes
+                    if pass_tags.capacity() == 0 {
+                        let _ =
+                            pass_tags.try_reserve_exact(usize::try_from(n).unwrap_or(usize::MAX));
+                    }
+                    pass_tags.resize(at, NO_TAG);
+                    pass_tags.push(mac_tag(tag_kind, &entry).unwrap_or(NO_TAG));
+                }
                 inside = s.ckpt_records;
                 if let Some(t) = purge_targets {
                     purges.borrow_mut().push((i, t));
@@ -4920,24 +6037,18 @@ pub(crate) fn load_secret_kept<'a>(
         }
         i = i.saturating_add(1);
     }
-    // E575 at an un-purged record: a record a sealed
-    // marker names must carry the MAC that marker lists for it (its latest); its old bytes and old
-    // MAC put back in place verify on their own (the link binds the index, not the content), so
-    // this is what refuses them. Read back once each, after the pass
+    // the pass is over: S7's note goes (nothing after it reads it)
+    if let Some(s) = store.as_mut() {
+        s.end_text_note();
+    }
     if !false {
         lp_span!(StTags);
         let mut unpurged = None;
         if let Some(s) = store.as_ref() {
             let excused = uncommitted_rewrites(n, &markers.borrow(), &purges.borrow(), s, src);
             for (j, want) in &tags {
-                // record 1 as verified: the bytes the replay takes, not a second read
-                let kept = verified.as_ref().filter(|v| v.record.0 == *j);
-                let now = usize::try_from(*j).ok().and_then(|k| match kept {
-                    Some(v) => mac_tag(s.index.kind(k), &v.bytes),
-                    None => src
-                        .read(RecordIndex(*j))
-                        .and_then(|e| mac_tag(s.index.kind(k), &e)),
-                });
+                let at = usize::try_from(*j).ok();
+                let now = at.and_then(|k| pass_tags.get(k).copied().and_then(pass_tag));
                 if now.as_ref() != Some(want) && !excused.contains(j) {
                     unpurged = Some(*j);
                     break;
@@ -4958,6 +6069,8 @@ pub(crate) fn load_secret_kept<'a>(
             );
         }
     }
+    // the pass's tags are done with: let them go before the replay
+    drop(pass_tags);
     // the store ends before the checkpoint's last part
     if let Some(s) = &store {
         if s.ckpt_records >= n {
@@ -5066,6 +6179,7 @@ fn uncommitted_rewrites(
         let Some(last) = last else {
             return std::collections::BTreeSet::new();
         };
+        let open = purge::targets_minus(open, purge::Targets::new());
         return purge::candidates(s, &open)
             .into_iter()
             .filter_map(|j| u64::try_from(j).ok())
@@ -5174,7 +6288,8 @@ fn finish_failed<'a>(
     mutant: Mutant,
 ) -> Result<LoadKept<'a>, LoadFailure> {
     if mutant.is(StoreMutant::AutoTruncate) {
-        if let Some(s) = store {
+        if let Some(mut s) = store {
+            s.end_text_note();
             let records = s.index.len() as u64;
             return Ok((
                 s,
@@ -5203,6 +6318,7 @@ fn decode_first_pass(
     last: bool,
     limits: &Limits,
     mutant: Mutant,
+    cancel: Option<&crate::history::CutCancel>,
 ) -> Result<Option<Record>, Refusal> {
     if i == 1 && !stream_oracle() {
         bench_count!(LoadCkptParse, 1u64);
@@ -5216,7 +6332,19 @@ fn decode_first_pass(
                 return Ok(Some(rec));
             }
         }
-        match crate::codec::engine_internal::ckpt_stream::validate_entry(Untrusted(entry), limits) {
+        // the Swap's cancel asked between the validation's steps (`CancelWalk::LoadDecode`):
+        // stopped, MPCE-E1082 and nothing kept; with no cancel never asked
+        let mut stop =
+            || crate::history::step_poll(cancel, crate::history::CancelWalk::LoadDecode).is_err();
+        let validated = crate::codec::engine_internal::ckpt_stream::validate_entry_polled(
+            Untrusted(entry),
+            limits,
+            &mut stop,
+        );
+        let Some(validated) = validated else {
+            return Err(Refusal::CutCancelled);
+        };
+        match validated {
             Ok(crate::codec::engine_internal::ckpt_stream::Validated::Checkpoint(v)) => {
                 let mut rec = Record::new(v.epoch, RecordBody::CheckpointHead(v.head));
                 rec.mac = v.mac;
@@ -5281,7 +6409,7 @@ fn decode_one(
             let _ = e;
             return Ok(None);
         }
-        Err(e) => return Err(door_refusal(&e, i, last, entry)),
+        Err(e) => return Err(door_refusal(&e, i, last, entry, limits)),
     };
     one_record(recs, i, last)
 }

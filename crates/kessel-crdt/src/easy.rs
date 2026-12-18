@@ -1319,7 +1319,7 @@ impl TextDoc {
     /// # Ok(())
     /// # }
     /// ```
-    // the document itself comes back on a refused store, in the signature as ruled:
+    // the document itself comes back on a refused store, in the signature itself:
     // no alias hides it from the docs and the API record
     #[allow(clippy::result_large_err, clippy::type_complexity)]
     pub fn into_parts(mut self) -> Result<(Doc, Vec<Vec<u8>>), (Refusal, TextDoc)> {

@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::codec::id::AgentId;
 
-use super::causal::{Head, SetsWalk, View, Walk};
+use super::causal::{Head, SetsWalk, Skipped, View, Walk};
 use super::digest::{content_digest_keyed, run_structure_keyed};
 use super::ContentDigest;
 use super::{valid_agent, work, DecodedRun, DecodedUpdate, Graph, RawId, COUNTER_MAX};
@@ -32,6 +32,11 @@ pub(crate) struct Plan {
     pub(crate) d: u64,
     /// The d walk's own cost: queue items it popped (not yet bounded by d: see `work`).
     pub(crate) walk: u64,
+    /// The d walk's steps: `walk` plus the floor's
+    /// probe steps of the walk this check ran (none on a reused step-9 result or a d cut).
+    /// Derived, never stored or compared: the meter, the bound faults and step 9's reuse read
+    /// `walk` alone.
+    pub(crate) walk_steps: u64,
     pub(crate) units: u64,
     /// The replica's own upkeep this check took: an owed content digest recomputed for a resend
     /// (from its records). Path-dependent, so on `Meter::maintenance_units` only,
@@ -337,8 +342,11 @@ impl Graph {
     /// [`super::causal::ONE_PASS_SETS_WIDE`] sets at once (`View::sets_hold_s`;
     /// at P = 64, one pass per update) and stops
     /// the moment P's units pass the bound, `MPCE-E960` (its own `e960_sites` number, 11), nothing
-    /// changed. P is a floored, S-relative count, the same on every replica. A pass past the Σ L_set of
-    /// its sets is this walk's bound fault ([`PER_RUN_WALK_BOUND_FAULT`]). Returns P (`Plan::units` takes it; the
+    /// changed. The bound covers the pass without its floor on every consistent graph, so that refusal
+    /// doesn't fire on one; P itself can differ between replicas (the floor asks at apply positions), the
+    /// answer and the bound never do. A pass past the Σ L_set of
+    /// its sets is this walk's bound fault ([`PER_RUN_WALK_BOUND_FAULT`]). Returns the charge, never P: the
+    /// passes' S-scale work and the sets' building plus Σ L_set, the same on every replica (`Plan::units` takes it; the
     /// L and B‴ never read it).
     fn per_run_holds_s(
         &self,
@@ -592,6 +600,7 @@ impl Graph {
             {
                 SetsWalk::OverBudget { pops } => {
                     count!(CountPrCharged, work::walk_units(pops, m));
+                    bench_count!(SetsHoldS, pops);
                     p = spent.saturating_add(pops);
                     if let Some(c) = counted {
                         c.walk_over_budget();
@@ -603,6 +612,7 @@ impl Graph {
                 }
                 SetsWalk::Done { holds, pops } => {
                     count!(CountPrCharged, work::walk_units(pops, m));
+                    bench_count!(SetsHoldS, pops);
                     p = spent.saturating_add(pops);
                     let l_chunk = chunk
                         .iter()
@@ -632,7 +642,15 @@ impl Graph {
                 .find(|(_, k)| at.is_some() && *k == at)
                 .map(|(first, _)| *first)
         });
-        let Some(_first) = refused else { return Ok(p) };
+        // the charge (`Plan::units`): the questions' own cost, pre + Σ L_set, never P: P follows the floor,
+        // which asks at apply positions, so it differs between replicas that hold one document (a
+        // compacting twin, another apply order); Σ L_set is from floored terms only, the same on every
+        // replica at one S, and at least the plain pass's pops (the bound fault above). A test-only bug
+        // charges P again (the plant below)
+        let charged = if false { p } else { pre.saturating_add(sum_l) };
+        let Some(_first) = refused else {
+            return Ok(charged);
+        };
         if let Some(c) = counted {
             c.count(admission, false);
         }
@@ -1584,6 +1602,9 @@ impl Graph {
         let mut d_hat_b3 = reused.map_or(0, |s| s.d_hat_b3);
         let mut walk_logical = reused.map_or(0, |s| s.walk_logical);
         let mut d_hat_prime = reused.map_or(0, |s| s.d_hat_prime);
+        // the floored walk's floor probe steps:
+        // beside its pops, never in them (`over_f` and the bound faults read the pops alone)
+        let mut floor_probe_steps = 0u64;
         let (d, walk, debits, path) = if let (Some(s), false) = (reused, cross_check) {
             (s.d, s.walk, s.debits.clone(), s.path)
         } else if order.is_empty() {
@@ -1762,6 +1783,9 @@ impl Graph {
                     (d, pops, debits, path)
                 }
                 None => {
+                    // the changes the floored walk's jump on f's flag alone skips: counted, not
+                    // listed; d and the debits need the counts alone
+                    let mut skipped = Skipped::default();
                     let (crossed, walk, path) = if floored {
                         let unmetered = |_: u64, _: u64| false;
                         let floored_over: &dyn Fn(u64, u64) -> bool = if skip_floored_meter {
@@ -1778,11 +1802,17 @@ impl Graph {
                             }
                         } else {
                             View::of(self)
-                                .only_in_above_metered(&self.frontier(), &base, floored_over)
+                                .only_in_above_counted_metered(
+                                    &self.frontier(),
+                                    &base,
+                                    floored_over,
+                                    &mut skipped,
+                                )
                                 .ok_or(Refusal::Invariant {
                                     name: "base outside the graph",
                                 })?
                         };
+                        floor_probe_steps = skipped.probe_steps;
                         // V15: the walk found nothing, as the direct re-check says
                         if own {
                             // (test-only check removed)
@@ -1817,6 +1847,7 @@ impl Graph {
                                     }
                                     return Err(Refusal::BaseTooOld {
                                         runs_behind: (crossed.len() as u64)
+                                            .saturating_add(skipped.total)
                                             .saturating_add(uncovered),
                                         spent: crate::refusal::WorkSpent::ZERO,
                                     });
@@ -1853,6 +1884,8 @@ impl Graph {
                                     d_hat_b3 = eff_u;
                                     walk_logical = logical(dp_u, dh_u);
                                     let (c, p) = metered()?;
+                                    // the unfloored walk lists all it crosses
+                                    skipped = Skipped::default();
                                     (c, p.saturating_add(pops), WalkPath::Metered)
                                 }
                             },
@@ -1894,7 +1927,13 @@ impl Graph {
                         let slot = per.entry(*a).or_insert(0);
                         *slot = slot.saturating_add(work::crossed_debit(m));
                     }
-                    (crossed.len() as u64, walk, per.into_iter().collect(), path)
+                    // the skipped changes, per author: the debit each popped one would add
+                    for (a, k) in &skipped.per_agent {
+                        let slot = per.entry(*a).or_insert(0);
+                        *slot = slot.saturating_add(k.saturating_mul(work::crossed_debit(m)));
+                    }
+                    let d = (crossed.len() as u64).saturating_add(skipped.total);
+                    (d, walk, per.into_iter().collect(), path)
                 }
             }
         };
@@ -1945,7 +1984,8 @@ impl Graph {
             authors,
             d,
             walk,
-            // P, the per-run S walk's pops, charged too (L and B‴ don't read it)
+            walk_steps: walk.saturating_add(floor_probe_steps),
+            // the per-run S check's charge too, its questions' cost, never its pops P (L and B‴ don't read it)
             units: work::units(u.wire_bytes, d, m)
                 .saturating_add(work::walk_units(per_run_pops, m)),
             maintenance: 0,

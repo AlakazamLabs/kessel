@@ -44,10 +44,12 @@ use crate::codec::format::{RecordIndex, StoreHeader};
 use crate::codec::id::{Lamport, Seq};
 use crate::codec::{
     encode, Body, Checkpoint, CheckpointChange, CheckpointFloor, CheckpointFloorEntry,
-    CheckpointPrefix, CheckpointRoot, CheckpointRun, Codec, ContentPiece, DecodeRefusal, Door,
-    EventRun, LeftOrigin, Placement, ProvPiece, Record, RecordBody, RightOrigin, RunMeta, Segment,
+    CheckpointPrefix, CheckpointRoot, CheckpointRun, ContentPiece, DecodeRefusal, EventRun,
+    LeftOrigin, Placement, ProvPiece, Record, RecordBody, RightOrigin, RunMeta, Segment,
     Side as CSide, TextDelete, TextInsert,
 };
+#[cfg(feature = "unstable-multi-writer")]
+use crate::codec::{Codec, Door};
 
 use crate::admit::StoreNonce;
 #[cfg(feature = "unstable-multi-writer")]
@@ -60,7 +62,9 @@ use crate::cmap::ChunkMap;
 use crate::erase::{LoadFailure, LoadReport, PurgeSpan, Purged, Rewritten, SwitchPending};
 use crate::graph::causal::{View, Walk};
 use crate::graph::{valid_agent, ContentDigest, Graph, RawId, SettledDigests, COUNTER_MAX};
-use crate::history::{ChangeShape, Cut, CutAdopted, RecordSource, Settled};
+use crate::history::{
+    BuiltCut, ChangeShape, Cut, CutAdopted, CutJob, CutStaged, RecordSource, Settled,
+};
 use crate::lists::{Ops, Structs};
 use crate::meter::{AgentMeter, FastPathHits, LoadEstimate, Meter};
 use crate::refusal::Refusal;
@@ -88,6 +92,11 @@ use crate::{LimitsHint, VvPart};
 #[path = "engine_causal_plan.rs"]
 pub(crate) mod causal_plan;
 
+/// `cut_state_digest` (every build: the Swap's Stage B, `CutJob::build`, is its product caller):
+/// the Swap's read-back fingerprint of a document's state
+/// (`engine_cut_digest.rs`).
+#[path = "engine_cut_digest.rs"]
+pub(crate) mod cut_digest;
 /// The observable digest (test builds, and `fuzzing` for the twin fuzzers): what two replicas
 /// holding one state agree on, whatever path each took to it.
 #[cfg(fuzzing)]
@@ -220,12 +229,18 @@ impl RecordSource for GenRecords<'_> {
 pub(crate) struct Retained {
     graph: crate::graph::Graph,
     texts: Texts,
+    /// The Swap's: the structured roots it replaced (an idle adopt keeps the live ones: none).
+    structs: Option<Structs>,
 }
 
 impl std::fmt::Debug for Retained {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Retained")
             .field("changes", &self.graph.changes)
+            .field(
+                "structured_roots",
+                &self.structs.as_ref().map(|s| s.roots.len()),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -243,7 +258,7 @@ type PlanSlot = std::cell::RefCell<Option<Option<causal_plan::Plans>>>;
 /// check's test of an empty record): the store's, [`store::record_walk_ceiling`], the one budget.
 /// Under a test-only plant the size-only one
 /// ([`store::load_walk_ceiling`]) instead, the store's own ceiling unchanged: the check refuses what
-/// the store would take, which only the consistency row's own assert (`WB-CONSIST`) can catch.
+/// the store would take, which only the consistency test's own assert can catch.
 #[cfg(feature = "unstable-multi-writer")]
 fn append_test_ceiling(record_len: u64, d_hat: u64, m: u64) -> u64 {
     if false {
@@ -263,7 +278,7 @@ fn add(id: RawId, k: u64) -> RawId {
 /// An update's runs (in a causal order) as pending changes on the graph: every causal view of the
 /// update, the door's (`check_struct`) and integration's, is built from this one list by
 /// [`pending_view`], so a write's causal past counts the update's earlier runs at each (the graph
-/// takes the runs only after the integration, m3's atomic apply).
+/// takes the runs only after the integration, which applies an update atomically).
 fn pending_runs(runs: &[&EventRun]) -> Vec<crate::graph::DecodedRun> {
     runs.iter()
         .map(|r| crate::graph::DecodedRun {
@@ -537,18 +552,21 @@ fn push_run(out: &mut Vec<IdRun>, id: EventId, len: u64) {
     out.push(IdRun { start: id, len });
 }
 
+/// Whether elements `id ..` with provenance root `prov` go on `last` (the same run).
+fn elem_run_goes_on(last: &ElemRun, id: EventId, prov: Option<EventId>) -> bool {
+    let ids_go_on = last.run.start.agent == id.agent
+        && last.run.start.seq.checked_add(last.run.len) == Some(id.seq);
+    let prov_goes_on = match (last.restores_root, prov) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.agent == b.agent && a.seq.checked_add(last.run.len) == Some(b.seq),
+        _ => false,
+    };
+    ids_go_on && prov_goes_on
+}
+
 fn push_elem_run(out: &mut Vec<ElemRun>, id: EventId, len: u64, prov: Option<EventId>) {
     if let Some(last) = out.last_mut() {
-        let ids_go_on = last.run.start.agent == id.agent
-            && last.run.start.seq.checked_add(last.run.len) == Some(id.seq);
-        let prov_goes_on = match (last.restores_root, prov) {
-            (None, None) => true,
-            (Some(a), Some(b)) => {
-                a.agent == b.agent && a.seq.checked_add(last.run.len) == Some(b.seq)
-            }
-            _ => false,
-        };
-        if ids_go_on && prov_goes_on {
+        if elem_run_goes_on(last, id, prov) {
             last.run.len += len;
             return;
         }
@@ -1056,8 +1074,8 @@ impl Doc {
     }
 
     /// The new generation a purge's or a relayed purge's rewrite makes of `old`: each of
-    /// `old`'s records read back through the door, or its rewrite; then `record` (a purge's own, at
-    /// `old.len()`); then the rewrites past that (the marker(s)), in index order; then `stable`.
+    /// `old`'s records read back through the door, or its rewrite; then the records of `changes` (a purge's own, from
+    /// `old.len()` on); then the rewrites past that (the marker(s)), in index order; then their S record.
     /// No seal or index entry of a copied record changes
     /// for the new generation: a purge rewrites in place what it must (its rewrite list).
     fn generation_of(
@@ -1065,8 +1083,7 @@ impl Doc {
         old: &dyn RecordSource,
         old_len: u64,
         rewrite: &[(RecordIndex, Canonical)],
-        record: Option<&Canonical>,
-        stable: Option<&Canonical>,
+        changes: &[Change],
     ) -> R<Vec<Canonical>> {
         self.alive()?;
         let n = old.len();
@@ -1099,14 +1116,14 @@ impl Doc {
             }
             out.push(again);
         }
-        out.extend(record.cloned());
+        out.extend(changes.iter().filter_map(|c| c.record.clone()));
         for (&i, c) in by_index.range(n..) {
             if i != out.len() as u64 {
                 return Err(bug("a rewrite past the new generation's end"));
             }
             out.push((*c).clone());
         }
-        out.extend(stable.cloned());
+        out.extend(changes.iter().filter_map(|c| c.stable_record.clone()));
         Ok(out)
     }
 
@@ -1274,6 +1291,72 @@ fn push_seg(segs: &mut Vec<(u64, Segment)>, agent: AgentId, seq: u64, s: Segment
     segs.push((seq, s));
 }
 
+/// The text insert `x` an edit made (its first scalar at `seq`), cut into consecutive inserts of at
+/// most `cap` scalars, each with its first seq. Each part after the first is placed as typing on
+/// places it ([`TextInsert::placement_at`]): right of the element before it, with the same right
+/// origin. Content and provenance are cut at the same scalar, never inside one.
+fn cut_insert(agent: AgentId, seq: u64, x: TextInsert, cap: u64) -> R<Vec<(u64, Segment)>> {
+    let [ContentPiece::Text(text)] = x.content.as_slice() else {
+        return Err(bug("an edit's insert is one text piece"));
+    };
+    let first = EventId {
+        agent,
+        seq: Seq::new(seq),
+    };
+    let own = x.provenance.is_empty();
+    // the provenance still to give out, the next piece last
+    let mut prov: Vec<ProvPiece> = x.provenance.iter().rev().copied().collect();
+    let mut rest = text.as_str();
+    let mut out = Vec::new();
+    let mut at = 0u64;
+    while at < x.len {
+        let n = (x.len - at).min(cap);
+        let end = usize::try_from(n)
+            .ok()
+            .and_then(|n| rest.char_indices().nth(n))
+            .map_or(rest.len(), |(i, _)| i);
+        let (head, tail) = rest.split_at(end);
+        rest = tail;
+        let mut provenance = Vec::new();
+        let mut need = if own { 0 } else { n };
+        while need > 0 {
+            let p = prov.pop().ok_or(bug("provenance covers its insert"))?;
+            let k = p.len.min(need);
+            provenance.push(ProvPiece::new(p.root, k));
+            if k < p.len {
+                let root = match p.root {
+                    Some(r) => Some(EventId {
+                        agent: r.agent,
+                        seq: r.seq.checked_add(k).ok_or(Refusal::CounterOverflow)?,
+                    }),
+                    None => None,
+                };
+                prov.push(ProvPiece::new(root, p.len - k));
+            }
+            need -= k;
+        }
+        // a part that restores nothing says so as any insert does: no provenance
+        if provenance.iter().all(|p| p.root.is_none()) {
+            provenance.clear();
+        }
+        let (left, right, side) = x.placement_at(first, at).ok_or(Refusal::CounterOverflow)?;
+        out.push((
+            seq.saturating_add(at),
+            Segment::TextInsert(TextInsert::new(
+                x.root,
+                n,
+                left,
+                right,
+                side,
+                provenance,
+                vec![ContentPiece::Text(head.to_owned())],
+            )),
+        ));
+        at += n;
+    }
+    Ok(out)
+}
+
 /// A body of `runs` (segment roots are indices into `names`) with a root table of only the
 /// roots they use, runs in canonical order.
 fn body_of(names: &[String], runs: Vec<EventRun>) -> R<Body> {
@@ -1330,12 +1413,12 @@ fn merge_runs(
 }
 
 /// The bytes of `v` as a minimal LEB128 varint (the codec's `Writer::varint`).
-fn vlen(v: u64) -> usize {
+pub(crate) fn vlen(v: u64) -> usize {
     let bits = 64 - (v | 1).leading_zeros() as usize;
     bits.div_ceil(7)
 }
 
-fn id_len(e: &crate::codec::id::EventId) -> usize {
+pub(crate) fn id_len(e: &crate::codec::id::EventId) -> usize {
     vlen(e.agent.get()) + vlen(e.seq.get())
 }
 
@@ -1350,8 +1433,47 @@ fn run_bytes(r: &EventRun, root_ix: usize) -> (usize, usize) {
         + vlen(r.parents.len() as u64);
     s += r.parents.iter().map(id_len).sum::<usize>();
     s += vlen(r.segments.len() as u64);
-    let mut c = 0usize;
-    for seg in &r.segments {
+    let segs = segs_bytes(&r.segments, root_ix);
+    (s + segs.0, segs.1)
+}
+
+/// The bytes one segment takes of an update, rounded up (its wire form: no provenance): what
+/// [`Doc::action_runs`] counts against `frame_bytes`.
+fn wire_bytes(seg: &Segment) -> usize {
+    let value = |v: &crate::codec::ContentValue| match v {
+        crate::codec::ContentValue::Str(t) => 16 + t.len(),
+        _ => 16,
+    };
+    let more = match seg {
+        Segment::ListInsert(x) => 64 + x.key.len() + value(&x.value),
+        Segment::ListSet(x) => 64 + value(&x.value),
+        Segment::Map(x) => 64 + x.key.len() + x.value.as_ref().map_or(0, value),
+        Segment::TextInsert(_) | Segment::TextDelete(_) | Segment::TextPurge(_) => 0,
+        _ => 64,
+    };
+    let (s, c) = segs_bytes(std::slice::from_ref(seg), 5);
+    let prov = match seg {
+        Segment::TextInsert(x) => prov_bytes(&x.provenance),
+        _ => 0,
+    };
+    more + (s + c).saturating_sub(prov)
+}
+
+/// A text insert's provenance in an update's structure section.
+fn prov_bytes(prov: &[ProvPiece]) -> usize {
+    if prov.is_empty() {
+        return 0;
+    }
+    let pieces = prov
+        .iter()
+        .map(|p| 1 + p.root.as_ref().map_or(0, id_len) + vlen(p.len));
+    vlen(prov.len() as u64) + pieces.sum::<usize>()
+}
+
+/// [`run_bytes`]' part for the segments alone.
+fn segs_bytes(segs: &[Segment], root_ix: usize) -> (usize, usize) {
+    let (mut s, mut c) = (0usize, 0usize);
+    for seg in segs {
         s += 1 + root_ix;
         match seg {
             Segment::TextInsert(x) => {
@@ -1362,12 +1484,7 @@ fn run_bytes(r: &EventRun, root_ix: usize) -> (usize, usize) {
                 if let RightOrigin::Elem(e) = &x.right {
                     s += id_len(e);
                 }
-                if !x.provenance.is_empty() {
-                    s += vlen(x.provenance.len() as u64);
-                    for p in &x.provenance {
-                        s += 1 + p.root.as_ref().map_or(0, id_len) + vlen(p.len);
-                    }
-                }
+                s += prov_bytes(&x.provenance);
                 c += vlen(x.content.len() as u64);
                 for p in &x.content {
                     c += 1 + match p {
@@ -1408,11 +1525,44 @@ struct PartFill {
     inserts: u64,
 }
 
+/// What an edit's cut leaves of `frame_bytes` for a run's own fields, its parents and the names
+/// of the roots it writes.
+const RUN_ROOM: usize = 8192;
+
+/// A merge run's bytes in an update, rounded up.
+fn merge_bytes(m: &EventRun) -> usize {
+    let (s, c) = run_bytes(m, 5);
+    s + c + 64
+}
+
 /// The text insert segments in `segs` (each placed once, at most `rope::place_seg_bound` steps).
 fn insert_segments(segs: &[Segment]) -> u64 {
     segs.iter()
         .filter(|s| matches!(s, Segment::TextInsert(_)))
         .count() as u64
+}
+
+/// The text placements' limit, as `MPCE-E997` names it (`Refusal::CausalCheckOverLimit`).
+#[cfg(feature = "unstable-multi-writer")]
+const PLACE_LIMIT: &str = "placement";
+
+/// The same limit, asked of one run alone (`Doc::run_over_place`): such a run can't be split.
+#[cfg(feature = "unstable-multi-writer")]
+const PLACE_RUN_LIMIT: &str = crate::refusal::PLACE_RUN_LIMIT;
+
+/// The charge of `runs`' text inserts: each at `place_seg_bound`, the most any replica could be
+/// charged for it.
+#[cfg(feature = "unstable-multi-writer")]
+fn place_charge<'a>(runs: impl Iterator<Item = &'a EventRun>) -> u64 {
+    runs.map(|r| insert_segments(&r.segments))
+        .fold(0u64, u64::saturating_add)
+        .saturating_mul(crate::rope::place_seg_bound())
+}
+
+/// Whether an update's text placements are judged part by part: a request of several parts.
+#[cfg(feature = "unstable-multi-writer")]
+fn placed_by_part(part_bytes: &[u64]) -> bool {
+    part_bytes.len() > 1 && !false
 }
 
 /// Whether a part of `inserts` text insert segments and `bytes` wire bytes is within its placement
@@ -1528,14 +1678,14 @@ const fn floor() -> Option<Limits> {
     }
 }
 
-/// `MPCE-E985` for limits below the floor.
+/// `MPCE-E985` for limits below the floor, or a `record_bytes` below what `frame_bytes` needs
+/// ([`Limits::check`]). The limits in force are asked, never those a store was written under.
 fn check_floor(limits: &Limits) -> R<()> {
-    match floor() {
-        Some(_) => limits
-            .check()
-            .map_err(|field| Refusal::LimitsBelowFloor { field }),
-        None => Ok(()),
+    if floor().is_none() {
+        return Ok(());
     }
+    let verdict = limits.check();
+    verdict.map_err(|field| Refusal::LimitsBelowFloor { field })
 }
 
 /// `MPCE-E987`: the part size a checkpoint is cut at
@@ -1607,11 +1757,19 @@ fn sender_place_check(body: &Body, frame: &Canonical) -> R<()> {
     })
 }
 
-/// An outbound single-frame update the decode-back refused: over `frame_bytes` is
+/// Whether `frame`, the encoding of `body`, is one every receiver's door takes whole: the counts
+/// [`cut_parts_keyed`] cuts at, over the whole (the decoder's bounds were the encoder's).
+fn one_frame(body: &Body, frame: &Canonical, key: &crate::graph::pset::PSetKey) -> bool {
+    body.runs.len() as u64 <= crate::history::PART_RUNS
+        && sender_causal_check(body, key).is_ok()
+        && sender_place_check(body, frame).is_ok()
+}
+
+/// An outbound single-frame update the decode-back refused: over a size bound (`over_a_bound`) is
 /// `MPCE-E982` (use the parts form); anything else stays the decoder's refusal.
 fn outbound(e: crate::codec::DecodeRefusal) -> Refusal {
     match e {
-        crate::codec::DecodeRefusal::FrameTooLarge => Refusal::OutboundFrameTooLarge {
+        e if over_a_bound(&e) => Refusal::OutboundFrameTooLarge {
             cause: crate::refusal::OutboundCause::FrameBytes,
         },
         e => Refusal::Decode(e),
@@ -1650,6 +1808,16 @@ type PartRange = (u64, u64, u64);
 #[cfg(feature = "unstable-multi-writer")]
 type PartRanges = Vec<Vec<PartRange>>;
 
+/// A request's parts, in order, as its check takes them (empty: one update).
+#[cfg(feature = "unstable-multi-writer")]
+#[derive(Default)]
+struct RequestParts {
+    /// Each part's runs.
+    ranges: PartRanges,
+    /// Each part's own wire length.
+    bytes: Vec<u64>,
+}
+
 /// `runs` grouped by the part of a request holding each one's first event, in the parts' order
 /// (`parts` empty or one: one group of every run). A run no part holds goes with the last.
 #[cfg(feature = "unstable-multi-writer")]
@@ -1678,7 +1846,7 @@ fn causal_groups<'a>(runs: &'a [EventRun], parts: &[Vec<PartRange>]) -> Vec<Vec<
 }
 
 /// [`cut_parts`]: `key` is the replica's (its set key, from its store secret), for the parts' P counts.
-fn cut_parts_keyed(
+pub(crate) fn cut_parts_keyed(
     names: &[String],
     runs: Vec<EventRun>,
     limits: &Limits,
@@ -1814,6 +1982,44 @@ fn cut_ranges_with(
     Ok(ranges)
 }
 
+/// Whether an edit's `merges` then `runs` are each their own wire form ([`wire_form`] changes
+/// nothing: no provenance, no restores, default meta) and come in the order `body_of` sorts them:
+/// then the body's runs are the wire runs. An edit with a group,
+/// tags or provenance, or an undo's or a revert's restores, is not.
+fn own_wire_forms(merges: &[EventRun], runs: &[EventRun]) -> bool {
+    let plain = |r: &EventRun| {
+        r.meta == RunMeta::default()
+            && r.segments.iter().all(|s| match s {
+                Segment::TextInsert(s) => s.provenance.is_empty(),
+                Segment::ListInsert(s) => s.restores.is_none(),
+                Segment::ListMove(s) => s.restores.is_none(),
+                Segment::ListSet(s) => s.restores.is_none(),
+                Segment::ListElem(s) => s.restores.is_none(),
+                Segment::Map(s) => s.restores.is_none(),
+                _ => true,
+            })
+    };
+    let key = |r: &EventRun| (r.lamport, r.agent, r.seq);
+    let all = || merges.iter().chain(runs);
+    if !(all().all(plain) && all().zip(all().skip(1)).all(|(a, b)| key(a) < key(b))) {
+        return false;
+    }
+    true
+}
+
+/// Whether `wire_form` would change segment `s` (the arms of `Segment::strip_provenance`).
+fn has_provenance(s: &Segment) -> bool {
+    match s {
+        Segment::TextInsert(x) => !x.provenance.is_empty(),
+        Segment::ListInsert(x) => x.restores.is_some(),
+        Segment::ListMove(x) => x.restores.is_some(),
+        Segment::ListSet(x) => x.restores.is_some(),
+        Segment::ListElem(x) => x.restores.is_some(),
+        Segment::Map(x) => x.restores.is_some(),
+        _ => false,
+    }
+}
+
 /// A run's segments with provenance stripped (the wire form).
 fn wire_form(mut r: EventRun) -> EventRun {
     for s in &mut r.segments {
@@ -1823,41 +2029,66 @@ fn wire_form(mut r: EventRun) -> EventRun {
     r
 }
 
-/// Content pieces with scalars `from..to` (relative to the segment) purged.
-fn erase_pieces(content: &[ContentPiece], from: u64, to: u64) -> Vec<ContentPiece> {
+/// Seq ranges sorted by start, those that overlap or touch joined: sorted and apart.
+fn merge_ranges(sorted: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(sorted.len());
+    for (s, e) in sorted {
+        match out.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => out.push((s, e)),
+        }
+    }
+    out
+}
+
+/// Content pieces with the scalars of every range of `ranges` (relative to the segment; sorted
+/// and apart, as [`merge_ranges`] gives them) purged, in one pass: what `erase_pieces` gives
+/// for each range in turn.
+fn erase_ranges(content: &[ContentPiece], ranges: &[(u64, u64)]) -> Vec<ContentPiece> {
+    // grown as `erase_pieces` grows it, so the op log's meter reads the same heap
     let mut out = Vec::new();
-    let mut at = 0u64;
+    let (mut at, mut i) = (0u64, 0usize);
     for p in content {
         let n = p.scalars();
-        let (a, b) = (from.max(at).min(at + n), to.min(at + n).max(at));
+        let end = at.saturating_add(n);
+        while ranges.get(i).is_some_and(|r| r.1 <= at) {
+            i += 1;
+        }
         match p {
-            ContentPiece::Purged(_) => push_piece(&mut out, p.clone()),
-            ContentPiece::Text(s) if a >= b => push_piece(&mut out, ContentPiece::Text(s.clone())),
-            ContentPiece::Text(s) => {
-                let ba = s
-                    .char_indices()
-                    .nth((a - at) as usize)
-                    .map_or(s.len(), |(i, _)| i);
-                let bb = s
-                    .char_indices()
-                    .nth((b - at) as usize)
-                    .map_or(s.len(), |(i, _)| i);
-                if ba > 0 {
-                    push_piece(
-                        &mut out,
-                        ContentPiece::Text(s.get(..ba).unwrap_or_default().to_owned()),
-                    );
+            ContentPiece::Text(s) if !s.is_empty() && ranges.get(i).is_some_and(|r| r.0 < end) => {
+                // a cursor over `s`: its chars before it, and their bytes
+                let (mut chars, mut byte) = (0u64, 0usize);
+                let to = |want: u64, chars: &mut u64, byte: &mut usize| {
+                    while *chars < want {
+                        let Some(c) = s.get(*byte..).and_then(|r| r.chars().next()) else {
+                            break;
+                        };
+                        *byte += c.len_utf8();
+                        *chars += 1;
+                    }
+                };
+                let mut kept = 0usize;
+                for r in ranges[i..].iter().take_while(|r| r.0 < end) {
+                    let (a, b) = (r.0.max(at) - at, r.1.min(end) - at);
+                    to(a, &mut chars, &mut byte);
+                    if byte > kept {
+                        let t = s.get(kept..byte).unwrap_or_default().to_owned();
+                        push_piece(&mut out, ContentPiece::Text(t));
+                    }
+                    to(b, &mut chars, &mut byte);
+                    kept = byte;
+                    if b > a {
+                        push_piece(&mut out, ContentPiece::Purged(b - a));
+                    }
                 }
-                push_piece(&mut out, ContentPiece::Purged(b - a));
-                if bb < s.len() {
-                    push_piece(
-                        &mut out,
-                        ContentPiece::Text(s.get(bb..).unwrap_or_default().to_owned()),
-                    );
+                if kept < s.len() {
+                    let rest = s.get(kept..).unwrap_or_default().to_owned();
+                    push_piece(&mut out, ContentPiece::Text(rest));
                 }
             }
+            _ => push_piece(&mut out, p.clone()),
         }
-        at += n;
+        at = end;
     }
     out
 }
@@ -1866,7 +2097,7 @@ fn erase_pieces(content: &[ContentPiece], from: u64, to: u64) -> Vec<ContentPiec
 // what one change touched, and its hunks
 
 /// One root's elements a change inserted and hid (the hid ones live before it).
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Touch {
     ins: Vec<(RawId, u64)>,
     del: Vec<Hidden>,
@@ -1980,7 +2211,336 @@ enum Item {
 
 /// The canonical hunks of what a change did to one root, from its touched elements in list
 /// order (see the module docs): positions come from the elements, never from a diff.
+///
+/// Any other is sorted
+/// ([`hunks_by_sort`]). The threshold is the same in every build, tests included. Test builds
+/// hold the two ways to each other on every change either way: above it the streamed result
+/// (shipped) to the sort's; at or below it the sort's (shipped) to the streamed one's whenever
+/// the streamed way gives one; and every streamed result to exact sizes.
 fn hunks_of(rt: &RootText, t: Touch) -> R<(Vec<AppliedHunk>, Vec<String>)> {
+    if t.ins.len() + t.del.len() > STREAM_FROM {
+        let streamed = hunks_streamed(rt, &t);
+        if let Some(out) = streamed? {
+            return Ok(out);
+        }
+        return hunks_by_sort(rt, t);
+    }
+    let out = hunks_by_sort(rt, t)?;
+    Ok(out)
+}
+
+/// The runs (inserted and hidden) above which [`hunks_of`] streams: a small change's pieces are
+/// few, and one sorted pass over them is cheaper than two walks.
+const STREAM_FROM: usize = 64;
+
+/// A touched piece, as [`hunks_streamed`] reads it: inserted (live), or hidden with its text.
+enum TouchedPiece<'t> {
+    Ins {
+        id: RawId,
+        len: u64,
+        new_off: u64,
+        bytes: u64,
+    },
+    Del {
+        id: RawId,
+        len: u64,
+        new_off: u64,
+        text: &'t str,
+        prov: Option<RawId>,
+    },
+}
+
+/// One side of a [`Touch`] read piece by piece in the order given, each run's pieces fetched
+/// when it is reached; `unsorted` once a piece comes before the one read last (list order).
+struct PieceStream<'t> {
+    ins: &'t [(RawId, u64)],
+    del: &'t [Hidden],
+    /// The next run (of `ins` or `del`, whichever this stream reads).
+    k: usize,
+    cur: std::vec::IntoIter<(crate::rope::PieceAt, crate::rope::OrderKey)>,
+    /// The current hidden run: its text not yet given out, its first ID and provenance.
+    text: &'t str,
+    hid: Option<(RawId, Option<RawId>)>,
+    last: Option<crate::rope::OrderKey>,
+    unsorted: bool,
+}
+
+impl<'t> PieceStream<'t> {
+    fn new(ins: &'t [(RawId, u64)], del: &'t [Hidden]) -> Self {
+        PieceStream {
+            ins,
+            del,
+            k: 0,
+            cur: Vec::new().into_iter(),
+            text: "",
+            hid: None,
+            last: None,
+            unsorted: false,
+        }
+    }
+
+    /// The next piece, `None` at the end or once out of order (`unsorted` then says so).
+    fn next<'a>(
+        &mut self,
+        rt: &'a RootText,
+        w: &mut crate::rope::PieceWalk<'a>,
+    ) -> R<Option<(crate::rope::OrderKey, TouchedPiece<'t>)>> {
+        loop {
+            if self.unsorted {
+                return Ok(None);
+            }
+            let Some(((cur, k, live, start, bytes), key)) = self.cur.next() else {
+                // the next run's pieces
+                if let Some(&(id, len)) = self.ins.get(self.k) {
+                    self.cur = rt.pieces_keyed_in(w, id, len)?.into_iter();
+                } else if let Some(h) = self.del.get(self.k) {
+                    self.cur = rt.pieces_keyed_in(w, h.id, h.len)?.into_iter();
+                    self.text = &h.text;
+                    self.hid = Some((h.id, h.prov));
+                } else {
+                    return Ok(None);
+                }
+                self.k += 1;
+                continue;
+            };
+            let piece = match self.hid {
+                None if !live => continue,
+                None => TouchedPiece::Ins {
+                    id: cur,
+                    len: k,
+                    new_off: start,
+                    bytes,
+                },
+                Some(_) if live => return Err(bug("a hidden element is live")),
+                Some((first, prov)) => {
+                    let b = self
+                        .text
+                        .char_indices()
+                        .nth(k as usize)
+                        .map_or(self.text.len(), |(i, _)| i);
+                    let (this, rest) = self.text.split_at(b);
+                    self.text = rest;
+                    TouchedPiece::Del {
+                        id: cur,
+                        len: k,
+                        new_off: start,
+                        text: this,
+                        prov: prov.map(|p| add(p, cur.seq - first.seq)),
+                    }
+                }
+            };
+            if self.last.is_some_and(|l| key <= l) {
+                self.unsorted = true;
+                return Ok(None);
+            }
+            self.last = Some(key);
+            return Ok(Some((key, piece)));
+        }
+    }
+}
+
+/// Both sides of `t` merged in list order (on equal keys the inserted first, as a stable sort of
+/// the inserted then the hidden gives), each piece handed to `f`; `false` if either side is out of
+/// order (nothing is promised about the pieces handed so far).
+fn merge_pieces<'a, 't>(
+    rt: &'a RootText,
+    w: &mut crate::rope::PieceWalk<'a>,
+    t: &'t Touch,
+    mut f: impl FnMut(TouchedPiece<'t>) -> R<()>,
+) -> R<bool> {
+    let mut ins = PieceStream::new(&t.ins, &[]);
+    let mut del = PieceStream::new(&[], &t.del);
+    let mut a = ins.next(rt, w)?;
+    let mut b = del.next(rt, w)?;
+    loop {
+        let take_a = match (&a, &b) {
+            (Some((ka, _)), Some((kb, _))) => ka <= kb,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        if take_a {
+            let Some((_, p)) = a else { break };
+            f(p)?;
+            a = ins.next(rt, w)?;
+        } else {
+            let Some((_, p)) = b else { break };
+            f(p)?;
+            b = del.next(rt, w)?;
+        }
+    }
+    Ok(!ins.unsorted && !del.unsorted)
+}
+
+/// One hunk's sizes: where it starts in the new text, inserted bytes and runs, deleted bytes,
+/// units and runs.
+#[derive(Default)]
+struct HunkSize {
+    new_off: u64,
+    ins_bytes: u64,
+    ins_runs: usize,
+    del_bytes: u64,
+    del_units: u64,
+    del_runs: usize,
+}
+
+/// [`hunks_of`] for a change whose two sides each come in list order: one walk over the pieces
+/// sizes every hunk; then each is built at its size without walking the hidden pieces again
+/// (a side in list order is its runs in order, so a hunk's hidden pieces are the next units of
+/// `t.del`, and its inserted text the new text from its offset); only the inserted pieces are
+/// walked again, for their runs. `None` if a side is out of order. The pieces are never held.
+fn hunks_streamed(rt: &RootText, t: &Touch) -> R<Option<(Vec<AppliedHunk>, Vec<String>)>> {
+    let mut walk = crate::rope::PieceWalk::default();
+    // the walk: the hunks' sizes, the runs counted as `push_elem_run` joins them
+    let mut sizes: Vec<HunkSize> = Vec::new();
+    let mut new_end: Option<u64> = None;
+    let (mut li, mut ld): (Option<ElemRun>, Option<ElemRun>) = (None, None);
+    let count = |last: &mut Option<ElemRun>,
+                 n: &mut usize,
+                 id: EventId,
+                 len: u64,
+                 prov: Option<EventId>| {
+        match last {
+            Some(l) if elem_run_goes_on(l, id, prov) => l.run.len += len,
+            _ => {
+                *n += 1;
+                *last = Some(ElemRun {
+                    run: IdRun { start: id, len },
+                    restores_root: prov,
+                });
+            }
+        }
+    };
+    let sorted = phase!(
+        AoIns,
+        merge_pieces(rt, &mut walk, t, |p| {
+            let at = match &p {
+                TouchedPiece::Ins { new_off, .. } | TouchedPiece::Del { new_off, .. } => *new_off,
+            };
+            if new_end != Some(at) {
+                sizes.push(HunkSize {
+                    new_off: at,
+                    ..HunkSize::default()
+                });
+                new_end = Some(at);
+                (li, ld) = (None, None);
+            }
+            let s = sizes.last_mut().ok_or(bug("hunk"))?;
+            match p {
+                TouchedPiece::Ins { id, len, bytes, .. } => {
+                    s.ins_bytes += bytes;
+                    count(
+                        &mut li,
+                        &mut s.ins_runs,
+                        eid(id)?,
+                        len,
+                        prov_id(rt.prov_of(id))?,
+                    );
+                    new_end = Some(at + bytes);
+                }
+                TouchedPiece::Del {
+                    id,
+                    len,
+                    text,
+                    prov,
+                    ..
+                } => {
+                    s.del_bytes += text.len() as u64;
+                    s.del_units += len;
+                    count(&mut ld, &mut s.del_runs, eid(id)?, len, prov_id(prov)?);
+                }
+            }
+            Ok(())
+        })
+    )?;
+    if !sorted {
+        return Ok(None);
+    }
+    // then each hunk built at its size, in the same order, from what the walk counted: its hidden
+    // pieces are the next `del_units` units of `t.del`'s runs (the hidden side came in list order,
+    // so in its runs' order, each run whole and its text given out in turn), its inserted text
+    // the new text from its offset (an inserted piece only ever extends the hunk's new end)
+    span!(AoBuild);
+    let bytes = |n: u64| usize::try_from(n).map_err(|_| bug("hunk bytes"));
+    let mut out: Vec<AppliedHunk> = Vec::with_capacity(sizes.len());
+    let mut deleted: Vec<String> = Vec::with_capacity(sizes.len());
+    let (mut ins_acc, mut del_acc) = (0u64, 0u64);
+    // the hidden runs as read so far: the run, its units and text bytes given out
+    let (mut k, mut ku, mut kb) = (0usize, 0u64, 0usize);
+    for s in &sizes {
+        let old_off = (s.new_off + del_acc)
+            .checked_sub(ins_acc)
+            .ok_or(bug("hunk offsets"))?;
+        // `slice` is exactly its bytes long
+        let insert = if s.ins_bytes > 0 {
+            rt.slice(s.new_off, s.new_off + s.ins_bytes)?
+        } else {
+            String::new()
+        };
+        let mut dt = String::with_capacity(bytes(s.del_bytes)?);
+        let mut runs = Vec::with_capacity(s.del_runs);
+        let mut left = s.del_units;
+        while left > 0 {
+            let h = t.del.get(k).ok_or(bug("hidden runs"))?;
+            let take = h.len.saturating_sub(ku).min(left);
+            let rest = h.text.get(kb..).ok_or(bug("hidden text"))?;
+            let b = rest
+                .char_indices()
+                .nth(take as usize)
+                .map_or(rest.len(), |(i, _)| i);
+            dt.push_str(rest.split_at(b).0);
+            let prov = h.prov.map(|p| add(p, ku));
+            push_elem_run(&mut runs, eid(add(h.id, ku))?, take, prov_id(prov)?);
+            (ku, kb, left) = (ku + take, kb + b, left - take);
+            if ku >= h.len {
+                (k, ku, kb) = (k + 1, 0, 0);
+            }
+        }
+        ins_acc += s.ins_bytes;
+        del_acc += dt.len() as u64;
+        out.push(AppliedHunk {
+            hunk: Hunk {
+                start: old_off as usize,
+                end: old_off as usize + dt.len(),
+                insert,
+            },
+            inserted: Vec::with_capacity(s.ins_runs),
+            deleted: runs,
+        });
+        deleted.push(dt);
+    }
+    // the inserted pieces walked again for their runs, each to the hunk whose new text holds it
+    if sizes.iter().any(|s| s.ins_runs > 0) {
+        let mut ins = PieceStream::new(&t.ins, &[]);
+        let mut at = 0usize;
+        while let Some((_, p)) = ins.next(rt, &mut walk)? {
+            let (id, len, new_off) = match p {
+                TouchedPiece::Ins {
+                    id, len, new_off, ..
+                } => (id, len, new_off),
+                TouchedPiece::Del { .. } => return Err(bug("an inserted piece")),
+            };
+            while sizes
+                .get(at)
+                .is_some_and(|s| new_off >= s.new_off + s.ins_bytes)
+            {
+                at += 1;
+            }
+            let s = sizes.get(at).ok_or(bug("an inserted piece's hunk"))?;
+            let h = out.get_mut(at).ok_or(bug("an inserted piece's hunk"))?;
+            if new_off < s.new_off {
+                return Err(bug("an inserted piece between hunks"));
+            }
+            push_elem_run(&mut h.inserted, eid(id)?, len, prov_id(rt.prov_of(id))?);
+        }
+        if ins.unsorted {
+            return Err(bug("inserted pieces out of order"));
+        }
+    }
+    Ok(Some((out, deleted)))
+}
+
+fn hunks_by_sort(rt: &RootText, t: Touch) -> R<(Vec<AppliedHunk>, Vec<String>)> {
     let mut items: Vec<((u64, usize, u64), Item)> = Vec::new();
     let mut walk = crate::rope::PieceWalk::default();
     let ins_phase = phase_guard!(AoIns);
@@ -2049,7 +2609,7 @@ fn hunks_of(rt: &RootText, t: Touch) -> R<(Vec<AppliedHunk>, Vec<String>)> {
         }
     }
     let mut sizes = sizes.into_iter();
-    let mut out: Vec<AppliedHunk> = Vec::new();
+    let mut out: Vec<AppliedHunk> = Vec::with_capacity(sizes.len());
     let mut deleted: Vec<String> = Vec::new();
     let (mut ins_acc, mut del_acc) = (0u64, 0u64);
     let mut new_end: Option<u64> = None; // the current hunk's end, in the text after
@@ -2325,6 +2885,7 @@ impl Doc {
         in_s: &dyn Fn(RawId) -> bool,
         plan: Option<&causal_plan::Plans>,
     ) -> R<FastPathHits> {
+        bench_count!(CheckText, runs.len());
         let hook = self
             .config
             .hook
@@ -2641,6 +3202,8 @@ impl Doc {
     /// update doesn't name) takes the walk, capped at the door (`MPCE-E960` past its cap) and exact
     /// at a load, which asks only about the document's own records. A target the view
     /// can't name is not in the past (`MPCE-E199`), never a cost.
+    /// The check's questions about one external set share one walk
+    /// ([`View::reaches_by_set`](crate::graph::causal::View::reaches_by_set)).
     ///
     /// **An unreadable lamport** (`t` compacted below its prefix's kept changes): `t` is in S, and
     /// it is decided in the past ONLY when the
@@ -2785,8 +3348,10 @@ impl Doc {
         }
         if query == RefQuery::RuleC {
             count!(CountRulecWalk, 1);
-            let r = Self::walk_to(view, Some(head), parents, t, lt, u64::MAX);
+            let of = (run.agent.get(), run.seq.get());
+            let r = view.reaches_by_set(of, parents, t, Some(head), in_s);
             let pops = view.take_pops();
+            count!(CountRefWalkPops, pops);
             count!(CountRulecWalkPops, pops);
             bench_count!(RulecPWalk, pops);
             self.refusals.add_walk_pops(pops);
@@ -2795,10 +3360,16 @@ impl Doc {
             });
         }
         // the door's walk is capped. A load of the document's own records walks as far as it must:
-        // it asks again what the door answered with no walk when the op was made at the head
-        let cap = if door { CAUSAL_WALK_CAP } else { u64::MAX };
-        let r = Self::walk_to(view, Some(head), parents, t, lt, cap);
-        self.refusals.add_walk_pops(view.take_pops());
+        // it asks again what the door answered with no walk when the op was made at the head. Its
+        // questions about one run share one walk
+        let of = (run.agent.get(), run.seq.get());
+        let r = if door {
+            Self::walk_to(view, Some(head), parents, t, lt, CAUSAL_WALK_CAP)
+        } else {
+            view.reaches_once(of, parents, t, Some(head), in_s)
+        };
+        let pops = view.take_pops();
+        self.refusals.add_walk_pops(pops);
         // the agent-line jump changes the walk's length, never its answer (test builds: every
         // walk, against the walk without it where that one
         // answers within its smaller cap)
@@ -2838,6 +3409,154 @@ impl Doc {
         Refusal::Invariant {
             name: causal_plan::CAUSAL_BOUND_FAULT,
         }
+    }
+
+    /// The placement cap of an update of `wire_bytes`; 0: none (a test-only bug).
+    #[cfg(feature = "unstable-multi-writer")]
+    fn place_cap(&self, wire_bytes: u64) -> u64 {
+        // (test-only check removed)
+        if planted!(self, NoPlaceWalkCap) {
+            0
+        } else {
+            place_walk_cap(wire_bytes)
+        }
+    }
+
+    /// Whether the placement walk is charged as it runs, not up front: test-only variants that read
+    /// the replica's own representation.
+    #[cfg(feature = "unstable-multi-writer")]
+    fn place_charged_as_walked(&self) -> bool {
+        false || self.texts.roots.iter().any(|r| r.per_step())
+    }
+
+    /// `run` alone in an update, against the text placements' limit: its charge and the cap, where
+    /// the charge is over it (equal is within). The one measure of a run: `split_for_placement` cuts
+    /// by it and the check judges by it, so a run the encoder makes is never over it.
+    ///
+    /// The bytes are the run's PURGED encoding: every text insert's content one
+    /// `ContentPiece::Purged` of its length, the fewest bytes any later purge can leave it (a purge
+    /// erases text insert content only, structure and meta untouched: store/purge.rs `erase_body`;
+    /// one Purged piece encodes in no more bytes than any mix of Text and Purged pieces).
+    ///
+    /// A run whose inserts fit at zero bytes is not encoded. `limits`: the writer's own, under which
+    /// the encoding must read back (`MPCE-E980`); none: the bytes alone (the same ones).
+    #[cfg(feature = "unstable-multi-writer")]
+    fn run_over_place(
+        &self,
+        names: &[String],
+        run: &EventRun,
+        limits: Option<&Limits>,
+    ) -> R<Option<(u64, u64)>> {
+        let inserts = insert_segments(&run.segments);
+        if place_fits(inserts, 0) {
+            return Ok(None);
+        }
+        let mut least = wire_form(run.clone());
+        if !false {
+            for seg in &mut least.segments {
+                let len = seg.len();
+                if let Segment::TextInsert(x) = seg {
+                    x.content = vec![ContentPiece::Purged(len)];
+                }
+            }
+        }
+        let body = body_of(names, vec![least])?;
+        let bytes = match limits {
+            Some(l) => encode::update(&body, l)
+                .map_err(|e| self.too_large(e))?
+                .as_bytes()
+                .len(),
+            None => encode::update_unchecked(&body).len(),
+        };
+        Ok(self.place_measure(inserts, bytes))
+    }
+
+    /// THE measure of a run against the text placements' limit, from its purged encoding's
+    /// length `encoded`: `None` where its `inserts` fit (equal is within), else its charge and
+    /// the cap. Every measure of a run goes through here: `Doc::run_over_place` (the check, and
+    /// the old split, the oracle) and [`Doc::fits_in_place`] / [`Doc::fits_cloned`] (the split
+    /// the writer ships), so a plant on the measure reaches each of them.
+    fn place_measure(&self, inserts: u64, encoded: usize) -> Option<(u64, u64)> {
+        let bytes =
+            (encoded as u64).saturating_sub(u64::from(planted!(self, RunMeasuredOneByteShort)));
+        (!place_fits(inserts, bytes)).then(|| {
+            (
+                inserts.saturating_mul(crate::rope::place_seg_bound()),
+                place_walk_cap(bytes),
+            )
+        })
+    }
+
+    /// Each of `runs` (its roots in `names`) alone within the text placements' limit
+    /// ([`Doc::run_over_place`]), or `MPCE-E997` with limit [`PLACE_RUN_LIMIT`] at the first that
+    /// isn't: the parts an update is split into hold whole runs, so no split helps it.
+    #[cfg(feature = "unstable-multi-writer")]
+    fn place_run_limit<'a>(
+        &self,
+        names: &[String],
+        runs: impl Iterator<Item = &'a EventRun>,
+    ) -> R<()> {
+        if planted!(self, NoPlaceWalkCap) || self.place_charged_as_walked() || false {
+            return Ok(());
+        }
+        for r in runs {
+            if let Some((value, max)) = self.run_over_place(names, r, None)? {
+                return Err(Refusal::CausalCheckOverLimit {
+                    limit: PLACE_RUN_LIMIT,
+                    value,
+                    max,
+                    spent: crate::refusal::WorkSpent::ZERO,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// The text placements' limit (`MPCE-E997`, [`PLACE_LIMIT`]): the text inserts of `runs` at
+    /// `place_seg_bound` each, the most any receiver could charge them, against the placement cap
+    /// of the update's `wire_bytes`. A function of the update alone, so the same on every replica.
+    /// The check asks it of the whole frame, before its first walk; `apply` asks it of the new runs.
+    /// The encoder cuts by the same count (`place_fits`), so no frame it makes is refused.
+    ///
+    /// A request of several parts (`check_update_parts`: `parts`, each `part_bytes` long) is judged
+    /// PART BY PART, as its parts are judged delivered one at a time: each part's charge against the
+    /// cap of that part's own bytes, refused at the first part over. Never on the merged frame: the
+    /// cap's floor would count once for every part, so the encoder's own parts (each within
+    /// `place_fits`) would be refused together. Not the parts' caps summed either: a dense part
+    /// could draw on a sparse one's, which no delivery one at a time allows.
+    #[cfg(feature = "unstable-multi-writer")]
+    fn place_limit(
+        &self,
+        runs: &[EventRun],
+        parts: &[Vec<PartRange>],
+        part_bytes: &[u64],
+        wire_bytes: u64,
+    ) -> R<()> {
+        // a test-only plant (never shipped) skips this cap check, so a frame over its
+        // frame-only bound is admitted (place_wide_release's refused-alike row must go red at
+        // its refused assert alone)
+        let cap = self.place_cap(wire_bytes);
+        if cap == 0 || self.place_charged_as_walked() || false {
+            return Ok(());
+        }
+        let over = if placed_by_part(part_bytes) {
+            causal_groups(runs, parts)
+                .iter()
+                .zip(part_bytes)
+                .map(|(g, &b)| (place_charge(g.iter().copied()), part_walk_cap(b)))
+                .find(|(value, max)| value > max)
+        } else {
+            Some((place_charge(runs.iter()), cap)).filter(|(value, max)| value > max)
+        };
+        let Some((value, max)) = over else {
+            return Ok(());
+        };
+        Err(Refusal::CausalCheckOverLimit {
+            limit: PLACE_LIMIT,
+            value,
+            max,
+            spent: crate::refusal::WorkSpent::ZERO,
+        })
     }
 
     /// The causal-past check's plans for an update carrying `runs` (every run of it, held here or
@@ -3127,6 +3846,9 @@ impl Doc {
     /// Erase the content of `targets` of root `root` in the op log.
     fn erase_ops(&mut self, root: usize, targets: &[IdRun]) -> R<()> {
         let root32 = u32::try_from(root).map_err(|_| bug("root index"))?;
+        // every op run a target reaches, with the targets' seq ranges in it: each run is rewritten
+        // once, for all of them (a target per piece of one long run would copy it per piece)
+        let mut hits: BTreeMap<RawId, Vec<(u64, u64)>> = BTreeMap::new();
         for tg in targets {
             let (a, s) = (tg.start.agent.get(), tg.start.seq.get());
             let end = s.saturating_add(tg.len);
@@ -3134,28 +3856,43 @@ impl Doc {
                 Some((k, _)) if k.agent == a => k,
                 _ => RawId::new(a, s),
             };
-            let keys: Vec<RawId> = self
+            for (k, _) in self
                 .ops
                 .range_from(&from)
                 .take_while(|(k, _)| k.agent == a && k.seq < end)
-                .map(|(k, _)| *k)
-                .collect();
-            for k in keys {
-                self.ops.update(&k, |run| {
-                    let run = Arc::make_mut(run);
-                    let mut seq = run.seq.get();
-                    for seg in &mut run.segments {
-                        let n = seg.len();
-                        if let Segment::TextInsert(x) = seg {
-                            if x.root == root32 && seq < end && s < seq + n {
-                                let (lo, hi) = (s.max(seq) - seq, end.min(seq + n) - seq);
-                                x.content = erase_pieces(&x.content, lo, hi);
+            {
+                hits.entry(*k).or_default().push((s, end));
+            }
+        }
+        for (k, mut ranges) in hits {
+            ranges.sort_unstable();
+            let ranges = merge_ranges(ranges);
+            self.ops.update(&k, |run| {
+                let run = Arc::make_mut(run);
+                let mut seq = run.seq.get();
+                // the ranges are sorted and apart, the segments in seq order: one pass
+                let mut i = 0;
+                for seg in &mut run.segments {
+                    let n = seg.len();
+                    let seg_end = seq.saturating_add(n);
+                    while ranges.get(i).is_some_and(|r| r.1 <= seq) {
+                        i += 1;
+                    }
+                    if let Segment::TextInsert(x) = seg {
+                        if x.root == root32 {
+                            let local: Vec<(u64, u64)> = ranges[i..]
+                                .iter()
+                                .take_while(|r| r.0 < seg_end)
+                                .map(|r| (r.0.max(seq) - seq, r.1.min(seg_end) - seq))
+                                .collect();
+                            if !local.is_empty() {
+                                x.content = erase_ranges(&x.content, &local);
                             }
                         }
-                        seq = seq.saturating_add(n);
                     }
-                });
-            }
+                    seq = seg_end;
+                }
+            });
         }
         Ok(())
     }
@@ -3611,6 +4348,7 @@ impl Doc {
         &mut self,
         src: &'a dyn RecordSource,
         verified: Option<store::Verified<'a>>,
+        cancel: Option<&crate::history::CutCancel>,
     ) -> Result<(), LoadFailure> {
         bench_tag!("Doc::replay");
         let fail = |j: RecordIndex| LoadFailure {
@@ -3631,12 +4369,15 @@ impl Doc {
                 // bytes and the proof (no second read, no second MAC)
                 frees_since(0, 0);
                 let t_read = frees_now();
-                let read = lp!(
-                    RpCkptRead,
-                    match verified {
-                        Some(v) => self.store.read_checkpoint_kept(v),
-                        None => Err(unverified()),
-                    }
+                let read = swph_acc!(
+                    "ld.ckpt_read",
+                    lp!(
+                        RpCkptRead,
+                        match verified {
+                            Some(v) => self.store.read_checkpoint_kept(v),
+                            None => Err(unverified()),
+                        }
+                    )
                 );
                 let (kept, own) = read.map_err(|refusal| LoadFailure {
                     refusal,
@@ -3647,30 +4388,45 @@ impl Doc {
                 match kept {
                     store::KeptCheckpoint::Full(c) => {
                         let c = without_changes(c);
-                        let texts = lp!(RpText, self.texts_from_checkpoint(&c, own.as_ref()))
-                            .map_err(|r| {
-                                if r == Refusal::StoreSecretMissing {
-                                    LoadFailure {
-                                        refusal: r,
-                                        record: Some(j),
-                                        valid_prefix: 1,
-                                    }
-                                } else {
-                                    fail(j)
+                        let texts = swph_acc!(
+                            "ld.text",
+                            lp!(
+                                RpText,
+                                self.texts_from_checkpoint_s(&c, own.as_ref(), cancel)
+                            )
+                        )
+                        .map_err(|r| {
+                            // the Swap's cancel (MPCE-E1082): the cancel, not a load fault
+                            if r == Refusal::CutCancelled {
+                                LoadFailure {
+                                    refusal: r,
+                                    record: Some(j),
+                                    valid_prefix: 0,
                                 }
-                            })?;
+                            } else if r == Refusal::StoreSecretMissing {
+                                LoadFailure {
+                                    refusal: r,
+                                    record: Some(j),
+                                    valid_prefix: 1,
+                                }
+                            } else {
+                                fail(j)
+                            }
+                        })?;
                         self.texts = texts;
                         lp!(RpCkptDrop, drop(c));
                     }
                     store::KeptCheckpoint::Head(head, entry) => {
-                        let texts = lp!(RpText, self.texts_from_stream(&head, &entry, own.as_ref(), src.len())).map_err(|f| match f {
+                        let texts = swph_acc!("ld.text", lp!(RpText, self.texts_from_stream(&head, &entry, own.as_ref(), src.len(), cancel))).map_err(|f| match f {
+                            // the Swap's cancel, seen in the stream (MPCE-E1082): the cancel, not a load fault
+                            StreamFail::Check(Refusal::CutCancelled) => LoadFailure { refusal: Refusal::CutCancelled, record: Some(j), valid_prefix: 0 },
                             StreamFail::Check(Refusal::StoreSecretMissing) => LoadFailure { refusal: Refusal::StoreSecretMissing, record: Some(j), valid_prefix: 1 },
                             StreamFail::Check(_) => fail(j),
                             // the record's decode refusal, as the store's pass would have given it: never
                             // after a passing validation (only a test-only validation-off reaches it)
                             StreamFail::Decode(e) => {
                                 debug_assert!(store::validation_off(), "the streaming build's cursor refused record 1, which validation passed: {e:?}");
-                                LoadFailure { refusal: store::door_refusal(&e, 1, src.len() == 2, &entry), record: Some(j), valid_prefix: 1 }
+                                LoadFailure { refusal: store::door_refusal(&e, 1, src.len() == 2, &entry, &self.config.limits), record: Some(j), valid_prefix: 1 }
                             }
                         })?;
                         self.texts = texts;
@@ -3748,18 +4504,28 @@ impl Doc {
                     self.structs_from_checkpoint(rec.body, epoch, parts)
                 )
                 .map_err(|_| fail(j))?;
-                let texts =
-                    lp!(RpText, self.texts_from_checkpoint(&text, own.as_ref())).map_err(|r| {
-                        if r == Refusal::StoreSecretMissing {
-                            LoadFailure {
-                                refusal: r,
-                                record: Some(j),
-                                valid_prefix: 1,
-                            }
-                        } else {
-                            fail(j)
+                let texts = lp!(
+                    RpText,
+                    self.texts_from_checkpoint_s(&text, own.as_ref(), cancel)
+                )
+                .map_err(|r| {
+                    // the Swap's cancel (MPCE-E1082): the cancel, not a load fault
+                    if r == Refusal::CutCancelled {
+                        LoadFailure {
+                            refusal: r,
+                            record: Some(j),
+                            valid_prefix: 0,
                         }
-                    })?;
+                    } else if r == Refusal::StoreSecretMissing {
+                        LoadFailure {
+                            refusal: r,
+                            record: Some(j),
+                            valid_prefix: 1,
+                        }
+                    } else {
+                        fail(j)
+                    }
+                })?;
                 self.texts = texts;
                 self.structs = structs;
             }
@@ -3883,11 +4649,20 @@ impl Doc {
         ids: &[RawId],
         records: &dyn RecordSource,
     ) -> Result<Vec<(u64, u64, u64)>, Refusal> {
+        self.advance_stable_from(ids, records, None)
+    }
+
+    fn advance_stable_from(
+        &mut self,
+        ids: &[RawId],
+        records: &dyn RecordSource,
+        stash: Option<&mut crate::history::ReplayedDigests>,
+    ) -> R<crate::graph::stable::Moved> {
         bench_tag!("Doc::advance_stable");
         let compaction = self.config.compaction
             && (!self.config.single_replica || false)
             && !planted!(self, NoCompaction);
-        self.advance_stable_with(ids, records, compaction, true)
+        self.advance_stable_with(ids, records, stash, compaction, true, None)
     }
 
     /// [`Doc::advance_stable`]'s body, with the compaction switch given (`compaction`) and the
@@ -3897,14 +4672,19 @@ impl Doc {
         &mut self,
         ids: &[RawId],
         records: &dyn RecordSource,
+        mut stash: Option<&mut crate::history::ReplayedDigests>,
         compaction: bool,
         trim_index: bool,
+        cancel: Option<&crate::history::CutCancel>,
     ) -> R<crate::graph::stable::Moved> {
         // test-only bug: the switch written before anything can refuse, so a refused step moves it
         if false {
             self.store.graph.compaction = compaction;
         }
-        let plan = phase!(SsGraph, self.store.graph.plan_stable(ids, compaction)?);
+        let plan = swph_acc!(
+            "s.plan_stable",
+            phase!(SsGraph, self.store.graph.plan_stable(ids, compaction)?)
+        );
         #[cfg(debug_assertions)]
         let marks_before = self.store.graph.stable_marks();
         // unstable-verify-shortcuts in a release build: the same check, added beside it
@@ -3915,9 +4695,12 @@ impl Doc {
         let collapses = cs.is_some();
         // compaction chains the digests of the changes it drops: exactly those are settled, and a
         // step that doesn't compact reads nothing; then `plan_settled` refuses one still owed.
-        let settle = |d: &mut Doc, plan: &crate::graph::stable::StablePlan| -> R<()> {
+        let mut settle = |d: &mut Doc, plan: &crate::graph::stable::StablePlan| -> R<()> {
             if !planted!(d, SkipSettleBeforeCompact) && !plan.owed.is_empty() {
-                phase!(SsSettle, d.store.settle_named(records, &plan.owed)?);
+                match stash.as_deref_mut() {
+                    Some(st) => phase!(SsSettle, d.store.settle_stashed(st, &plan.owed)?),
+                    None => phase!(SsSettle, d.store.settle_named(records, &plan.owed)?),
+                }
             }
             d.store.graph.plan_settled(plan)
         };
@@ -3932,11 +4715,16 @@ impl Doc {
         }
         let staged = cs.as_ref().map(|_| self.stage());
         if let Some(cs) = &cs {
-            let collapsed = self
-                .texts
-                .roots
-                .iter_mut()
-                .try_for_each(|rt| phase!(SsCollapse, rt.collapse(cs)).map(|_| ()));
+            // the Swap's cancel (its pre-encode copy only), polled every CANCEL_POLL_STRIDE runs
+            // of the collapse, one count across the roots (MPCE-E1082: put back as any refusal)
+            let mut ticks = 0u64;
+            let collapsed = self.texts.roots.iter_mut().try_for_each(|rt| {
+                swph_acc!(
+                    "s.collapse",
+                    phase!(SsCollapse, rt.collapse(cs, cancel, &mut ticks))
+                )
+                .map(|_| ())
+            });
             if let Err(r) = collapsed {
                 if let Some(st) = staged {
                     self.restore(st);
@@ -3945,13 +4733,25 @@ impl Doc {
             }
         }
         if let Some(p) = plan {
-            if let Err(r) = settle(self, &p) {
+            if let Err(r) = swph_acc!("s.settle", settle(self, &p)) {
                 if let Some(st) = staged {
                     self.restore(st);
                 }
                 return Err(r);
             }
-            moved = phase!(SsGraph, self.store.graph.commit_stable(p));
+            moved = match cancel {
+                // the Swap's throw-away pre-encode copy only: polled; a
+                // cancel leaves the copy's graph part moved and the caller drops the copy
+                Some(_) => swph_acc!(
+                    "s.commit_stable",
+                    phase!(SsGraph, self.store.graph.commit_stable_polled(p, cancel))
+                )?,
+                // every live step: the unpolled form, which never refuses
+                None => swph_acc!(
+                    "s.commit_stable",
+                    phase!(SsGraph, self.store.graph.commit_stable(p))
+                ),
+            };
         }
         if collapses && trim_index {
             let g = &self.store.graph;
@@ -4188,6 +4988,10 @@ impl Doc {
     ) -> R<Doc> {
         let (names, kinds) = names;
         let roots = names.iter().map(|_| RootText::default()).collect();
+        // single-replica mode keeps no op log: undo and history replay
+        // from the records, and the store-free `encode_state` answers `MPCE-E263` from birth, as
+        // after a load or a cut (`encode_state_from` is the call)
+        let resident = !config.single_replica;
         let doc = Doc {
             schema,
             config,
@@ -4199,7 +5003,7 @@ impl Doc {
             },
             store,
             ops: OpLog::default(),
-            resident: true,
+            resident,
             live: Arc::new(()),
             list_walk: crate::lists::PlaceWalk::default(),
             refusals: crate::graph::CompactedRefusals::default(),
@@ -4356,13 +5160,6 @@ impl Checked for CheckedUpdate {
 
 #[cfg(feature = "unstable-multi-writer")]
 impl CheckedUpdate {
-    /// The token of a request of `parts`, each part's own wire length kept for the per-part
-    /// placement judgement ([`CheckedUpdate::part_bytes`]).
-    fn with_part_bytes(mut self, parts: &[Untrusted<'_>]) -> CheckedUpdate {
-        self.part_bytes = parts.iter().map(|p| p.0.len() as u64).collect();
-        self
-    }
-
     /// The peer-misbehaviour signals this check raised ([`crate::signal`]):
     /// what this replica could tell about the sender beyond the verdict, for the host's own policy on
     /// the connection the update came from. Not a verdict, never state: `apply` hands them on in
@@ -4433,11 +5230,21 @@ impl Doc {
                 runs.push(r);
             }
         }
+        let parts_in = RequestParts {
+            ranges,
+            bytes: parts.iter().map(|p| p.0.len() as u64).collect(),
+        };
         let merged = body_of(&names, runs)?;
         let lim = self.request_limits();
         let bytes = encode::update(&merged, &lim).map_err(Refusal::Decode)?;
-        self.check_decoded(merged, bytes.len() as u64, admission, &lim, records, ranges)
-            .map(|t| t.with_part_bytes(parts))
+        self.check_decoded(
+            merged,
+            bytes.len() as u64,
+            admission,
+            &lim,
+            records,
+            parts_in,
+        )
     }
 
     /// [`Doc::record_body`] taking the update's body (its new runs moved into the record, not
@@ -4578,7 +5385,7 @@ impl Doc {
         admission: Admission,
         limits: &Limits,
         records: &dyn RecordSource,
-        parts: PartRanges,
+        parts: RequestParts,
     ) -> Result<CheckedUpdate, Refusal> {
         self.refusals.spend_reset();
         self.check_decoded_inner(body, wire_bytes, admission, limits, records, parts)
@@ -4742,6 +5549,7 @@ impl Doc {
                 merges: Vec::new(),
                 peer_signals: token.peer_signals,
                 split_parts: Vec::new(),
+                solo: self.config.single_replica,
             });
         }
         // the new runs in the body's canonical order (by lamport: a causal order), the order
@@ -4786,7 +5594,8 @@ impl Doc {
         let (update, rec_bytes) = phase!(
             ApEncodeUpdate,
             self.store
-                .encode_change(&body, rat, repoch, &tlimits, as_decoded)?
+                .encode_change(&body, rat, repoch, &tlimits, as_decoded)
+                .map_err(|e| self.record_too_large(e))?
         );
         // the relay
         // is the NEW runs re-encoded (a run already held, or trimmed below S, is not in it), so its
@@ -4800,16 +5609,26 @@ impl Doc {
             .iter()
             .map(|r| insert_segments(&r.segments))
             .fold(0u64, u64::saturating_add);
-        let split_parts = if false || place_fits(relay_inserts, update.as_bytes().len() as u64) {
-            Vec::new()
-        } else {
-            cut_parts_keyed(
-                &body.roots,
-                body.runs.clone(),
-                &self.config.limits,
-                &self.store.graph.pset_key,
-            )?
-        };
+        // A request of several parts may also hold more than one update does (`tlimits`): over this
+        // document's own limits its relay is cut as well, or no peer would take it.
+        let own = &self.config.limits;
+        let segments = body.runs.iter().map(|r| r.segments.len()).sum::<usize>();
+        let authors = || body.runs.iter().map(|r| r.agent).collect::<BTreeSet<_>>();
+        let over = segments.max(body.roots.len()) as u64 > u64::from(own.events_per_update)
+            || update.as_bytes().len() > own.frame_bytes
+            || (body.runs.len() as u64 > u64::from(own.agents_per_relay)
+                && authors().len() as u64 > u64::from(own.agents_per_relay));
+        let split_parts =
+            if false || (!over && place_fits(relay_inserts, update.as_bytes().len() as u64)) {
+                Vec::new()
+            } else {
+                cut_parts_keyed(
+                    &body.roots,
+                    body.runs.clone(),
+                    &self.config.limits,
+                    &self.store.graph.pset_key,
+                )?
+            };
         if !false {
             let len = rec_bytes.as_bytes().len() as u64;
             debug_assert!(
@@ -4821,65 +5640,26 @@ impl Doc {
             );
             self.append_walk_test(&token.plan, &token.update, len, token.trimmed)?;
         }
-        let cap = if planted!(self, NoPlaceWalkCap) {
-            0
-        } else {
-            place_walk_cap(token.update.wire_bytes)
-        };
-        // a text
-        // placement's charge is the most ANY receiver could charge it, `place_seg_bound` = 261 per
-        // insert segment (`place_cost` at the u64 bound, 132, plus the larger descent, 129): a
-        // function of the frame alone, so replica-alike by construction. Checked up front, before
-        // anything is staged (it reads only the frame and the cap); the
-        // walk itself is metered (each root's `walk`), never refused, and is at most that charge on
-        // every replica (rope.rs `place_seg_bound`'s proof). The encoder keeps `inserts x 261 <= cap`
-        // (`place_fits`), so no frame it makes is refused here. The legacy path (the walk capped as
+        // the cap, for the walks below (0: none), and the text placements' limit: judged in the
+        // check too, on the whole frame, so nothing but a test-only bug is refused here. The
+        // walk itself is metered (each root's `walk`), never refused, and is at most the charge on
+        // every replica (rope.rs `place_seg_bound`'s proof). The legacy path (the walk capped as
         // it runs) stays for test-only variants that read the replica's own representation.
-        let legacy = false || self.texts.roots.iter().any(|r| r.per_step());
+        let cap = self.place_cap(token.update.wire_bytes);
+        let legacy = self.place_charged_as_walked();
+        // what the placements add to the walks' sum below, and whether they were judged by part
         let upfront = if legacy {
             0
         } else {
-            body.runs
-                .iter()
-                .map(|r| insert_segments(&r.segments))
-                .fold(0u64, u64::saturating_add)
-                .saturating_mul(crate::rope::place_seg_bound())
+            place_charge(body.runs.iter())
         };
-        // a request of several parts (`check_update_parts`)
-        // is judged PART BY PART, as its parts are judged delivered one at a time: each part's new
-        // runs' charge against the cap of that part's own bytes, refused at the first part over
-        // (its charge the `needed`). Never on the merged frame: the cap's floor would count once
-        // for every part, so the encoder's own parts (each within `place_fits`) would be refused
-        // together. Not the parts' caps summed either: a dense part could draw on a sparse one's,
-        // which no delivery one at a time allows. The merge stays for the apply (one atomic
-        // verdict).
-        let per_part = !legacy && token.part_bytes.len() > 1 && !false;
-        let over = if legacy {
-            None
-        } else if per_part {
-            let psb = crate::rope::place_seg_bound();
-            causal_groups(&body.runs, &token.parts)
-                .iter()
-                .zip(&token.part_bytes)
-                .find_map(|(g, &b)| {
-                    let need = g
-                        .iter()
-                        .map(|r| insert_segments(&r.segments))
-                        .fold(0u64, u64::saturating_add)
-                        .saturating_mul(psb);
-                    let part_cap = if cap == 0 { 0 } else { part_walk_cap(b) };
-                    (part_cap != 0 && need > part_cap).then_some(need)
-                })
-        } else {
-            (cap != 0 && upfront > cap).then_some(upfront)
-        };
-        let over = if false { None } else { over };
-        if let Some(needed) = over {
-            return Err(Refusal::Budget {
-                needed,
-                spent: crate::refusal::WorkSpent::ZERO,
-            });
-        }
+        let per_part = !legacy && placed_by_part(&token.part_bytes);
+        self.place_limit(
+            &body.runs,
+            &token.parts,
+            &token.part_bytes,
+            token.update.wire_bytes,
+        )?;
         let before = self.texts_before();
         let stage = phase_guard!(ApStageRuns);
         // atomic: every refusal comes before the store's append. A single-run apply
@@ -5102,6 +5882,7 @@ impl Doc {
             ids,
             at: self.store.graph.applied,
             split_parts,
+            solo: self.config.single_replica,
             update: Some(update),
             record: Some(record),
             stable_record: None,
@@ -5140,7 +5921,7 @@ impl Doc {
         admission: Admission,
         limits: &Limits,
         records: &dyn RecordSource,
-        parts: PartRanges,
+        parts: RequestParts,
     ) -> Result<CheckedUpdate, Refusal> {
         // the host's store holds the S record set_stable returned before anything is admitted under
         // it (MPCE-E580): O(1). Here, on the path a single update and a
@@ -5234,7 +6015,27 @@ impl Doc {
         let limit_runs: &[EventRun] = frame_runs.as_deref().unwrap_or(&body.runs);
         let update_limits = || -> R<()> {
             // its own phase: the plan and P, the fold's cost
-            let c = phase!(CuLimits, self.causal_plan(limit_runs, &parts))?;
+            let c = phase!(CuLimits, {
+                // the text placements' limit first: one count of the frame's inserts
+                if !planted!(self, CheckSkipsPlaceLimit) {
+                    // each run alone first: an update with a run over the limit is over it however
+                    // it is split
+                    self.place_run_limit(&body.roots, limit_runs.iter())?;
+                    // and what the trim left of a run across its agent's cut, as a run of its own.
+                    // This verdict reads this replica's S, and that is right here: a receiver can
+                    // only have S at the end of a run's first part if it took that part as a change
+                    // of its own, so its line already differs from everybody who holds the run
+                    // whole, and above S the two would meet E178 anyway. No pair of honest replicas
+                    // that agreed before disagrees because of this rule. (A run the encoder makes
+                    // may hold a last part that is over the limit alone; S is never inside it.)
+                    if frame_runs.is_some() {
+                        let cut = |r: &&EventRun| r.seq.get() == graph.below_s_cut(r.agent.get());
+                        self.place_run_limit(&body.roots, body.runs.iter().filter(cut))?;
+                    }
+                    self.place_limit(limit_runs, &parts.ranges, &parts.bytes, wire_bytes)?;
+                }
+                self.causal_plan(limit_runs, &parts.ranges)
+            })?;
             // the text check routes the trimmed runs by their own starts: when the trim cut, its plan
             // is built from the trimmed body below (as before), after the frame's counts passed here
             if frame_runs.is_none() {
@@ -5306,8 +6107,8 @@ impl Doc {
         let causal = match causal_slot.into_inner() {
             Some(c) => c,
             // the trim cut: the trimmed body's plan, for routing, with no limit (they ran on the frame)
-            None if frame_runs.is_some() => self.causal_plan_routing(&body.runs, &parts)?,
-            None => self.causal_plan(&body.runs, &parts)?,
+            None if frame_runs.is_some() => self.causal_plan_routing(&body.runs, &parts.ranges)?,
+            None => self.causal_plan(&body.runs, &parts.ranges)?,
         };
         let refs = phase!(
             CuCheckText,
@@ -5358,7 +6159,8 @@ impl Doc {
                 let (rat, repoch) = self.store.next_record().ok_or(Refusal::CounterOverflow)?;
                 let (_, rec) = self
                     .store
-                    .encode_change(&rbody, rat, repoch, limits, None)?;
+                    .encode_change(&rbody, rat, repoch, limits, None)
+                    .map_err(|e| self.record_too_large(e))?;
                 self.append_walk_test(&plan, &u, rec.as_bytes().len() as u64, trimmed)?;
             }
         }
@@ -5394,8 +6196,8 @@ impl Doc {
             added_bytes,
             rulec_walk,
             trimmed,
-            parts,
-            part_bytes: Vec::new(),
+            parts: parts.ranges,
+            part_bytes: parts.bytes,
             frame_runs,
             peer_signals,
             hunks: true,
@@ -5828,107 +6630,7 @@ impl Engine for Doc {
         config: Config,
         records: &dyn RecordSource,
     ) -> Result<(Self, LoadReport), LoadFailure> {
-        lp_span!(Load);
-        span!(LoadTotal);
-        bench_tag!("Doc::load");
-        check_floor(&config.limits).map_err(|refusal| LoadFailure {
-            refusal,
-            record: None,
-            valid_prefix: 0,
-        })?;
-        check_part_cap(&config.limits).map_err(|refusal| LoadFailure {
-            refusal,
-            record: None,
-            valid_prefix: 0,
-        })?;
-        let names = text_roots(&schema).map_err(|refusal| LoadFailure {
-            refusal,
-            record: None,
-            valid_prefix: 0,
-        })?;
-        let bounds = store::LoadBounds {
-            raise: crate::erase::load_raise_of(config.load_walk_per_record),
-            resident_cap: config.resident_cap,
-        };
-        // an empty source is a new native store: required bit 3 and the host's
-        // nonce, as `new` makes (`MPCE-E566` with no secret, `MPCE-E582` without a valid nonce); the host
-        // writes its `header_record()` as record 0 before anything else
-        if records.is_empty() {
-            let doc = Doc::new(schema, config).map_err(|refusal| LoadFailure {
-                refusal,
-                record: Some(RecordIndex(0)),
-                valid_prefix: 0,
-            })?;
-            return Ok((
-                doc,
-                LoadReport {
-                    records: 0,
-                    upgraded: false,
-                    stable_record: None,
-                },
-            ));
-        }
-        // record 1 comes back as the store's pass verified it, for the replay
-        let (mut store, report, verified) = lp!(
-            StorePass,
-            store::load_keyed(
-                config.digest_key.clone(),
-                config.store_secret.as_ref(),
-                &config.limits,
-                config.epoch,
-                records,
-                bounds
-            )
-        )?;
-        // MPCE-E1040: a store saved in single-replica form (record
-        // 1's graph section version 4, as the pass verified it) keeps no per-writer chain for its
-        // floored agents, so it opens only in the mode; nothing was opened. Planted (tests only,
-        // never shipped): the multi-writer load is let through.
-        if !config.single_replica && !false {
-            if let Some(v) = &verified {
-                if matches!(
-                    crate::store::found_version(v.bytes()),
-                    Ok(Some(GraphVersion::V4))
-                ) {
-                    return Err(LoadFailure {
-                        refusal: Refusal::SingleReplicaStore,
-                        record: Some(RecordIndex(1)),
-                        valid_prefix: 1,
-                    });
-                }
-            }
-        }
-        store.graph.resident_cap = config.resident_cap;
-        let mut doc = lp!(Fresh, Doc::fresh(schema, config, names, store)).map_err(|refusal| {
-            LoadFailure {
-                refusal,
-                record: None,
-                valid_prefix: 0,
-            }
-        })?;
-        doc.resident = false;
-        lp!(Replay, doc.replay(records, verified))?;
-        doc.store.end_replay();
-        // a store with an S record loads with its S (the latest S record's, which
-        // the store's pass set), compacted below it as `set_stable` compacts: one definition, run once
-        // here (the pass took the records with S's floor, without compacting)
-        if doc.store.s_record() != 0 {
-            let ids = doc.store.graph.stable_frontier();
-            let j = RecordIndex(doc.store.s_record());
-            lp!(AdvanceStable, doc.advance_stable(&ids, records)).map_err(|refusal| {
-                LoadFailure {
-                    refusal,
-                    record: Some(j),
-                    valid_prefix: j.0,
-                }
-            })?;
-        }
-        let mut report = report;
-        report.stable_record = doc.sr_lift(records).map_err(|refusal| LoadFailure {
-            refusal,
-            record: None,
-            valid_prefix: records.len(),
-        })?;
+        let (mut doc, report) = Doc::load_keeping_kids_s(schema, config, records, None)?;
         // the replay's judge has read kids_s; the mode keeps it no longer
         doc.sr_drop_kids_s();
         doc.sr_check_kids_at_rest("load");
@@ -6031,7 +6733,7 @@ impl Engine for Doc {
             admission,
             &self.config.limits,
             records,
-            Vec::new(),
+            RequestParts::default(),
         )
     }
 
@@ -6253,7 +6955,11 @@ impl Engine for Doc {
         let mut recs = self.checkpoint_records(records, false)?;
         match (recs.pop(), recs.is_empty()) {
             (Some(one), true) => Ok(one),
-            _ => Err(Refusal::Decode(crate::codec::DecodeRefusal::FrameTooLarge)),
+            _ => Err(Refusal::ChangeTooLarge {
+                bound: "checkpoint_part_bytes",
+                over: None,
+                remedy: crate::refusal::Remedy::NotApplicable,
+            }),
         }
     }
 
@@ -6346,6 +7052,25 @@ impl Engine for Doc {
         Ok(cut)
     }
 
+    fn prepare_cut(&self) -> Result<CutJob, Refusal> {
+        // the spec's order: usable, no switch open, S at the head (single-replica mode), a store
+        // secret to seal with; no record is read. A multi-writer document is cut too: its build
+        // compacts the copy to the current S (`Doc::swap_pre_encode_mw`, the target-S
+        // compaction), so MPCE-E1087 is no longer returned
+        self.alive()?;
+        self.switch_held()?;
+        self.sr_s_at_head()?;
+        if !self.store.has_mac_key() {
+            return Err(Refusal::StoreSecretMissing);
+        }
+        Ok(CutJob {
+            at: self.store.graph.applied,
+            records: self.store.record_count(),
+            commit: self.store.index_commit(),
+            doc: self.twin(),
+        })
+    }
+
     fn adopt_cut(
         &mut self,
         cut: &mut Cut,
@@ -6377,6 +7102,166 @@ impl Engine for Doc {
         Ok(adopted)
     }
 
+    fn stage_cut(
+        &mut self,
+        built: &mut BuiltCut,
+        old_generation: &dyn RecordSource,
+    ) -> Result<CutStaged, Refusal> {
+        use crate::history::{SMALL_DELTA_THRESHOLD, SWAP_STAGE_C_MAX_ABOVE_S};
+        // adopt_cut's order, nothing taken from `built` on any refusal
+        swph_scope!("stage_cut");
+        self.alive()?;
+        swph!("sr_s_at_head", self.sr_s_at_head()?);
+        swph!("s_record_held", self.store.s_record_held(old_generation)?);
+        swph!("head_held", self.store.head_held(old_generation)?);
+        swph!("sr_store_current", self.sr_store_current(old_generation)?);
+        // a spent build is another generation's: E188, as a reused cut
+        if built.spent {
+            return Err(Refusal::WrongReplica);
+        }
+        // E188 and E568 stay true after the switch, so they win over E584
+        swph!("adopt_cut_checks", self.store.adopt_cut_checks(&built.cut)?);
+        self.switch_held()?;
+        // the catch-up records are the ones the host's store took (MPCE-E563), in memory: the
+        // build's index commit stepped over the live index's delta entries against the live
+        // commit, O(delta); only when they differ is each caught-up record scanned, to name it
+        let remaining = self.store.record_count().saturating_sub(built.covered);
+        swph!(
+            "batch_held_caught",
+            self.store.swap_caught_held(
+                &built.commit,
+                built.covered,
+                &built.caught,
+                remaining <= SMALL_DELTA_THRESHOLD
+            )?
+        );
+        if remaining > SMALL_DELTA_THRESHOLD {
+            return Err(Refusal::CutDeltaTooLarge {
+                remaining,
+                limit: SMALL_DELTA_THRESHOLD,
+            });
+        }
+        // a stage with records to apply holds the lock in proportion to the changes above S;
+        // an idle one (none) swaps whatever lies above S
+        let above = swph!("above_s", self.swap_above_s());
+        if remaining > 0 && above > SWAP_STAGE_C_MAX_ABOVE_S {
+            self.store.graph.swap_deferrals.add(1);
+            return Err(Refusal::CutSwapDeferred {
+                changes_above_s: above,
+                limit: SWAP_STAGE_C_MAX_ABOVE_S,
+            });
+        }
+        let base = built.cut.kept.len() as u64;
+        let caught = built.resealed.len();
+        // the loaded document holds exactly the base and catch-up records: its chain, stepped
+        // over them, is the new generation's
+        match built.doc.as_deref() {
+            Some(d) if d.store.record_count() == base + caught as u64 => {}
+            _ => return Err(bug("a Swap build whose loaded document isn't its records")),
+        }
+        let (delta_start, delta_records, delta_caught, _, _) = swph!(
+            "reseal_delta",
+            Doc::swap_reseal_from(built, old_generation, None)?
+        );
+        swph!(
+            "batch_held_delta",
+            self.store.swap_batch_held(&delta_caught)?
+        );
+        let scratch = if delta_records.is_empty() {
+            None
+        } else {
+            // built.resealed holds the delta from here; a refused adopt takes it back out
+            Some(Doc::swap_replay_scratch(
+                built,
+                delta_start.0,
+                &delta_records,
+                None,
+            )?)
+        };
+        // the document the stage installs: the scratch (with the delta), else the caught-up one.
+        // Every record the live store holds was replayed onto it, and the
+        // live S is at its head (`sr_s_at_head` above), so either test failing is a fault
+        let (at_head, fits, new_len) = {
+            let d = match &scratch {
+                Some((d, ..)) => Some(&**d),
+                None => built.doc.as_deref(),
+            }
+            .ok_or(bug("a Swap build without its loaded document"))?;
+            (
+                !d.swap_s_behind(),
+                d.applied_through() == self.store.graph.applied,
+                d.store.record_count(),
+            )
+        };
+        if !at_head || !fits {
+            built.resealed.truncate(caught);
+            return Err(if at_head {
+                bug("a Swap's caught-up document isn't at the live head")
+            } else {
+                Refusal::CutReadbackFailed {
+                    reason: crate::refusal::CutReadbackReason::StableBehindHead,
+                }
+            });
+        }
+        // the re-seal is done: the caught-up document's store holds the
+        // new generation whole (the base records, every catch-up and delta record re-sealed and
+        // taken, their checksums its index's entries). The adopt's checks, writing nothing; then
+        // that store is installed in place of the live one with only the O(1) live fields
+        // carried: nothing of the old store is settled or rewritten under the lock (no
+        // AdoptSettle, no index replace_prefix), its graph and index go whole to the build
+        let (dropped_records, kept_records) = match swph!(
+            "swap_adopt",
+            self.store
+                .swap_stage_checks(&built.cut, old_generation, built.resealed.len(), new_len)
+        ) {
+            Ok(a) => a,
+            Err(e) => {
+                built.resealed.truncate(caught);
+                return Err(e);
+            }
+        };
+        self.store
+            .graph
+            .ckpt_compaction
+            .add(built.cut.compaction_units);
+        // as after a load: the history is the host's store's, from the new base
+        swph!("evict_history", self.evict_history());
+        // the caught-up document (the scratch, with the delta) is installed (at the head, with S
+        // at its head: checked above). The pre-delta document stays in the build, dropped with it
+        // off the edit path
+        let doc = match scratch {
+            Some((d, frame, frame_at, stash)) => {
+                built.frame = frame;
+                built.frame_at = frame_at;
+                built.replayed_digests = stash;
+                d
+            }
+            None => built
+                .doc
+                .take()
+                .ok_or(bug("a Swap build without its loaded document"))?,
+        };
+        let (retired, retired_index) =
+            swph!("swap_install", self.swap_install_store(*doc, &built.cut));
+        // the replay's judge has read the build's kids_s; the mode keeps them no longer
+        swph!("sr_drop_kids_s", self.sr_drop_kids_s());
+        swph!(
+            "check_kids_at_rest",
+            self.sr_check_kids_at_rest("stage_cut")
+        );
+        // the replaced state and index: the host drops them with the build, off the edit path
+        built.retired = Some(Box::new(retired));
+        built.retired_index = Some(retired_index);
+        built.spent = true;
+        Ok(CutStaged {
+            delta_start_index: delta_start,
+            delta_records,
+            dropped_records,
+            kept_records,
+            switch: swph!("open_switch", self.open_switch()),
+        })
+    }
+
     fn purge(
         &mut self,
         by: AgentId,
@@ -6401,7 +7286,17 @@ impl Engine for Doc {
         let before = self.texts_before();
         let units0 = self.store.graph.work_total;
         let taken0 = self.store.index().len();
-        let st = match self.store.purge(by, spans, records) {
+        let own = self.config.limits;
+        let sr = self.config.single_replica;
+        // single-replica mode: nobody to send parts to
+        let cut = |b: &Body, key: &crate::graph::pset::PSetKey| {
+            if sr {
+                return Ok(Vec::new());
+            }
+            cut_parts_keyed(&b.roots, b.runs.clone(), &own, key)
+        };
+        let author = self.author_limits();
+        let st = match self.store.purge_with(by, spans, &author, &cut, records) {
             Ok(st) => st,
             Err(e) => {
                 // a refusal after the take is a commit failure: it goes through `Doc::committed`,
@@ -6410,57 +7305,75 @@ impl Engine for Doc {
                 if taken && !false {
                     return self.committed(|_| Err(e));
                 }
-                return Err(e);
+                // its rewrite of record 1 past `record_bytes` (nothing taken): the next step says
+                // a cut first only if a cut makes room (the one function `rewrite_after` asks too)
+                let targets = store::purge::targets_of_spans(spans);
+                return Err(self.with_remedy(e, records, &targets));
             }
         };
         // the commit: the store has taken the purge, so nothing below refuses (only an invariant
         // failure, MPCE-E990, can: see `Doc::committed`)
-        let (ids, merges, applied, stable_record) = self.committed(|d| {
-            let limits = &d.config.limits;
-            let body = Codec::decode_update(Untrusted(st.update.as_bytes()), limits)
-                .map_err(|_| bug("a purge's own update decodes"))?
-                .into_body();
-            if body.runs.is_empty() {
-                return Err(bug("a purge's run"));
-            }
-            let runs: Vec<&EventRun> = body.runs.iter().collect();
-            let t = d.integrate_all(&body.roots, &runs)?;
-            let applied = d.applied_of(t, &before)?;
-            let stable_record = d.sr_step(records)?;
-            let mut ids = Vec::new();
-            let mut merges = Vec::new();
-            for run in &body.runs {
-                let len = run.len().ok_or(bug("purge run length"))?;
-                let start = EventId {
-                    agent: run.agent,
-                    seq: run.seq,
-                };
-                let id = ChangeId {
-                    agent: run.agent,
-                    run: IdRun { start, len },
-                };
-                if run.segments.iter().all(Segment::is_merge) {
-                    merges.push(id);
+        let changes = self.committed(|d| {
+            let mut before = before;
+            let mut changes = Vec::with_capacity(st.changes.len());
+            for c in st.changes {
+                let body = c.body;
+                if body.runs.is_empty() {
+                    return Err(bug("a purge's run"));
                 }
-                ids.push(id);
+                let runs: Vec<&EventRun> = body.runs.iter().collect();
+                let t = d.integrate_all(&body.roots, &runs)?;
+                let applied = d.applied_of(t, &before)?;
+                before = d.texts_before();
+                let mut ids = Vec::new();
+                let mut merges = Vec::new();
+                for run in &body.runs {
+                    let len = run.len().ok_or(bug("purge run length"))?;
+                    let start = EventId {
+                        agent: run.agent,
+                        seq: run.seq,
+                    };
+                    let id = ChangeId {
+                        agent: run.agent,
+                        run: IdRun { start, len },
+                    };
+                    if run.segments.iter().all(Segment::is_merge) {
+                        merges.push(id);
+                    }
+                    ids.push(id);
+                }
+                changes.push(Change {
+                    ids,
+                    at: c.at,
+                    split_parts: c.parts,
+                    solo: d.config.single_replica,
+                    update: c.update,
+                    record: Some(c.record),
+                    stable_record: None,
+                    applied,
+                    group: None,
+                    work_units: c.units,
+                    merges,
+                    peer_signals: Vec::new(),
+                });
             }
-            Ok((ids, merges, applied, stable_record))
+            let stable = d.sr_step(records)?;
+            let last = changes.last_mut().ok_or(bug("a purge's change"))?;
+            last.stable_record = stable;
+            Ok(changes)
         })?;
-        let change = Change {
-            ids,
-            at: self.store.graph.applied,
-            split_parts: Vec::new(),
-            update: Some(st.update),
-            record: Some(st.record),
-            stable_record,
-            applied,
-            group: None,
-            work_units: self.store.graph.work_total.saturating_sub(units0),
-            merges,
-            peer_signals: Vec::new(),
-        };
+        // what the appends didn't take (the integration, S's step) is the last change's
+        let spent = self.store.graph.work_total.saturating_sub(units0);
+        let mut changes = changes;
+        let counted = changes
+            .iter()
+            .map(|c| c.work_units)
+            .fold(0, u64::saturating_add);
+        if let Some(last) = changes.last_mut() {
+            last.work_units += spent.saturating_sub(counted);
+        }
         Ok(Purged {
-            change,
+            changes,
             rewrite: st.rewrite,
             switch: self.open_switch(),
             old_len: taken0 as u64,
@@ -6477,7 +7390,12 @@ impl Engine for Doc {
         // MPCE-E584: the purge window (nothing taken)
         self.switch_held()?;
         let old_len = self.store.index().len() as u64;
-        let rewrite = self.store.rewrite_after(records)?;
+        // its rewrite of record 1 past `record_bytes` (nothing taken, the targets still pending):
+        // the remedy from the function `purge` asks ([`Doc::checkpoint_remedy`])
+        let rewrite = match self.store.rewrite_after(records) {
+            Ok(rewrite) => rewrite,
+            Err(e) => return Err(self.with_remedy(e, records, self.store.pending())),
+        };
         // an empty rewrite opens no window: its token's release is a no-op
         let switch = if rewrite.is_empty() {
             SwitchPending::none()
@@ -6511,13 +7429,7 @@ impl Engine for Doc {
         purged: &Purged,
         old: &dyn RecordSource,
     ) -> Result<Vec<Canonical>, Refusal> {
-        self.generation_of(
-            old,
-            purged.old_len,
-            &purged.rewrite,
-            purged.change.record.as_ref(),
-            purged.change.stable_record.as_ref(),
-        )
+        self.generation_of(old, purged.old_len, &purged.rewrite, &purged.changes)
     }
 
     fn rewrite_generation(
@@ -6525,7 +7437,7 @@ impl Engine for Doc {
         rewritten: &Rewritten,
         old: &dyn RecordSource,
     ) -> Result<Vec<Canonical>, Refusal> {
-        self.generation_of(old, rewritten.old_len, &rewritten.rewrite, None, None)
+        self.generation_of(old, rewritten.old_len, &rewritten.rewrite, &[])
     }
 
     #[cfg(feature = "unstable-multi-writer")]
@@ -6565,7 +7477,14 @@ impl Engine for Doc {
             let entry = records
                 .read_cow(one)
                 .ok_or(Refusal::StoreCorrupt { record: one })?;
-            if crate::store::found_version(&entry)? == Some(GraphVersion::V4) {
+            // a version this engine doesn't know is a newer store (MPCE-E560), as a load says it
+            let found = crate::store::found_version(&entry).map_err(|e| match e {
+                Refusal::Decode(d) => {
+                    crate::store::door_refusal(&d, one.0, false, &entry, &self.config.limits)
+                }
+                e => e,
+            })?;
+            if found == Some(GraphVersion::V4) {
                 return Err(Refusal::SingleReplicaStore);
             }
         }
@@ -6666,6 +7585,7 @@ impl Engine for Doc {
             .saturating_sub(self.config.limits.live_doc_bytes as u64);
         m.checkpoint_bytes_bound = self.checkpoint_bound();
         m.checkpoint_compaction_units = self.store.graph.ckpt_compaction.get();
+        m.cut_swap_deferrals = self.store.graph.swap_deferrals.get();
         // the largest text root's live bytes: every piece is inside one
         m.checkpoint_piece_bound = self
             .texts
@@ -6993,11 +7913,191 @@ impl Doc {
         })
     }
 
+    /// The action's runs, and whether one update holds them all with `merges` (else the change is
+    /// sent in parts only). The one place an edit is cut, all of it in the same change and record,
+    /// under the author's limits, so every valid peer reads each run:
+    ///
+    /// - every text insert of more than `events_per_update` scalars is cut into consecutive
+    ///   inserts of at most that many ([`cut_insert`]), each part after the first starting a run
+    ///   of its own: a purge can leave an insert in as many pieces as it has scalars, and one
+    ///   insert of more pieces than `events_per_update` can't be sent;
+    /// - an action over `events_per_update` segments or `frame_bytes` starts a run wherever the
+    ///   next segment would pass either, so each run fits one update (the first with `merges`,
+    ///   which travel with it). A segment too large alone is refused `MPCE-E980`;
+    /// - then each run goes through the placement split ([`Doc::split_for_placement`]).
+    ///
+    /// Cut here, after [`push_seg`], which joins neighbouring inserts of one edit again, and
+    /// before the placement split, which returns an ordinary edit as it is.
+    #[allow(clippy::too_many_arguments)]
+    fn action_runs(
+        &self,
+        agent: AgentId,
+        start: u64,
+        lamport: u64,
+        parents: Vec<EventId>,
+        segs: Vec<(u64, Segment)>,
+        meta: RunMeta,
+        merges: &[EventRun],
+    ) -> R<(Placed, bool)> {
+        let limits = self.author_limits();
+        let whole = self.one_update_holds(agent, &parents, &segs, merges, &limits)?;
+        let cap = u64::from(limits.events_per_update).max(1);
+        let long = |s: &Segment| matches!(s, Segment::TextInsert(x) if x.len > cap);
+        if whole && !segs.iter().any(|s| long(&s.1)) {
+            let one = self.split_for_placement(agent, start, lamport, parents, segs, meta)?;
+            return Ok((one, true));
+        }
+        let events = usize::try_from(limits.events_per_update).unwrap_or(usize::MAX);
+        let room = limits.frame_bytes.saturating_sub(RUN_ROOM);
+        // the first run's update holds the merges too
+        let count0 = merges.len();
+        let bytes0 = merges.iter().map(merge_bytes).sum::<usize>();
+        // With no long insert each segment is one part, so every run's length is known before
+        // its list is built: counted first by the same rule as the loop below, each list is then
+        // made at exactly that length instead of doubling as it fills (row C's 32,769
+        // replacements: 65,538 segments, a first run of 65,536). A long insert's parts are only
+        // known once cut: its runs grow as before.
+        let sizes: Option<Vec<usize>> = (!segs.iter().any(|s| long(&s.1))).then(|| {
+            let mut sizes = vec![0usize];
+            let (mut count, mut bytes) = (count0, bytes0);
+            for (_, s) in &segs {
+                let b = wire_bytes(s);
+                let full = !whole && (count >= events || bytes.saturating_add(b) > room);
+                match sizes.last_mut() {
+                    Some(k) if *k == 0 || !full => {
+                        *k += 1;
+                        count += 1;
+                        bytes = bytes.saturating_add(b);
+                    }
+                    _ => {
+                        sizes.push(1);
+                        (count, bytes) = (1, b);
+                    }
+                }
+            }
+            sizes
+        });
+        let sized = |k: usize| {
+            Vec::with_capacity(sizes.as_ref().and_then(|z| z.get(k)).copied().unwrap_or(0))
+        };
+        let mut runs: Vec<Vec<(u64, Segment)>> =
+            Vec::with_capacity(sizes.as_ref().map_or(1, Vec::len));
+        runs.push(sized(0));
+        let mut count = count0;
+        let mut bytes = bytes0;
+        for (seq, s) in segs {
+            let parts = if long(&s) {
+                let Segment::TextInsert(x) = s else {
+                    return Err(bug("a long insert that isn't an insert"));
+                };
+                cut_insert(agent, seq, x, cap)?
+            } else {
+                vec![(seq, s)]
+            };
+            for (k, part) in parts.into_iter().enumerate() {
+                let b = wire_bytes(&part.1);
+                let full = !whole && (count >= events || bytes.saturating_add(b) > room);
+                match runs.last_mut() {
+                    Some(run) if run.is_empty() || (k == 0 && !full) => {
+                        run.push(part);
+                        count += 1;
+                        bytes = bytes.saturating_add(b);
+                    }
+                    _ => {
+                        let mut run = sized(runs.len());
+                        run.push(part);
+                        runs.push(run);
+                        (count, bytes) = (1, b);
+                    }
+                }
+            }
+        }
+        // one segment over a frame by itself: the update's own encoding refuses it (E980)
+        let whole = whole || runs.len() == 1;
+        let mut out = Vec::with_capacity(runs.len());
+        for (k, segs) in runs.into_iter().enumerate() {
+            let first = segs.first().map_or(start, |s| s.0);
+            let ps = if k == 0 {
+                parents.clone()
+            } else {
+                vec![eid(RawId::new(agent.get(), first.saturating_sub(1)))?]
+            };
+            let lam = lamport.saturating_add(first.saturating_sub(start));
+            out.extend(self.split_for_placement(agent, first, lam, ps, segs, meta.clone())?);
+        }
+        Ok((Placed::Many(out), whole))
+    }
+
+    /// Whether `segs` and `merges` fit one update under `limits`: by count, then by their bytes
+    /// rounded up, and only when those are over `frame_bytes` by encoding them.
+    fn one_update_holds(
+        &self,
+        agent: AgentId,
+        parents: &[EventId],
+        segs: &[(u64, Segment)],
+        merges: &[EventRun],
+        limits: &Limits,
+    ) -> R<bool> {
+        // a long insert counts as the pieces it is cut into
+        let cap = u64::from(limits.events_per_update).max(1);
+        let pieces = |s: &Segment| match s {
+            Segment::TextInsert(x) => x.len.div_ceil(cap).max(1),
+            _ => 1,
+        };
+        let places = segs
+            .iter()
+            .map(|s| pieces(&s.1))
+            .fold(0, u64::saturating_add);
+        let count = places.saturating_add(merges.len() as u64);
+        if count > u64::from(limits.events_per_update) {
+            return Ok(false);
+        }
+        let bytes = segs.iter().map(|s| wire_bytes(&s.1)).sum::<usize>()
+            + merges.iter().map(merge_bytes).sum::<usize>();
+        if bytes <= limits.frame_bytes.saturating_sub(RUN_ROOM) {
+            return Ok(true);
+        }
+        let one = EventRun::new(
+            agent,
+            Seq::new(segs.first().map_or(1, |s| s.0)),
+            Lamport::new(u64::MAX >> 1),
+            parents.to_vec(),
+            segs.iter().map(|s| s.1.clone()).collect(),
+            RunMeta::default(),
+        );
+        let runs = merges.iter().cloned().chain([one]).map(wire_form);
+        let body = body_of(&self.texts.names, runs.collect())?;
+        Ok(encode::update_unchecked(&body).len() <= limits.frame_bytes)
+    }
+
+    /// Nothing unless `run` alone is over one update's `frame_bytes`: then `MPCE-E980`, before
+    /// anything is written. (The other bounds are the record's own check.)
+    fn run_fits_a_frame(&self, run: &EventRun, limits: &Limits) -> R<()> {
+        self.run_fits_a_frame_in(&self.texts.names, run, limits)
+    }
+
+    /// [`Doc::run_fits_a_frame`] for a run whose segments index `names` (a body's own roots).
+    fn run_fits_a_frame_in(&self, names: &[String], run: &EventRun, limits: &Limits) -> R<()> {
+        let bytes = run.segments.iter().map(wire_bytes).sum::<usize>();
+        if bytes <= limits.frame_bytes.saturating_sub(RUN_ROOM) {
+            return Ok(());
+        }
+        let body = body_of(names, vec![wire_form(run.clone())])?;
+        if encode::update_unchecked(&body).len() <= limits.frame_bytes {
+            return Ok(());
+        }
+        Err(self.too_large(crate::codec::DecodeRefusal::FrameTooLarge))
+    }
+
     /// The action's run, or several runs cut so each is within the door's placement bound
     /// (`place_fits` on its own encoding): the same agent, seqs contiguous, each run's lamport
     /// following on, and each run after the first naming only its predecessor's last event (a
     /// pure-line change). The segments are not re-planned: every origin a later run names is in
     /// the base or an earlier run, both in its causal past.
+    ///
+    /// Test builds: the old way (the run cloned, the
+    /// trial on a clone, [`Doc::split_for_placement_cloned`]) runs first as the oracle, and its
+    /// output must be the same.
     #[allow(clippy::too_many_arguments)]
     fn split_for_placement(
         &self,
@@ -7008,11 +8108,24 @@ impl Doc {
         segs: Vec<(u64, Segment)>,
         meta: RunMeta,
     ) -> R<Placed> {
+        self.split_for_placement_moved(agent, start, lamport, parents, segs, meta)
+    }
+
+    /// [`Doc::split_for_placement`]'s way: the whole run's segments moved out of `segs` (one
+    /// list of n, exactly sized; `segs` freed as they move), its trial in place
+    /// ([`Doc::fits_in_place`]); only when the whole does not fit are parts copied out of it.
+    #[allow(clippy::too_many_arguments)]
+    fn split_for_placement_moved(
+        &self,
+        agent: AgentId,
+        start: u64,
+        lamport: u64,
+        parents: Vec<EventId>,
+        segs: Vec<(u64, Segment)>,
+        meta: RunMeta,
+    ) -> R<Placed> {
         let n = segs.len();
-        // a run whose inserts fit the placement cap at ZERO bytes fits at any size
-        // (`place_fits` never falls as bytes grow), so it is one run, moved, not cloned, and needs
-        // no trial encode; the decision is the trial encode's. (A run over a decoder bound is
-        // then refused `MPCE-E980` by the update's own encode, before anything is written.)
+        // as the oracle: a run whose inserts fit the placement cap at ZERO bytes is one run
         let probe = if false { u64::MAX } else { 0 };
         let inserts = segs
             .iter()
@@ -7029,9 +8142,27 @@ impl Doc {
             )));
         }
         let limits = self.author_limits();
-        // the run of segments `i .. j` (their seqs, its lamport and parents)
+        // each segment's first seq (8 bytes a segment), for the parts if the whole doesn't fit
+        let seqs: Vec<u64> = segs.iter().map(|s| s.0).collect();
+        let first = seqs.first().copied().unwrap_or(start);
+        let mut all = Vec::with_capacity(n);
+        all.extend(segs.into_iter().map(|(_, s)| s));
+        let whole = EventRun::new(
+            agent,
+            Seq::new(first),
+            Lamport::new(lamport.saturating_add(first - start)),
+            parents.clone(),
+            all,
+            meta.clone(),
+        );
+        let (ok, whole) = self.fits_in_place(whole, &limits)?;
+        if ok {
+            return Ok(Placed::One(whole));
+        }
+        // the run of segments `i .. j` (their seqs, its lamport and parents), copied out of the
+        // whole run (as the oracle's `make`)
         let make = |i: usize, j: usize| -> R<EventRun> {
-            let first = segs.get(i).map_or(start, |s| s.0);
+            let first = seqs.get(i).copied().unwrap_or(start);
             let ps = if i == 0 {
                 parents.clone()
             } else {
@@ -7042,53 +8173,19 @@ impl Doc {
                 Seq::new(first),
                 Lamport::new(lamport.saturating_add(first - start)),
                 ps,
-                segs.get(i..j)
-                    .unwrap_or_default()
-                    .iter()
-                    .map(|s| s.1.clone())
-                    .collect(),
+                whole.segments.get(i..j).unwrap_or_default().to_vec(),
                 meta.clone(),
             ))
         };
-        // whether the run fits one frame within the placement bound, on its PURGED encoding:
-        // every text insert's content erased to `ContentPiece::Purged`
-        // of its length, the fewest bytes any later purge can leave it (a purge erases text insert
-        // content only, structure and meta untouched: store/purge.rs `erase_body`; one Purged
-        // piece encodes in no more bytes than any mix of Text and Purged pieces). `place_fits` only
-        // grows with bytes, so a piece that fits purged fits as written and after every purge: a
-        // purge never leaves a stored piece over its cap, which the state encoder (a one-run part
-        // is sent whole) would send and a peer refuse.
-        let fits = |r: &EventRun| -> R<bool> {
-            let inserts = insert_segments(&r.segments);
-            let mut least = wire_form(r.clone());
-            if !false {
-                for seg in &mut least.segments {
-                    let len = seg.len();
-                    if let Segment::TextInsert(x) = seg {
-                        x.content = vec![ContentPiece::Purged(len)];
-                    }
-                }
-            }
-            let u = encode::update(&body_of(&self.texts.names, vec![least])?, &limits)
-                .map_err(|e| self.too_large(e))?;
-            Ok(place_fits(inserts, u.as_bytes().len() as u64))
-        };
-        let whole = make(0, n)?;
-        if fits(&whole)? {
-            return Ok(Placed::One(whole));
-        }
-        let start = if false { 64 } else { split_start() };
+        let fits = |r: EventRun| -> R<bool> { Ok(self.fits_in_place(r, &limits)?.0) };
+        let step = if false { 64 } else { split_start() };
         let mut out = Vec::new();
         let mut i = 0usize;
         while i < n {
-            // the most that fits by the floor alone, then larger while it fits, then the largest
-            // that fits (a one-segment run always does: 1 x place_seg_bound <= PLACE_WALK_FLOOR).
-            // The start is at most the floor's own count, so every
-            // piece fits at any cap terms; at the product's it is 64 (`split_start`).
-            let mut k = (n - i).min(start);
+            let mut k = (n - i).min(step);
             while i + k < n {
                 let next = (k * 2).min(n - i);
-                if !fits(&make(i, i + next)?)? {
+                if !fits(make(i, i + next)?)? {
                     break;
                 }
                 k = next;
@@ -7096,7 +8193,7 @@ impl Doc {
             let (mut lo, mut hi) = (k, (k * 2).min(n - i));
             while lo < hi {
                 let mid = lo + (hi - lo).div_ceil(2);
-                if fits(&make(i, i + mid)?)? {
+                if fits(make(i, i + mid)?)? {
                     lo = mid;
                 } else {
                     hi = mid - 1;
@@ -7108,6 +8205,115 @@ impl Doc {
         Ok(Placed::Many(out))
     }
 
+    /// Whether `r` fits one frame within the placement bound on its PURGED encoding (the
+    /// oracle's `fits`, the reasons there), and `r` back unchanged. The trial blanks each text
+    /// insert's content to `ContentPiece::Purged` of its length IN PLACE (the text kept aside,
+    /// one piece a segment, no copy of the run), takes the meta off, encodes (the update's
+    /// encode decodes it back under the author's limits: the E980 rule, kept), and puts the
+    /// text, the meta and the roots `body_of` renumbered back. A run with provenance or restores
+    /// (an edit with options) is tried on a clone's wire form, as the oracle.
+    fn fits_in_place(&self, mut r: EventRun, limits: &Limits) -> R<(bool, EventRun)> {
+        let inserts = insert_segments(&r.segments);
+        if r.segments.iter().any(has_provenance) {
+            let ok = self.fits_cloned(&r, limits)?;
+            return Ok((ok, r));
+        }
+        /// What a blanked insert held.
+        enum Kept {
+            One(ContentPiece),
+            All(Vec<ContentPiece>),
+        }
+        let meta = std::mem::take(&mut r.meta);
+        let blank = !false;
+        let mut kept: Vec<Kept> = Vec::new();
+        if blank {
+            kept.reserve_exact(usize::try_from(inserts).unwrap_or(0));
+            for seg in &mut r.segments {
+                let len = seg.len();
+                if let Segment::TextInsert(x) = seg {
+                    kept.push(match x.content.as_mut_slice() {
+                        [one] => Kept::One(std::mem::replace(one, ContentPiece::Purged(len))),
+                        _ => Kept::All(std::mem::replace(
+                            &mut x.content,
+                            vec![ContentPiece::Purged(len)],
+                        )),
+                    });
+                }
+            }
+        }
+        let olds: Vec<u32> = r
+            .segments
+            .iter()
+            .filter(|s| !s.is_merge())
+            .map(seg_root)
+            .collect::<R<BTreeSet<u32>>>()?
+            .into_iter()
+            .collect();
+        let mut body = body_of(&self.texts.names, vec![r])?;
+        let u = encode::update(&body, limits).map_err(|e| self.too_large(e));
+        let mut r = body.runs.pop().ok_or(bug("the trial's run"))?;
+        for s in r.segments.iter_mut().filter(|s| !s.is_merge()) {
+            let new = seg_root(s)?;
+            set_root(s, *olds.get(new as usize).ok_or(bug("root map"))?);
+        }
+        if blank {
+            let mut kept = kept.into_iter();
+            for seg in &mut r.segments {
+                if let Segment::TextInsert(x) = seg {
+                    match kept.next().ok_or(bug("a blanked insert's text"))? {
+                        Kept::One(p) => {
+                            if let Some(one) = x.content.first_mut() {
+                                *one = p;
+                            }
+                        }
+                        Kept::All(v) => x.content = v,
+                    }
+                }
+            }
+        }
+        r.meta = meta;
+        let u = u?;
+        Ok((self.place_measure(inserts, u.as_bytes().len()).is_none(), r))
+    }
+
+    /// The oracle's trial ([`Doc::split_for_placement_cloned`]'s `fits`): on a clone's wire
+    /// form, the text blanked there.
+    fn fits_cloned(&self, r: &EventRun, limits: &Limits) -> R<bool> {
+        let inserts = insert_segments(&r.segments);
+        let mut least = wire_form(r.clone());
+        if !false {
+            for seg in &mut least.segments {
+                let len = seg.len();
+                if let Segment::TextInsert(x) = seg {
+                    x.content = vec![ContentPiece::Purged(len)];
+                }
+            }
+        }
+        let u = encode::update(&body_of(&self.texts.names, vec![least])?, limits)
+            .map_err(|e| self.too_large(e))?;
+        Ok(self.place_measure(inserts, u.as_bytes().len()).is_none())
+    }
+
+    /// A change's store record, refused by this engine's own encoder (an edit made here, an update that
+    /// arrived): over `record_bytes` it is `ChangeTooLarge` (E980) naming that limit, since the change
+    /// fits a frame; the rest as [`Doc::too_large`]. The bytes over aren't counted on this road (the
+    /// encoder refused the record whole): `over` is `None`; the store's own check counts them.
+    fn record_too_large(&self, e: Refusal) -> Refusal {
+        use crate::codec::DecodeRefusal as D;
+        match e {
+            Refusal::Decode(D::FrameTooLarge) => match self.too_large(D::FrameTooLarge) {
+                Refusal::ChangeTooLarge { .. } => Refusal::ChangeTooLarge {
+                    bound: "record_bytes",
+                    over: None,
+                    remedy: crate::refusal::Remedy::NotApplicable,
+                },
+                e => e,
+            },
+            Refusal::Decode(e) => self.too_large(e),
+            e => e,
+        }
+    }
+
     /// A local change's encoding refused by the decoder's own bounds is `ChangeTooLarge`
     /// (E980, naming the bound); anything else stays the decoder's refusal (a bug).
     fn too_large(&self, e: crate::codec::DecodeRefusal) -> Refusal {
@@ -7116,12 +8322,20 @@ impl Doc {
             return Refusal::Decode(e);
         }
         match e {
-            D::CountOverBound { bound } => Refusal::ChangeTooLarge { bound },
+            D::CountOverBound { bound } => Refusal::ChangeTooLarge {
+                bound,
+                over: None,
+                remedy: crate::refusal::Remedy::NotApplicable,
+            },
             D::FrameTooLarge => Refusal::ChangeTooLarge {
                 bound: "frame_bytes",
+                over: None,
+                remedy: crate::refusal::Remedy::NotApplicable,
             },
             D::Amplification => Refusal::ChangeTooLarge {
                 bound: "alloc_per_input_byte",
+                over: None,
+                remedy: crate::refusal::Remedy::NotApplicable,
             },
             other => Refusal::Decode(other),
         }
@@ -7233,7 +8447,22 @@ impl Doc {
         let lamport = plan.lamport;
         let parents = plan.parents.clone();
         let mut seq = start;
-        let mut segs: Vec<(u64, Segment)> = Vec::new();
+        // The list is sized up front, not doubled as it fills, counted first by one rule: a text
+        // hunk makes one delete segment when it deletes and one insert segment when it inserts
+        // (row C's n one-scalar replacements: 2n segments, its list exactly its length). An edit
+        // whose deletes cross several pieces, or with structured edits, grows it as before; one
+        // whose segments `push_seg` joins holds the difference until the run is built.
+        let want_segs: usize = edits
+            .iter()
+            .map(|e| match e {
+                Edit::Text { hunks, .. } => hunks
+                    .iter()
+                    .map(|h| usize::from(h.end > h.start) + usize::from(!h.insert.is_empty()))
+                    .sum(),
+                _ => 0,
+            })
+            .sum();
+        let mut segs: Vec<(u64, Segment)> = Vec::with_capacity(want_segs);
         let mut t = Touched::default();
         // `defer`: the text-layer writes, made once the store has taken the change
         let mut hides: Vec<(usize, RawId, u64)> = Vec::new();
@@ -7491,6 +8720,7 @@ impl Doc {
                 merges: Vec::new(),
                 peer_signals: Vec::new(),
                 split_parts: Vec::new(),
+                solo: self.config.single_replica,
             });
         }
         let build = phase_guard!(EditBuildRun);
@@ -7505,15 +8735,40 @@ impl Doc {
         } else {
             lamport
         };
-        let runs = self.split_for_placement(agent, start, lamport, first_parents, segs, meta)?;
+        // An action too large for one frame under the door's placement bound is written as
+        // several changes, each within it (`place_fits`), so every peer admits each one; one
+        // change otherwise. `whole`: one update holds them all.
+        let (runs, whole) =
+            self.action_runs(agent, start, lamport, first_parents, segs, meta, &merges)?;
         // debug and test builds: every run written here names at
         // most one parent on each agent's line (`MPCE-E1000`)
         #[cfg(debug_assertions)]
         for r in merges.iter().chain(runs.as_slice()) {
             crate::graph::check::assert_written_one_per_line(r);
         }
-        let run_wires = runs.wire_forms();
-        let merge_wires: Vec<EventRun> = merges.iter().cloned().map(wire_form).collect();
+        // single-replica mode: nobody to send the change to, so no update is encoded and no part is
+        // cut, here or below. Each run still has to fit a frame: the document may leave the mode, and
+        // a peer is then sent the runs as written
+        let solo = self.config.single_replica;
+        if solo {
+            for r in runs.as_slice() {
+                self.run_fits_a_frame(r, &self.author_limits())?;
+            }
+        }
+        // the runs' wire forms: what the op log holds (when resident) and what a peer is sent.
+        // An edit whose every run is its own wire form, written in the body's order (default
+        // options: no provenance, no restores, no group or tags), makes no copy of them: the
+        // update, the parts and the op log read the body's runs, the op log after the append.
+        // Anything else is copied, as before.
+        let many = matches!(runs, Placed::Many(_));
+        let wanted = !(solo && !self.resident);
+        let own_wire = wanted && own_wire_forms(&merges, runs.as_slice());
+        let (run_wires, merge_wires) = if !wanted || own_wire {
+            (Placed::Many(Vec::new()), Vec::new())
+        } else {
+            let merge_wires: Vec<EventRun> = merges.iter().cloned().map(wire_form).collect();
+            (runs.wire_forms(), merge_wires)
+        };
         drop(build);
         // the local size check (E980): the update and its record are encoded under the decoders'
         // own `Limits` before anything is written (the deferred writes below come after); the
@@ -7545,25 +8800,48 @@ impl Doc {
                 len: next - f,
             },
         };
+        let rb = phase!(
+            EditBodyOf,
+            body_of(&self.texts.names, merges.into_iter().chain(runs).collect())?
+        );
         // the whole action's wire runs, the update's body (the merges, then the runs): made only
-        // where they are read (the two encoders, the test builds' paired check, the cut)
+        // where they are read (the two encoders, the test builds' paired check, the cut), each
+        // with the root names its segments index (the body's own, for the body's runs)
         let all_wires = || -> Vec<EventRun> {
+            if own_wire {
+                return rb.runs.clone();
+            }
             merge_wires
                 .iter()
                 .cloned()
                 .chain(run_wires.as_slice().iter().cloned())
                 .collect()
         };
-        let rb = phase!(
-            EditBodyOf,
-            body_of(&self.texts.names, merges.into_iter().chain(runs).collect())?
-        );
+        let wire_names: &[String] = if own_wire {
+            rb.roots.as_slice()
+        } else {
+            self.texts.names.as_slice()
+        };
+        // the body's root `i` is the document's `back[i]`, for the op log's runs after the append
+        let back: Vec<u32> = if own_wire && self.resident {
+            rb.roots
+                .iter()
+                .map(|n| {
+                    let i = self.texts.names.iter().position(|m| m == n);
+                    i.and_then(|i| u32::try_from(i).ok()).ok_or(bug("root map"))
+                })
+                .collect::<R<_>>()?
+        } else {
+            Vec::new()
+        };
         let limits = self.author_limits();
         // encode once: an edit with default options has no group, tags or
         // provenance, so its record body is the update's body and one pass makes both, as `apply`'s
         // does. Anything else, and anything the paired encoder refuses, takes the two encoders
-        // below: the same bytes, and the refusal for what's too large (E980)
-        let tried_once = edit_encodes_once(opts);
+        // below: the same bytes, and the refusal for what's too large (E980).
+        // An action one update can't hold has none: its record holds the whole change (decoded
+        // under `Limits::record_limits`), and a peer gets the parts below
+        let tried_once = !solo && whole && edit_encodes_once(opts);
         let once = if tried_once {
             self.store
                 .next_record()
@@ -7579,26 +8857,64 @@ impl Doc {
         } else {
             None
         };
-        let (update, encoded) = match once {
-            Some((u, e)) => (u, Some(e)),
-            None => (
-                phase!(
-                    EditEncodeUpdate,
-                    encode::update(&body_of(&self.texts.names, all_wires())?, &limits)
-                        .map_err(|e| self.too_large(e))?
-                ),
-                None,
-            ),
+        // nobody to send to: the record alone, in one pass; what that pass doesn't take, the append
+        // below encodes in full
+        let alone = if solo && whole && edit_encodes_once(opts) {
+            self.store.next_record().and_then(|(at, epoch)| {
+                let record = self.store.encode_record_alone(&rb, at, epoch, &limits);
+                record.ok().map(|r| (at, epoch, r))
+            })
+        } else {
+            None
         };
+        let (update, encoded) = match once {
+            Some((u, e)) => (Some(u), Some(e)),
+            None if solo || !whole => (None, alone),
+            None => {
+                let u = phase!(
+                    EditEncodeUpdate,
+                    encode::update(&body_of(wire_names, all_wires())?, &limits)
+                );
+                match u {
+                    Ok(u) => (Some(u), None),
+                    // the runs' own bytes pass a frame that their segments alone fit
+                    Err(DecodeRefusal::FrameTooLarge) if many => (None, None),
+                    Err(e) => return Err(self.too_large(e)),
+                }
+            }
+        };
+        if !solo && update.is_none() {
+            if own_wire {
+                // the action's runs among the body's (its merges each fit)
+                for r in rb
+                    .runs
+                    .iter()
+                    .filter(|r| !r.segments.iter().any(Segment::is_merge))
+                {
+                    self.run_fits_a_frame_in(wire_names, r, &limits)?;
+                }
+            } else {
+                for r in run_wires.as_slice() {
+                    self.run_fits_a_frame(r, &limits)?;
+                }
+            }
+        }
         let paired = encoded.is_some();
-        let split_parts = match &run_wires {
-            Placed::One(_) => Vec::new(),
-            Placed::Many(_) => cut_parts_keyed(
-                &self.texts.names,
-                all_wires(),
-                &self.config.limits,
-                &self.store.graph.pset_key,
-            )?,
+        let cut = || {
+            cut_parts_keyed(wire_names, all_wires(), &limits, &self.store.graph.pset_key).map_err(
+                |e| match e {
+                    Refusal::Decode(d) => self.too_large(d),
+                    e => e,
+                },
+            )
+        };
+        let split_parts = match &update {
+            _ if solo => Vec::new(),
+            _ if !many => Vec::new(),
+            // several runs that are still one frame at every receiver (a long paste's): the part is
+            // `update` itself too. Test builds: the parts' own cut says the same.
+            Some(u) if one_frame(&rb, u, &self.store.graph.pset_key) => Vec::new(),
+            _ => cut()?,
         };
         // the append's undo log, for a commit fault's poisoned reads (`graph::undo`)
         self.store.arm_undo();
@@ -7606,21 +8922,33 @@ impl Doc {
         if appended.is_err() {
             self.store.disarm_undo();
         }
-        let record = match appended {
-            Err(Refusal::Decode(e)) => return Err(self.too_large(e)),
+        let (record, given) = match appended {
+            Err(e @ Refusal::Decode(_)) => return Err(self.record_too_large(e)),
             other => other?,
         };
         // (the two encoders accepted what the paired one refused: a bug, in every debug build)
         debug_assert!(
-            paired || !tried_once,
+            paired || !tried_once || update.is_none(),
             "the paired encoder refused an edit the two encoders took"
         );
         // the commit: the store has taken the change, so nothing below refuses (only an invariant
-        // failure, MPCE-E990, can: see `Doc::committed`)
-        let wires = if self.resident {
-            Some((merge_wires, run_wires))
-        } else {
-            None
+        // failure, MPCE-E990, can: see `Doc::committed`). The op log's runs: the body the store
+        // gave back, its roots the document's again, or the copy
+        let (wires, lost) = match (self.resident, own_wire, given) {
+            (false, _, _) => (None, false),
+            (true, false, _) => (Some((merge_wires, run_wires)), false),
+            (true, true, Some(body)) => {
+                let mut runs = body.runs;
+                for r in &mut runs {
+                    for s in r.segments.iter_mut().filter(|s| !s.is_merge()) {
+                        if let Some(&root) = s.root().and_then(|i| back.get(i as usize)) {
+                            set_root(s, root);
+                        }
+                    }
+                }
+                (Some((Vec::new(), Placed::Many(runs))), false)
+            }
+            (true, true, None) => (None, true),
         };
         let deferred = EditWrites {
             hides,
@@ -7629,6 +8957,9 @@ impl Doc {
             agent: a,
         };
         let (applied, stable_record) = self.committed(|d| {
+            if lost {
+                return Err(bug("an own edit's body not given back"));
+            }
             let applied = if hunks {
                 d.edit_writes(deferred, t, &before)
             } else {
@@ -7654,7 +8985,8 @@ impl Doc {
             ids,
             at: self.store.graph.applied,
             split_parts,
-            update: Some(update),
+            solo,
+            update,
             record: Some(record),
             stable_record,
             applied,
@@ -8249,7 +9581,160 @@ fn sr_graph_version() -> GraphVersion {
     }
 }
 
+/// A Swap catch-up polls its cancel flag once per this many records (each one read, one decode,
+/// one MAC check and one seal: well under 50 ms for 64 records at the record size limits).
+const SWAP_POLL_RECORDS: u64 = 64;
+
+/// A Swap re-seal's run ([`Doc::swap_reseal_from`]): the new generation's index of its first
+/// record, the re-sealed records, each one's old index, checksum and kind, and the old chain's
+/// link the walk carried to (kept only when the round succeeds), and the
+/// build's index commit stepped over each record's old (index, checksum, kind) (kept likewise).
+type SwapResealedRun = (
+    RecordIndex,
+    Vec<Canonical>,
+    Vec<crate::history::CaughtEntry>,
+    store::CarriedLink,
+    [u8; 32],
+);
+
+/// A Swap replay's scratch ([`Doc::swap_replay_scratch`]): the document, its frame and the
+/// replayed changes' stashed digests.
+type SwapScratch = (
+    Box<Doc>,
+    Vec<(u64, u64)>,
+    u64,
+    crate::history::ReplayedDigests,
+);
+
+struct ReplayFrame<'a> {
+    frame: &'a mut Vec<(u64, u64)>,
+    frame_at: &'a mut u64,
+    stash: &'a mut crate::history::ReplayedDigests,
+}
+
 impl Doc {
+    /// [`Engine::load`] without its single-replica end: the text layer's `kids_s` are kept (a
+    /// Swap build's loaded document, whose catch-up and delta records are judged by rule C as
+    /// a load's replay judges them; `Doc::stage_cut` drops them after the install).
+    pub(crate) fn load_keeping_kids_s(
+        schema: Schema,
+        config: Config,
+        records: &dyn RecordSource,
+        cancel: Option<&crate::history::CutCancel>,
+    ) -> Result<(Self, LoadReport), LoadFailure> {
+        lp_span!(Load);
+        span!(LoadTotal);
+        bench_tag!("Doc::load");
+        check_floor(&config.limits).map_err(|refusal| LoadFailure {
+            refusal,
+            record: None,
+            valid_prefix: 0,
+        })?;
+        check_part_cap(&config.limits).map_err(|refusal| LoadFailure {
+            refusal,
+            record: None,
+            valid_prefix: 0,
+        })?;
+        let names = text_roots(&schema).map_err(|refusal| LoadFailure {
+            refusal,
+            record: None,
+            valid_prefix: 0,
+        })?;
+        let bounds = store::LoadBounds {
+            raise: crate::erase::load_raise_of(config.load_walk_per_record),
+            resident_cap: config.resident_cap,
+            cancel,
+        };
+        // an empty source is a new native store: required bit 3 and the host's
+        // nonce, as `new` makes (`MPCE-E566` with no secret, `MPCE-E582` without a valid nonce); the host
+        // writes its `header_record()` as record 0 before anything else
+        if records.is_empty() {
+            let doc = Doc::new(schema, config).map_err(|refusal| LoadFailure {
+                refusal,
+                record: Some(RecordIndex(0)),
+                valid_prefix: 0,
+            })?;
+            return Ok((
+                doc,
+                LoadReport {
+                    records: 0,
+                    upgraded: false,
+                    stable_record: None,
+                },
+            ));
+        }
+        // record 1 comes back as the store's pass verified it, for the replay
+        let (mut store, report, verified) = swph_acc!(
+            "ld.store_pass",
+            lp!(
+                StorePass,
+                store::load_keyed(
+                    config.digest_key.clone(),
+                    config.store_secret.as_ref(),
+                    &config.limits,
+                    config.epoch,
+                    records,
+                    bounds
+                )
+            )
+        )?;
+        // MPCE-E1040: a store saved in single-replica form (record
+        // 1's graph section version 4, as the pass verified it) keeps no per-writer chain for its
+        // floored agents, so it opens only in the mode; nothing was opened. Planted (tests only,
+        // never shipped): the multi-writer load is let through.
+        if !config.single_replica && !false {
+            if let Some(v) = &verified {
+                if matches!(
+                    crate::store::found_version(v.bytes()),
+                    Ok(Some(GraphVersion::V4))
+                ) {
+                    return Err(LoadFailure {
+                        refusal: Refusal::SingleReplicaStore,
+                        record: Some(RecordIndex(1)),
+                        valid_prefix: 1,
+                    });
+                }
+            }
+        }
+        store.graph.resident_cap = config.resident_cap;
+        let mut doc = swph_acc!(
+            "ld.fresh",
+            lp!(Fresh, Doc::fresh(schema, config, names, store))
+        )
+        .map_err(|refusal| LoadFailure {
+            refusal,
+            record: None,
+            valid_prefix: 0,
+        })?;
+        doc.resident = false;
+        swph_acc!(
+            "ld.replay",
+            lp!(Replay, doc.replay(records, verified, cancel))
+        )?;
+        doc.store.end_replay();
+        // a store with an S record loads with its S (the latest S record's, which
+        // the store's pass set), compacted below it as `set_stable` compacts: one definition, run once
+        // here (the pass took the records with S's floor, without compacting)
+        if doc.store.s_record() != 0 {
+            let ids = doc.store.graph.stable_frontier();
+            let j = RecordIndex(doc.store.s_record());
+            lp!(AdvanceStable, doc.advance_stable(&ids, records)).map_err(|refusal| {
+                LoadFailure {
+                    refusal,
+                    record: Some(j),
+                    valid_prefix: j.0,
+                }
+            })?;
+        }
+        let mut report = report;
+        report.stable_record = doc.sr_lift(records).map_err(|refusal| LoadFailure {
+            refusal,
+            record: None,
+            valid_prefix: records.len(),
+        })?;
+        Ok((doc, report))
+    }
+
     fn checkpoint_body_at(
         &self,
         records: &dyn RecordSource,
@@ -8262,7 +9747,7 @@ impl Doc {
             g.deferred_units
                 .add(crate::graph::work::units(read, 0, g.charge_m()));
         }
-        let body = match self.sr_compacted(records, &owed)? {
+        let body = match self.sr_compacted(records, &owed, None)? {
             Some((w, units)) => {
                 g.ckpt_compaction.add(units);
                 w.checkpoint_body_of(&owed, v)?
@@ -8287,10 +9772,14 @@ impl Doc {
     /// reads a source its parent may have written past (`exact` false), which a settle from the
     /// records would refuse.
     /// Returns the copy and the work units its step spent (the compaction's per-change charge).
+    /// The Swap's build (only: `cancel` `Some`) polls its cancel inside the copy's text collapse,
+    /// every [`crate::history::CANCEL_POLL_STRIDE`] runs (`CancelWalk::Compaction`, `MPCE-E1082`;
+    /// the copy dropped, this document unchanged); every other writer passes `None`.
     fn sr_compacted(
         &self,
         records: &dyn RecordSource,
         owed: &SettledDigests,
+        cancel: Option<&crate::history::CutCancel>,
     ) -> R<Option<Scratch>> {
         let g = &self.store.graph;
         let skip = false;
@@ -8299,19 +9788,24 @@ impl Doc {
         }
         let head: Vec<RawId> = g.frontier.iter().copied().collect();
         let s_at_head = g.stable_frontier() == head;
-        let mut w = self.twin();
-        // (an owed one only: `Graph::settle_digest` leaves every other digest as it is)
-        for (&(a, seq), d) in owed {
-            w.store.graph.settle_digest(RawId::new(a, seq), *d);
-        }
+        let mut w = swph_acc!("pre.twin", self.twin());
+        // (an owed one only: `Graph::settle_digest` leaves every other digest as it is; the
+        // Swap's cancel polled every CANCEL_POLL_STRIDE digests, a cancel dropping the copy)
+        swph_acc!(
+            "pre.settle_owed",
+            Doc::settle_owed_on(&mut w, owed, cancel)?
+        );
         let units0 = w.store.graph.work_total;
-        let moved = w.advance_stable_with(&head, records, true, false)?;
+        let moved = swph_acc!(
+            "pre.advance_stable",
+            w.advance_stable_with(&head, records, None, true, false, cancel)?
+        );
         if s_at_head && !moved.is_empty() {
             return Err(bug("a checkpoint's compaction moved S"));
         }
         // S moved on the copy only: its text follows, as the lift's step has it (`Doc::stable_step`)
         if !moved.is_empty() {
-            w.texts.on_stable_advanced(&moved);
+            swph_acc!("pre.on_stable_advanced", w.texts.on_stable_advanced(&moved));
         }
         let units = w.store.graph.work_total.saturating_sub(units0);
         Ok(Some((w, units)))
@@ -8344,6 +9838,7 @@ impl Doc {
         Ok(Retained {
             graph: doc.store.graph,
             texts: doc.texts,
+            structs: None,
         })
     }
 
@@ -8375,6 +9870,7 @@ impl Doc {
         let Retained {
             mut graph,
             mut texts,
+            structs: _,
         } = *st;
         // the live-only fields, the compaction meter included (the cut's units already added)
         graph.carry_live(&self.store.graph);
@@ -8388,14 +9884,21 @@ impl Doc {
         } else {
             std::mem::replace(&mut self.texts, texts)
         };
-        cut.retired = Some(Box::new(Retained { graph, texts }));
+        cut.retired = Some(Box::new(Retained {
+            graph,
+            texts,
+            structs: None,
+        }));
         self.sr_check_kids_at_rest("the idle adopt's swap");
     }
 
     fn fplus_forced_load(&mut self, cut: &mut Cut, done: &CutAdopted) {
         let recs = cut.records().unwrap_or_default();
-        let src = GenRecords(recs, &done.resealed);
-        let loaded = Doc::load(self.schema.clone(), self.config.clone(), &src);
+        let loaded = Doc::load(
+            self.schema.clone(),
+            self.config.clone(),
+            &GenRecords(recs, &done.resealed),
+        );
         let doc = match loaded {
             Ok((doc, rep)) if rep.stable_record.is_none() => doc,
             other => {
@@ -8407,19 +9910,9 @@ impl Doc {
                 return;
             }
         };
-        let mut graph = doc.store.graph;
-        let mut texts = doc.texts;
-        graph.carry_live(&self.store.graph);
-        for (i, rt) in texts.roots.iter_mut().enumerate() {
-            let live = texts.names.get(i).and_then(|n| self.texts.index(n));
-            if let Some(live) = live.and_then(|j| self.texts.roots.get(j)) {
-                rt.carry_live(live);
-            }
-        }
-        let graph = std::mem::replace(&mut self.store.graph, graph);
-        let texts = std::mem::replace(&mut self.texts, texts);
-        cut.retired = Some(Box::new(Retained { graph, texts }));
+        let r = self.swap_install(doc);
         self.sr_check_kids_at_rest("the forced adopt's load");
+        cut.retired = Some(Box::new(r));
     }
 
     /// Whether the checkpoint writer TIERS agent `a`:
@@ -8453,6 +9946,662 @@ impl Doc {
             && !g
                 .frontier
                 .contains(&RawId::new(a, p.next.saturating_sub(1)))
+    }
+
+    /// Every digest of `owed` settled on the working copy `w` (an owed one only:
+    /// `Graph::settle_digest` leaves every other digest as it is). The Swap's build (only:
+    /// `cancel` `Some`) polls its cancel every [`crate::history::CANCEL_POLL_STRIDE`] digests
+    /// (`CancelWalk::SettleOwed`, `MPCE-E1082`; the caller drops the copy).
+    fn settle_owed_on(
+        w: &mut Doc,
+        owed: &SettledDigests,
+        cancel: Option<&crate::history::CutCancel>,
+    ) -> R<()> {
+        use crate::history::{stride_tick, CancelWalk};
+        let mut ticks = 0u64;
+        for (&(a, seq), d) in owed {
+            stride_tick(cancel, &mut ticks, CancelWalk::SettleOwed)?;
+            w.store.graph.settle_digest(RawId::new(a, seq), *d);
+        }
+        Ok(())
+    }
+
+    /// The Swap's pre-encode copy: `Doc::sr_compacted`'s working copy, its tiered agents in the
+    /// form `Doc::load` of the cut gives them ([`Doc::apply_cut_tiering`] at the cut's version),
+    /// and the work units the compaction spent. `None` where `sr_compacted` gives none (the
+    /// document itself is what the cut encodes). Every build: the Swap's Stage B
+    /// (`CutJob::build`) is its product caller. `cancel` is polled inside the compaction
+    /// (`Doc::sr_compacted`; `None` in the parity rows).
+    pub(crate) fn swap_pre_encode(
+        &self,
+        records: &dyn RecordSource,
+        owed: &SettledDigests,
+        cancel: Option<&crate::history::CutCancel>,
+    ) -> R<Option<Scratch>> {
+        let Some((mut w, units)) = self.sr_compacted(records, owed, cancel)? else {
+            return Ok(None);
+        };
+        let v = w.ckpt_version(true);
+        swph_acc!("pre.tiering", w.apply_cut_tiering(v));
+        Ok(Some((w, units)))
+    }
+
+    /// The Swap's multi-writer pre-encode copy (the target-S compaction):
+    /// a twin with every digest of `owed` settled on its graph first (so
+    /// its cut-state digest equals the staged load's, where every checkpoint change loads Known or
+    /// Erased), then every change wholly in the current S compacted, S unmoved, whatever the
+    /// compaction switch (a settle window moved S with it off) and the amortized rule say: the
+    /// text below the new C collapses first (`cancel` polled every
+    /// [`crate::history::CANCEL_POLL_STRIDE`] runs, `CancelWalk::Compaction`, as in
+    /// [`Doc::sr_compacted`]), then the graph compacts. Its tiered agents are then in the form
+    /// `Doc::load` of the cut gives them ([`Doc::apply_cut_tiering`]). Returns the copy and the
+    /// work units the compaction spent. A refusal drops the copy; this document is unchanged.
+    pub(crate) fn swap_pre_encode_mw(
+        &self,
+        owed: &SettledDigests,
+        cancel: Option<&crate::history::CutCancel>,
+    ) -> R<Scratch> {
+        let mut w = swph_acc!("pre.twin", self.twin());
+        swph_acc!(
+            "pre.settle_owed",
+            Doc::settle_owed_on(&mut w, owed, cancel)?
+        );
+        let units0 = w.store.graph.work_total;
+        if let Some(plan) = swph_acc!("pre.plan_compact_to_s", w.store.graph.plan_compact_to_s()) {
+            if let Some(cs) = &plan.compacts {
+                // one count across the roots, as an S step's collapse
+                let mut ticks = 0u64;
+                for rt in &mut w.texts.roots {
+                    swph_acc!("pre.collapse", rt.collapse(cs, cancel, &mut ticks)?);
+                }
+            }
+            // every owed digest was settled above: one the compaction drops still owed is a fault
+            swph_acc!("pre.plan_settled", w.store.graph.plan_settled(&plan)?);
+            swph_acc!(
+                "pre.commit_compact_to_s",
+                w.store.graph.commit_compact_to_s(plan, cancel)?
+            );
+        }
+        let units = w.store.graph.work_total.saturating_sub(units0);
+        let v = w.ckpt_version(true);
+        swph_acc!("pre.tiering", w.apply_cut_tiering(v));
+        Ok((w, units))
+    }
+
+    /// The Swap's Stage B ([`CutJob::build`]), off the edit path: on the job's copy `d`, the
+    /// owed digests (and, archiving, the dropped records' sealed pieces) are read from `old`,
+    /// which is dropped before the compaction and the encoding; then the pre-encode copy
+    /// ([`Doc::swap_pre_encode`]), the base records encoded from it as `Engine::cut` encodes
+    /// them, its cut-state digest, version and applied position, and the copy dropped. `cancel`
+    /// is polled between the steps (`MPCE-E1082`, nothing kept).
+    ///
+    /// A multi-writer document's copy is compacted to its current S
+    /// ([`Doc::swap_pre_encode_mw`], the target-S compaction); single-replica mode's
+    /// is `Doc::sr_compacted`'s.
+    pub(crate) fn swap_build<S: RecordSource>(
+        job: CutJob,
+        old: S,
+        cancel: &crate::history::CutCancel,
+    ) -> R<crate::history::EncodedCut> {
+        let CutJob {
+            doc: d,
+            records,
+            commit,
+            ..
+        } = job;
+        swph_scope!("build");
+        cancel.poll()?;
+        // the read polls the cancel; a cancel drops `old` on the way out
+        let (owed, _) = swph!(
+            "all_owed",
+            d.store.all_owed_polled(&old, false, Some(cancel))?
+        );
+        swph!("drop_old", drop(old));
+        cancel.poll()?;
+        // the owed digests are settled on the copy before its S step, so the step reads no
+        // record: an empty source (a read would refuse, never pass). Multi-writer: the copy is
+        // always made, so the owed digests are settled on what the cut-state digest reads
+        let pre = if d.config.single_replica {
+            swph!(
+                "pre_encode_sw",
+                d.swap_pre_encode(&store::MemSource(Vec::new()), &owed, Some(cancel))?
+            )
+        } else {
+            Some(swph!(
+                "pre_encode_mw",
+                d.swap_pre_encode_mw(&owed, Some(cancel))?
+            ))
+        };
+        cancel.poll()?;
+        let (w, units) = match pre {
+            Some((w, units)) => (Some(w), units),
+            None => (None, 0),
+        };
+        let src = w.as_ref().unwrap_or(&d);
+        let mut cut = swph!("encode", d.swap_encode(src, owed, cancel)?);
+        cut.compaction_units = units;
+        cancel.poll()?;
+        let pre_cut_digest = swph!(
+            "cut_state_digest",
+            src.cut_state_digest_cancellable(cancel)?
+        );
+        let (pre_version, pre_applied) = (src.version(), src.applied_through());
+        let (old_chain, schema, config) =
+            (d.store.swap_chain(), d.schema.clone(), d.config.clone());
+        // the pre-encode copy and the job's copy go before the cut is handed back
+        swph!("drop_pre_encode_copy", drop(w));
+        swph!("drop_job_copy", drop(d));
+        cancel.poll()?;
+        Ok(crate::history::EncodedCut {
+            cut,
+            records,
+            commit,
+            pre_cut_digest,
+            pre_version,
+            pre_applied,
+            old_chain,
+            schema,
+            config,
+        })
+    }
+
+    /// [`crate::history::EncodedCut::verify_staged`]: the staged generation loaded from the
+    /// host's bytes, and its state checked against the pre-encode copy's.
+    pub(crate) fn swap_verify<S: RecordSource>(
+        e: crate::history::EncodedCut,
+        staged: S,
+        cancel: &crate::history::CutCancel,
+    ) -> R<crate::history::BuiltCut> {
+        use crate::refusal::CutReadbackReason as Why;
+        swph_scope!("verify");
+        cancel.poll()?;
+        let crate::history::EncodedCut {
+            mut cut,
+            records,
+            commit,
+            pre_cut_digest,
+            pre_version,
+            pre_applied,
+            old_chain,
+            schema,
+            config,
+        } = e;
+        let failed = |reason: Why| Refusal::CutReadbackFailed { reason };
+        let loaded = swph!(
+            "load_staged",
+            Doc::load_keeping_kids_s(schema, config, &staged, Some(cancel))
+        );
+        // the staged bytes go at once: the loaded document is what goes on
+        drop(staged);
+        let (doc, rep) = loaded.map_err(|f| {
+            // a cancel seen inside the load's walks is the cancel, not a read-back fault
+            if f.refusal == Refusal::CutCancelled {
+                Refusal::CutCancelled
+            } else {
+                failed(Why::Load(Box::new(f)))
+            }
+        })?;
+        debug_assert_eq!(
+            doc.store.owed_change_count(),
+            0,
+            "the staged load holds owed changes"
+        );
+        cut.records = Vec::new();
+        // the cut's settled digests go with them: the stage installs the
+        // loaded document's store, which holds them, and settles nothing on the old store
+        cut.settled = Default::default();
+        if rep.stable_record.is_some() {
+            return Err(failed(Why::StableBehindHead));
+        }
+        cancel.poll()?;
+        if swph!(
+            "cut_state_digest",
+            doc.cut_state_digest_cancellable(cancel)?
+        ) != pre_cut_digest
+            || doc.version() != pre_version
+            || doc.applied_through() != pre_applied
+        {
+            return Err(failed(Why::StateMismatch));
+        }
+        cancel.poll()?;
+        let frame = doc.store.graph.stable_marks();
+        let frame_at = doc.store.s_record();
+        // the old chain's link at the build's last covered record, stepped once; each
+        // catch-up carries it on
+        let old_link = doc.store.swap_old_link(&old_chain, records);
+        Ok(crate::history::BuiltCut {
+            cut,
+            frame,
+            frame_at,
+            doc: Some(Box::new(doc)),
+            covered: records,
+            rounds: 0,
+            resealed: Vec::new(),
+            caught: Vec::new(),
+            commit,
+            old_chain,
+            old_link,
+            spent: false,
+            retired: None,
+            retired_index: None,
+            replayed_digests: crate::history::ReplayedDigests::new(),
+        })
+    }
+
+    /// [`crate::history::BuiltCut::catch_up`]: the old generation's records from the build's
+    /// covered count on, re-sealed for the new generation on the loaded document's chain
+    /// ([`Doc::swap_reseal_from`]), then replayed onto a scratch copy of the loaded document
+    /// ([`Doc::swap_replay_scratch`]) off the edit path. Whole or nothing: the build takes the
+    /// round only when every record re-sealed and applied.
+    pub(crate) fn swap_catch_up(
+        built: &mut crate::history::BuiltCut,
+        old: &dyn RecordSource,
+        cancel: &crate::history::CutCancel,
+    ) -> R<crate::history::CutDeltaBatch> {
+        swph_scope!("catch_up");
+        cancel.poll()?;
+        if built.spent {
+            return Err(Refusal::WrongReplica);
+        }
+        let len = old.len();
+        let (start_index, records, caught, old_link, commit) = swph!(
+            "reseal_from",
+            Doc::swap_reseal_from(built, old, Some(cancel))?
+        );
+        cancel.poll()?;
+        if !records.is_empty() {
+            let (d, frame, frame_at, stash) = swph!(
+                "replay_scratch",
+                Doc::swap_replay_scratch(built, start_index.0, &records, Some(cancel))?
+            );
+            swph!("drop_prev_doc", built.doc = Some(d));
+            built.frame = frame;
+            built.frame_at = frame_at;
+            built.replayed_digests = stash;
+            // the old chain's link, carried forward only now the round succeeded (a
+            // refused or cancelled round leaves it where it was)
+            built.old_link = old_link;
+            built.caught.extend(caught);
+            built.commit = commit;
+            built.covered = len;
+        }
+        built.rounds += 1;
+        Ok(crate::history::CutDeltaBatch {
+            start_index,
+            records,
+            covered_old_records: built.covered,
+        })
+    }
+
+    /// The Swap's re-seal (a catch-up round's, or Stage C's delta): the old generation's records
+    /// from the build's covered count to `old`'s end, read, verified under the old chain and
+    /// re-sealed for the new generation on the loaded document's chain (`Store::swap_reseal`),
+    /// with each one's old index, checksum and kind. Takes nothing. The new generation's index
+    /// of the first record comes back with them. A cancel, if any, is polled every
+    /// [`SWAP_POLL_RECORDS`] records.
+    fn swap_reseal_from(
+        built: &crate::history::BuiltCut,
+        old: &dyn RecordSource,
+        cancel: Option<&crate::history::CutCancel>,
+    ) -> R<SwapResealedRun> {
+        let doc = built
+            .doc
+            .as_deref()
+            .ok_or(bug("a Swap build without its loaded document"))?;
+        let cut = &built.cut;
+        let n = cut
+            .proof
+            .map(|p| p.records())
+            .ok_or(Refusal::WrongReplica)?;
+        let from = built.covered;
+        if from < n {
+            return Err(bug("a Swap build covers fewer records than its cut"));
+        }
+        // the new generation's index of a kept record, and of the S record a kept stamped log
+        // record names: `Store::adopt_cut`'s map
+        let base = cut.kept.len() as u64;
+        let (s_from, s_cut) = (cut.s_from, cut.s_record);
+        let s_map = |s: u64| -> Option<u64> {
+            if s >= n {
+                Some(s - n + base)
+            } else if s == 0 {
+                (s_cut == 0).then_some(0)
+            } else {
+                (s == s_from && s_cut != 0).then_some(s_cut)
+            }
+        };
+        let len = old.len();
+        let mut links = doc.store.swap_links();
+        let mut records = Vec::new();
+        let mut caught = Vec::new();
+        // a copy of the old chain's carried link: the build's own moves on only with the round
+        let mut old_link = built.old_link.clone();
+        // the build's index commit, stepped here off the lock, likewise kept only with the round
+        let mut commit = built.commit;
+        for j in from..len {
+            // a poll per SWAP_POLL_RECORDS records: each is one read, one decode, one MAC check
+            // and one seal, so the polls stay well inside 50 ms apart
+            if let Some(c) = cancel.filter(|_| (j - from).is_multiple_of(SWAP_POLL_RECORDS)) {
+                c.poll()?;
+            }
+            let at = base + (j - n);
+            let (r, crc, kind) = doc.store.swap_reseal(
+                old,
+                (&built.old_chain, &mut old_link),
+                j,
+                links.as_mut(),
+                at,
+                &s_map,
+            )?;
+            records.push(r);
+            commit = crate::store::index_commit_step(&commit, j, crc, kind);
+            caught.push((j, crc, kind));
+        }
+        Ok((
+            RecordIndex(base + (from - n)),
+            records,
+            caught,
+            old_link,
+            commit,
+        ))
+    }
+
+    /// The Swap's replay, whole or nothing: `records` (new-generation indices from `start`, the
+    /// ones [`Doc::swap_reseal_from`] made) applied one by one as the load would have
+    /// (`Doc::replay_one_record`), never a reload, onto a scratch copy of the build's document
+    /// and frame (`Doc::clone_same_identity`, copy on write), a cancel (if any) polled before
+    /// every record. The scratch document and frame come back only when every record applied,
+    /// and `built.resealed` then holds `records` after its own; on a refusal (a fault: the
+    /// records are the ones this build re-sealed, `MPCE-E1084`) or a cancel (`MPCE-E1082`) the
+    /// scratch is dropped and the build is as it was.
+    fn swap_replay_scratch(
+        built: &mut crate::history::BuiltCut,
+        start: u64,
+        records: &[Canonical],
+        cancel: Option<&crate::history::CutCancel>,
+    ) -> R<SwapScratch> {
+        let mut d = swph!(
+            "clone_same_identity",
+            Box::new(
+                built
+                    .doc
+                    .as_deref()
+                    .ok_or(bug("a Swap build without its loaded document"))?
+                    .clone_same_identity(),
+            )
+        );
+        let (mut frame, mut frame_at) = swph!("clone_frame", (built.frame.clone(), built.frame_at));
+        let mut stash = swph!("clone_stash", built.replayed_digests.clone());
+        let k0 = built.resealed.len();
+        swph!(
+            "resealed_extend",
+            built.resealed.extend(records.iter().cloned())
+        );
+        let src = store::MemSource(Vec::new());
+        let replayed = swph!(
+            "replay_loop",
+            d.replay_swap_records(
+                start,
+                records,
+                &src,
+                &mut ReplayFrame {
+                    frame: &mut frame,
+                    frame_at: &mut frame_at,
+                    stash: &mut stash,
+                },
+                cancel,
+            )
+        );
+        match replayed {
+            Ok(()) => Ok((d, frame, frame_at, stash)),
+            Err(refusal) => {
+                built.resealed.truncate(k0);
+                if refusal == Refusal::CutCancelled {
+                    return Err(refusal);
+                }
+                Err(Refusal::CutReadbackFailed {
+                    reason: crate::refusal::CutReadbackReason::Load(Box::new(LoadFailure {
+                        refusal,
+                        record: None,
+                        valid_prefix: 0,
+                    })),
+                })
+            }
+        }
+    }
+
+    fn swap_s_behind(&self) -> bool {
+        if !self.config.single_replica {
+            return false;
+        }
+        let head: Vec<RawId> = self.store.graph.frontier.iter().copied().collect();
+        self.store.graph.stable_frontier() != head
+    }
+
+    /// Changes above S, as Stage C's precondition reads them (`Meter::changes_above_s`). Test
+    /// builds may set it ([`STAGE_ABOVE_S`]): single-replica mode holds none at a stage (S at
+    /// the head); a multi-writer document holds whatever lies above its S.
+    fn swap_above_s(&self) -> u64 {
+        self.store.graph.resident_runs()
+    }
+
+    /// The loaded document `doc` (the new generation's state) installed in place of this
+    /// document's graph, text roots and structured roots, the live-only fields carried over
+    /// (`Graph::carry_live`, `RootText::carry_live`, `Structs::carry_live`). The replaced state,
+    /// for the host to drop off the edit path. O(agents + roots).
+    fn swap_install(&mut self, doc: Doc) -> Retained {
+        let mut graph = doc.store.graph;
+        graph.carry_live(&self.store.graph);
+        let graph = std::mem::replace(&mut self.store.graph, graph);
+        let (texts, structs) = self.swap_install_roots(doc.texts, doc.structs);
+        Retained {
+            graph,
+            texts,
+            structs: Some(structs),
+        }
+    }
+
+    /// Stage C's install: the caught-up document `doc` installed whole,
+    /// its store in place of this document's (`Store::swap_stage_install`: only the O(1) live
+    /// fields carried, nothing of the old store settled or rewritten) and its text and
+    /// structured roots as [`Doc::swap_install`] installs them. The replaced state and the
+    /// replaced index, for the host to drop off the edit path. O(agents + roots).
+    fn swap_install_store(
+        &mut self,
+        doc: Doc,
+        cut: &crate::history::Cut,
+    ) -> (Retained, store::RetiredIndex) {
+        let (graph, index) = self.store.swap_stage_install(doc.store, cut);
+        let (texts, structs) = self.swap_install_roots(doc.texts, doc.structs);
+        (
+            Retained {
+                graph,
+                texts,
+                structs: Some(structs),
+            },
+            index,
+        )
+    }
+
+    /// `texts` and `structs` (a loaded document's) installed in place of this document's, the
+    /// live-only fields carried over (`RootText::carry_live`, `Structs::carry_live`). The
+    /// replaced ones.
+    fn swap_install_roots(&mut self, mut texts: Texts, mut structs: Structs) -> (Texts, Structs) {
+        for (i, rt) in texts.roots.iter_mut().enumerate() {
+            let live = texts.names.get(i).and_then(|n| self.texts.index(n));
+            if let Some(live) = live.and_then(|j| self.texts.roots.get(j)) {
+                rt.carry_live(live);
+            }
+        }
+        structs.carry_live(&self.structs);
+        let texts = std::mem::replace(&mut self.texts, texts);
+        let structs = std::mem::replace(&mut self.structs, structs);
+        (texts, structs)
+    }
+
+    /// The Swap's incremental replay: one new-generation record `sealed` at
+    /// index `at` (re-sealed by this document's chain) applied to this loaded document as
+    /// `Doc::load` would have applied it, in O(record): the store takes it as a load's pass does;
+    /// an S record moves the replay's frame (`frame`, `frame_at`: S's marks and record, carried
+    /// between calls) and the text layer, then settles as a load's end does; a change record is
+    /// judged under the frame (`check_text`, `check_struct`) and integrated (`integrate_quiet`).
+    /// `src` is read for nothing ([`Doc::swap_replay_scratch`] gives none). `MPCE-E568` on a
+    /// record that is no change or S record; another refusal leaves the document part-applied
+    /// (the caller drops it).
+    fn replay_one_record(
+        &mut self,
+        at: u64,
+        sealed: &Canonical,
+        src: &dyn RecordSource,
+        rf: &mut ReplayFrame<'_>,
+    ) -> R<()> {
+        // the store takes the record with the graph's compaction switch off, as a load's pass
+        // takes it (the switch is off until `Doc::load`'s end): an S record only moves S there,
+        // and the compacting step is the S step below, which settles the owed digests from the
+        // stash first. Left on (a loaded document's switch is the config's), the take's own S
+        // move would compact with those digests still owed and refuse (multi-writer)
+        let on = std::mem::replace(&mut self.store.graph.compaction, false);
+        let taken = swph_acc!("replay.take", self.store.swap_take(at, sealed, src));
+        self.store.graph.compaction = on;
+        let rec = taken?;
+        let named = match &rec.body {
+            RecordBody::Stable { .. } => {
+                for (s, advanced) in self.store.take_s_advances() {
+                    frame_advance(rf.frame, rf.frame_at, s, &advanced);
+                    swph_acc!(
+                        "replay.stable.on_advanced",
+                        self.texts.on_stable_advanced(&advanced)
+                    );
+                }
+                let ids = self.store.graph.stable_frontier();
+                swph_acc!(
+                    "replay.stable.advance",
+                    self.advance_stable_from(&ids, src, Some(&mut *rf.stash))?
+                );
+                return Ok(());
+            }
+            RecordBody::StampedLog { stable, .. } => stable.0,
+            _ => 0,
+        };
+        if named != *rf.frame_at {
+            return Err(Refusal::LoadCheck {
+                record: RecordIndex(at),
+            });
+        }
+        let body = store::log_body(rec.body).ok_or(Refusal::LoadCheck {
+            record: RecordIndex(at),
+        })?;
+        let runs: Vec<&EventRun> = body.runs.iter().collect();
+        let frame: &[(u64, u64)] = rf.frame;
+        let in_s = |id: RawId| frame_in_s(frame, id);
+        swph_acc!(
+            "replay.check_text",
+            self.check_text(&body.roots, &runs, OpOrigin::Store, false, &in_s, None)?
+        );
+        swph_acc!(
+            "replay.check_struct",
+            self.check_struct(&body.roots, &runs, OpOrigin::Store, false, None, &in_s)?
+        );
+        swph_acc!(
+            "replay.integrate",
+            self.integrate_quiet(&body.roots, &runs)?
+        );
+        if self.config.compaction && !self.config.single_replica {
+            swph_acc!("replay.stash", self.store.stash_replayed(body, rf.stash)?);
+        }
+        Ok(())
+    }
+    /// [`Doc::replay_one_record`] over `records` (new-generation indices from `start`), with the
+    /// build's frame and stash: the catch-up's and Stage C's one path.
+    fn replay_swap_records(
+        &mut self,
+        start: u64,
+        records: &[Canonical],
+        src: &dyn RecordSource,
+        rf: &mut ReplayFrame<'_>,
+        cancel: Option<&crate::history::CutCancel>,
+    ) -> R<()> {
+        for (k, r) in records.iter().enumerate() {
+            if let Some(c) = cancel {
+                c.poll()?;
+            }
+            self.replay_one_record(start + k as u64, r, src, rf)?;
+        }
+        Ok(())
+    }
+
+    /// The Swap's base records: what `Engine::cut` encodes on this document (`self`, the job's
+    /// copy: its sections, seal and header), its graph and text from `w` (the pre-encode copy,
+    /// or this document where there is none) with the owed digests `owed`.
+    /// `cancel` is polled every [`crate::history::CANCEL_POLL_STRIDE`] runs written
+    /// (`CancelWalk::Encode`, `MPCE-E1082`, nothing kept).
+    fn swap_encode(
+        &self,
+        w: &Doc,
+        owed: SettledDigests,
+        cancel: &crate::history::CutCancel,
+    ) -> R<Cut> {
+        let v = self.ckpt_version(true);
+        let (text, sealed) = if self.structs.is_empty() {
+            // a text-only document: the streamed writer, as `cut` takes there
+            let (open, text) = w.stream_open(&owed, v, Some(cancel))?;
+            (text, self.seal_open(vec![open], true)?)
+        } else {
+            let c = w.checkpoint_body_of_c(&owed, v, Some(cancel))?;
+            let (c, roots) = self.with_sections(c)?;
+            let text = store::CutText {
+                at: c.at,
+                root_names: c.roots.iter().map(|r| r.name.clone()).collect(),
+                changes: c.changes.len() as u64,
+                doc_bytes: c.doc_bytes,
+            };
+            (text, self.checkpoint_records_with(c, roots, true)?)
+        };
+        let h = self.cut_header();
+        let header = encode::record(
+            &Record::new(self.store.epoch(), RecordBody::Header(h.clone())),
+            &self.config.limits,
+        )
+        .map_err(Refusal::Decode)?;
+        self.store.make_cut(text, h, header, sealed, owed)
+    }
+
+    /// Each agent the checkpoint writer tiers at version `v` ([`Doc::tiers`], the one rule) put
+    /// in the form `Doc::load` gives it from the written checkpoint: a wholly compacted agent (no
+    /// listed change) leaves the agents for the floor (its prefix's next and top lamport, M as the
+    /// version writes it), its compacted changes counted in the floor's; a returning agent's
+    /// floor with listed changes stays as it is (the load revives it so: `Graph::push_entry`).
+    /// Then C's latest position is recounted over the prefixes left, as the load's restore counts
+    /// it, and the positions' cursor and the heap as the load sets them. The checkpoint written
+    /// from it is the same bytes (the writer reads a tiered agent from either place).
+    fn apply_cut_tiering(&mut self, v: GraphVersion) {
+        let tiered: Vec<u64> = self
+            .store
+            .graph
+            .agents
+            .iter()
+            .filter(|(a, l)| self.tiers(**a, l, v) && l.entries.is_empty())
+            .map(|(a, _)| *a)
+            .collect();
+        let flags = v == GraphVersion::V4;
+        let g = &mut self.store.graph;
+        for a in tiered {
+            let Some(p) = g.agents.remove(&a).and_then(|l| l.pfx) else {
+                continue;
+            };
+            let f = crate::graph::compact::Floor::new(p.next, p.top_lamport, flags && p.c_max);
+            g.floor.insert(a, f);
+            g.floor_changes = g.floor_changes.saturating_add(p.changes);
+        }
+        let cmax = g
+            .agents
+            .iter()
+            .map(|(_, l)| l.prefix().max_at.get())
+            .max()
+            .unwrap_or(0);
+        g.compacted_max_at = cmax;
+        g.prefix = (0, g.prefix_tops());
+        g.heap = g.recount_heap();
     }
 
     fn ckpt_floor(&self, v: GraphVersion, each: &mut dyn FnMut(CheckpointFloorEntry)) -> R<()> {
@@ -8602,6 +10751,17 @@ impl Doc {
     /// The checkpoint body of this document's graph and text roots as they stand, each owed
     /// content digest taken from `owed` ([`Doc::checkpoint_body`]'s).
     fn checkpoint_body_of(&self, owed: &SettledDigests, v: GraphVersion) -> R<Checkpoint> {
+        self.checkpoint_body_of_c(owed, v, None)
+    }
+
+    /// [`Doc::checkpoint_body_of`] with the Swap's cancel (its build's encoding only) polled every
+    /// [`crate::history::CANCEL_POLL_STRIDE`] runs exported (`CancelWalk::Encode`, `MPCE-E1082`).
+    fn checkpoint_body_of_c(
+        &self,
+        owed: &SettledDigests,
+        v: GraphVersion,
+        cancel: Option<&crate::history::CutCancel>,
+    ) -> R<Checkpoint> {
         self.ckpt_holds_its_version(v)?;
         let g = &self.store.graph;
         let mut prefixes = Vec::new();
@@ -8609,11 +10769,12 @@ impl Doc {
         let mut changes = Vec::new();
         self.ckpt_changes(owed, &mut |c| changes.push(c))?;
         let mut roots = Vec::new();
+        let mut ticks = 0u64;
         for (i, rt) in self.texts.roots.iter().enumerate() {
             if self.texts.is_text(i) {
                 roots.push(CheckpointRoot::new(
                     self.texts.name(i)?.to_owned(),
-                    export_root(rt)?,
+                    export_root_c(rt, cancel, &mut ticks)?,
                 ));
             }
         }
@@ -8689,12 +10850,12 @@ impl Doc {
             g.deferred_units
                 .add(crate::graph::work::units(read, 0, g.charge_m()));
         }
-        let (open, text) = match self.sr_compacted(records, &owed)? {
+        let (open, text) = match self.sr_compacted(records, &owed, None)? {
             Some((w, units)) => {
                 g.ckpt_compaction.add(units);
-                w.stream_open(&owed, v)?
+                w.stream_open(&owed, v, None)?
             }
-            None => self.stream_open(&owed, v)?,
+            None => self.stream_open(&owed, v, None)?,
         };
         Ok((open, text, owed))
     }
@@ -8709,8 +10870,9 @@ impl Doc {
         &self,
         owed: &SettledDigests,
         v: GraphVersion,
+        cancel: Option<&crate::history::CutCancel>,
     ) -> R<(Canonical, store::CutText)> {
-        self.stream_open_verified(owed, v)
+        self.stream_open_verified(owed, v, cancel)
     }
 
     /// [`Doc::stream_open`]'s record, streamed and verified by the full decoder's own walk.
@@ -8718,6 +10880,7 @@ impl Doc {
         &self,
         owed: &SettledDigests,
         v: GraphVersion,
+        cancel: Option<&crate::history::CutCancel>,
     ) -> R<(Canonical, store::CutText)> {
         use crate::codec::engine_internal::ckpt_write::{checked, record, StreamError};
         self.ckpt_holds_its_version(v)?;
@@ -8728,7 +10891,7 @@ impl Doc {
             .min(l.record_bytes);
         let lp = ckpt_write_limits(&l, part);
         let epoch = self.store.epoch();
-        let feed = BodyFeed::new(self, owed, v);
+        let feed = BodyFeed::new(self, owed, v).cancelled_by(cancel);
         let streamed = record(&feed, epoch).map_err(|e| match e {
             StreamError::Feed(r) => r,
             StreamError::SizePass { .. } => bug("the streamed checkpoint's size pass"),
@@ -8834,6 +10997,75 @@ impl Doc {
         }
         let (text, roots) = self.with_sections(self.checkpoint_body_at(records, true, v)?.0)?;
         self.checkpoint_records_with(text, roots, cut)
+    }
+
+    /// `e` with its remedy when it is a purge's `MPCE-E980` bound `checkpoint` (nothing taken): the
+    /// remedy [`Doc::checkpoint_remedy`] gives for `targets`. Any other refusal as it was.
+    fn with_remedy(
+        &self,
+        e: Refusal,
+        records: &dyn RecordSource,
+        targets: &store::purge::Targets,
+    ) -> Refusal {
+        match e {
+            Refusal::ChangeTooLarge {
+                bound: "checkpoint",
+                over,
+                ..
+            } => Refusal::ChangeTooLarge {
+                bound: "checkpoint",
+                over,
+                remedy: self.checkpoint_remedy(records, targets),
+            },
+            e => e,
+        }
+    }
+
+    /// The remedy for an erasure of `targets` refused `MPCE-E980` bound `checkpoint`, nothing
+    /// taken: the one function `Engine::purge` and `Engine::rewrite_after` ask.
+    /// [`Remedy::CutFirst`] where record 1 as a cut writes it now, with the erasure applied, is
+    /// within `record_bytes` ([`store::purge::cut_makes_room`]); [`Remedy::NeedsNewerFormat`]
+    /// where it isn't. [`Remedy::NotKnownHere`] where that isn't computed, since its premise, a cut
+    /// adopted before the erasure, isn't there: a purge's rewrite is pending (`rewrite_after`'s
+    /// case, always: the purge was applied, its erasure of the earlier records is owed, and
+    /// `adopt_cut` refuses `MPCE-E568` until that rewrite finishes; `purge`'s when an earlier
+    /// rewrite is still owed), the cut itself refuses, or its record 1 doesn't read back.
+    ///
+    /// [`Remedy::CutFirst`]: crate::refusal::Remedy::CutFirst
+    /// [`Remedy::NeedsNewerFormat`]: crate::refusal::Remedy::NeedsNewerFormat
+    /// [`Remedy::NotKnownHere`]: crate::refusal::Remedy::NotKnownHere
+    fn checkpoint_remedy(
+        &self,
+        records: &dyn RecordSource,
+        targets: &store::purge::Targets,
+    ) -> crate::refusal::Remedy {
+        use crate::refusal::Remedy;
+        if !self.store.pending().is_empty() {
+            return Remedy::NotKnownHere;
+        }
+        let Some(r1) = self.cut_record1(records) else {
+            return Remedy::NotKnownHere;
+        };
+        match store::purge::cut_makes_room(r1.as_bytes(), targets, &self.config.limits) {
+            Some(true) => Remedy::CutFirst,
+            Some(false) => Remedy::NeedsNewerFormat,
+            None => Remedy::NotKnownHere,
+        }
+    }
+
+    /// Record 1 as [`Doc::cut`] writes it now, by its writers (the streamed one for a text-only
+    /// document), sealed, nothing written or changed; `None` where they refuse.
+    fn cut_record1(&self, records: &dyn RecordSource) -> Option<Canonical> {
+        let v = self.ckpt_version(true);
+        let sealed = if self.structs.is_empty() {
+            let (open, _, _) = self.checkpoint_streamed(records, false, v).ok()?;
+            self.seal_open(vec![open], true).ok()?
+        } else {
+            let (c, _) = self.checkpoint_body_at(records, false, v).ok()?;
+            let (c, roots) = self.with_sections(c).ok()?;
+            self.checkpoint_records_with(c, roots, true).ok()?
+        };
+        sealed.into_iter().next()
     }
 
     fn with_sections(
@@ -9129,8 +11361,19 @@ pub(crate) fn largest_piece(c: &Checkpoint) -> usize {
 }
 
 fn export_root(rt: &RootText) -> R<Vec<CheckpointRun>> {
+    export_root_c(rt, None, &mut 0)
+}
+
+/// [`export_root`] with the Swap's cancel polled every [`crate::history::CANCEL_POLL_STRIDE`]
+/// runs exported (`ticks` the walk's count across the roots; `CancelWalk::Encode`, `MPCE-E1082`).
+fn export_root_c(
+    rt: &RootText,
+    cancel: Option<&crate::history::CutCancel>,
+    ticks: &mut u64,
+) -> R<Vec<CheckpointRun>> {
     let mut runs = Vec::with_capacity(usize::try_from(rt.runs()).map_err(|_| bug("run count"))?);
     rt.export_each(|r| {
+        crate::history::stride_tick(cancel, ticks, crate::history::CancelWalk::Encode)?;
         runs.push(export_run(r)?);
         Ok(())
     })?;
@@ -9144,6 +11387,11 @@ pub(crate) struct BodyFeed<'a> {
     v: GraphVersion,
     /// The text roots' indexes, in name order (the struct body's `roots`).
     roots: Vec<usize>,
+    /// The Swap's cancel (its build's encoding only), polled every
+    /// [`crate::history::CANCEL_POLL_STRIDE`] runs fed (`CancelWalk::Encode`, `MPCE-E1082`).
+    cancel: Option<&'a crate::history::CutCancel>,
+    /// The runs fed so far, every pass (the stride poll's count).
+    ticks: std::cell::Cell<u64>,
 }
 
 impl<'a> BodyFeed<'a> {
@@ -9156,7 +11404,15 @@ impl<'a> BodyFeed<'a> {
             owed,
             v,
             roots,
+            cancel: None,
+            ticks: std::cell::Cell::new(0),
         }
+    }
+
+    /// The feed with the Swap's cancel polled in its runs (`None`: never polled).
+    fn cancelled_by(mut self, cancel: Option<&'a crate::history::CutCancel>) -> BodyFeed<'a> {
+        self.cancel = cancel;
+        self
     }
 
     /// The text roots' names, in the record's order (what a cut's index needs: `store::CutText`).
@@ -9208,10 +11464,18 @@ impl crate::codec::engine_internal::ckpt_write::CkptFeed for BodyFeed<'_> {
     fn runs(&self, i: usize, each: &mut dyn FnMut(&CheckpointRun)) -> R<()> {
         let k = *self.roots.get(i).ok_or(bug("a feed's root"))?;
         let rt = self.doc.texts.roots.get(k).ok_or(bug("a feed's root"))?;
-        rt.export_each(|r| {
+        let mut ticks = self.ticks.get();
+        let fed = rt.export_each(|r| {
+            crate::history::stride_tick(
+                self.cancel,
+                &mut ticks,
+                crate::history::CancelWalk::Encode,
+            )?;
             each(&export_run(r)?);
             Ok(())
-        })
+        });
+        self.ticks.set(ticks);
+        fed
     }
 }
 
@@ -9744,6 +12008,19 @@ impl Doc {
     /// with no collapsed run is rebuilt and checked whole, so it takes these checks alone with no
     /// proof (`None`).
     fn texts_from_checkpoint(&self, c: &Checkpoint, own: Option<&OwnStore>) -> R<Texts> {
+        self.texts_from_checkpoint_s(c, own, None)
+    }
+
+    /// [`Doc::texts_from_checkpoint`] with the Swap's cancel (its staged load only) polled every
+    /// [`crate::history::CANCEL_POLL_STRIDE`] runs classified (`CancelWalk::LoadCheckpoint`,
+    /// `MPCE-E1082`, nothing built kept).
+    fn texts_from_checkpoint_s(
+        &self,
+        c: &Checkpoint,
+        own: Option<&OwnStore>,
+        cancel: Option<&crate::history::CutCancel>,
+    ) -> R<Texts> {
+        let mut ticks = 0u64;
         if own.is_none() && c.roots.iter().any(|r| r.runs.iter().any(|x| x.collapsed)) {
             return Err(Refusal::StoreSecretMissing);
         }
@@ -9821,6 +12098,11 @@ impl Doc {
             {
                 lp_span!(TxClassify);
                 for run in &root.runs {
+                    crate::history::stride_tick(
+                        cancel,
+                        &mut ticks,
+                        crate::history::CancelWalk::LoadCheckpoint,
+                    )?;
                     let first = raw(run.start);
                     let last = RawId::new(
                         first.agent,
@@ -10026,7 +12308,10 @@ impl Doc {
         entry: &[u8],
         own: Option<&OwnStore>,
         records: u64,
+        cancel: Option<&crate::history::CutCancel>,
     ) -> Result<Texts, StreamFail> {
+        // the Swap's cancel, polled every CANCEL_POLL_STRIDE runs streamed (MPCE-E1082)
+        let mut ticks = 0u64;
         let bad = || {
             StreamFail::Check(Refusal::LoadCheck {
                 record: RecordIndex(1),
@@ -10118,6 +12403,12 @@ impl Doc {
             {
                 lp_span!(TxCollapsed);
                 while let Some(run) = cur.next_run().map_err(StreamFail::Decode)? {
+                    crate::history::stride_tick(
+                        cancel,
+                        &mut ticks,
+                        crate::history::CancelWalk::LoadCheckpoint,
+                    )
+                    .map_err(StreamFail::Check)?;
                     let first = raw(run.start);
                     let last = RawId::new(
                         first.agent,
@@ -10500,6 +12791,32 @@ impl Doc {
         }
     }
 
+    /// The Swap's scratch copy: this document as it stands, the SAME identity
+    /// (`Store::clone_same_identity`: no new replica number, fork proof unchanged), copy on
+    /// write. A catch-up round and a stage's delta replay onto it, and it replaces the build's
+    /// document only when the whole replay succeeded.
+    fn clone_same_identity(&self) -> Doc {
+        debug_assert!(
+            self.poisoned.is_none(),
+            "SWAP-SCRATCH: a poisoned document copied"
+        );
+        Doc {
+            schema: self.schema.clone(),
+            config: self.config.clone(),
+            texts: self.texts.clone(),
+            structs: self.structs.clone(),
+            store: self.store.clone_same_identity(),
+            ops: self.ops.clone(),
+            resident: self.resident,
+            live: Arc::new(()),
+            list_walk: crate::lists::PlaceWalk::default(),
+            refusals: self.refusals.clone(),
+            // a Swap build's document commits nothing (`Doc::committed`), so is never poisoned
+            poisoned: None,
+            switch: self.switch,
+        }
+    }
+
     /// A fork at the earlier version `v` (`Engine::fork`): a replica holding
     /// exactly the closure of `v`, **continuing this document's apply positions** (its
     /// next change takes `applied_through() + 1` here). Its store starts with a checkpoint of
@@ -10626,10 +12943,17 @@ impl Doc {
             store.take_checkpoint(cp)?;
             None
         };
-        let mut ops = OpLog::default();
-        runs.into_iter().for_each(|r| {
-            ops.insert(RawId::new(r.agent.get(), r.seq.get()), Arc::new(r));
-        });
+        // single-replica mode keeps no op log (as `Doc::fresh`)
+        let resident = !self.config.single_replica;
+        let ops = if resident {
+            let mut ops = OpLog::default();
+            runs.into_iter().for_each(|r| {
+                ops.insert(RawId::new(r.agent.get(), r.seq.get()), Arc::new(r));
+            });
+            ops
+        } else {
+            OpLog::default()
+        };
         let mut f = Doc {
             schema: self.schema.clone(),
             config: self.config.clone(),
@@ -10637,7 +12961,7 @@ impl Doc {
             structs: d.structs,
             store,
             ops,
-            resident: true,
+            resident,
             live: Arc::new(()),
             list_walk: crate::lists::PlaceWalk::default(),
             refusals: self.refusals.clone(),

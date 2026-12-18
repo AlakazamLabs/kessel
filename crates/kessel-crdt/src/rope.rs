@@ -1058,7 +1058,9 @@ impl Steps {
 }
 
 /// Rule C's charge for a Side::Left placement whose R is in S. Fixed, so it is a
-/// function of the op and S alone and every replica charges alike (E960 is a verdict). 256 in a
+/// function of the op and S alone and every replica charges alike: the refusal this charge leads to
+/// (E960) is the same on every replica. That holds for the placement's charge, not for the graph's
+/// walks: what a walk visits can depend on the order a replica applied the changes in. 256 in a
 /// release build, 136 in a test build. Any other judgment with something in S is charged 1.
 const RULEC_CHARGE: u64 = 2 * MAX_LEAF_RUNS as u64 + 128;
 
@@ -2833,6 +2835,9 @@ impl RootText {
         let mut first = true;
         // whether the leaf is over a bound (until a put says otherwise, as `rebalance` would check)
         let mut over = true;
+        // where the next piece's text goes: found by the first put, then moved on by each piece's
+        // bytes (nothing else writes the leaf between two puts)
+        let mut byte_at = None;
         for p in &seg.pieces {
             // long live pieces in runs of at most MAX_RUN scalars
             let mut k = 0u64;
@@ -2861,11 +2866,10 @@ impl RootText {
                     None
                 };
                 first = false;
-                over = phase!(
+                let (is_over, end) = phase!(
                     RopePut,
                     self.put(
-                        lab,
-                        ri,
+                        (lab, ri, byte_at),
                         id,
                         take,
                         chunk,
@@ -2879,12 +2883,19 @@ impl RootText {
                         }
                     )?
                 );
+                over = is_over;
                 crate::engine::commit_point()?;
+                byte_at = Some(end);
                 ri += 1;
                 id = add(id, take);
                 k += take;
             }
         }
+        let check = true;
+        debug_assert!(
+            !check || byte_at.is_none_or(|b| self.leaf(lab).is_ok_and(|l| l.byte_start(ri) == b)),
+            "the byte position after an insert's last piece"
+        );
         // merge the new runs with their neighbours where they continue each other (from the
         // right, so the indices still to visit don't move), in one write to the leaf
         let ids = &mut self.ids;
@@ -2979,6 +2990,113 @@ impl RootText {
         out
     }
 
+    /// `cut_state_digest`'s text part (every build; `engine_cut_digest.rs`): what
+    /// `RootText::observe` reads, streamed into `f` with nothing collected: the text, every
+    /// element in list order (live, explicit placement, right origin, provenance root, collapsed
+    /// bits as every behavioural reader reads them), the explicit children per (side, parent) in
+    /// sibling order, the counts and the collapse marks. Per element, so how runs and leaves are
+    /// split is set aside.
+    pub(crate) fn digest_into(
+        &self,
+        f: &mut crate::engine::cut_digest::Feed,
+    ) -> Result<(), crate::refusal::Refusal> {
+        // the guard written out (`engine_cut_digest.rs`'s docs): read are `leaves`, `ids`,
+        // `kids`, `bytes`, `elems`, `col_elems` and `col_upto`; every other field is set aside by
+        // name
+        let RootText {
+            leaves: _,
+            ids: _,
+            kids: _,
+            bytes: _,
+            elems: _,
+            col_elems: _,
+            col_upto: _,
+            labs: _,
+            kids_heap: _,
+            tour: _,
+            walk: _,
+            walk_cap: _,
+            s_marks: _,
+            kids_s: _,
+            kids_s_off: _,
+            hidden: _,
+            s_work: _,
+            rulec_steps: _,
+            rulec_work: _,
+            #[cfg(debug_assertions)]
+                bits_seen: _,
+        } = self;
+        f.tag(b"text");
+        let mut streamed = 0u64;
+        for (_, leaf) in self.leaves.iter() {
+            f.tick()?;
+            f.raw(leaf.text.as_bytes());
+            streamed += leaf.text.len() as u64;
+        }
+        f.u64(streamed);
+        f.tag(b"elements");
+        for (_, leaf) in self.leaves.iter() {
+            for r in leaf.runs.iter() {
+                for n in 0..r.len {
+                    let id = add(r.id, n);
+                    f.item()?;
+                    f.put(&id);
+                    f.put(&r.vis);
+                    let Some((k, e)) = self.ent_of(id) else {
+                        f.u8(0);
+                        continue;
+                    };
+                    digest_fields!(
+                        &e,
+                        Ent {
+                            read: [place, ro, prov, col],
+                            excluded: [len, leaf]
+                        }
+                    );
+                    f.u8(1);
+                    let first = k == id;
+                    // the right bit as every behavioural reader reads it (`right_below_c`), so
+                    // where runs are cut doesn't show
+                    let right = e.col & COL != 0 && right_below_c(id, k, e.len, e.col);
+                    let col = (e.col & COL)
+                        | if first { e.col & COL_LEFT } else { 0 }
+                        | if right { COL_RIGHT } else { 0 };
+                    match if first { e.place } else { None } {
+                        Some(p) => {
+                            f.u8(1);
+                            f.put(&p.parent);
+                            f.u8(match p.side {
+                                Side::Left => 0,
+                                Side::Right => 1,
+                            });
+                        }
+                        None => f.u8(0),
+                    }
+                    f.put(&e.ro);
+                    f.put(&self.prov_of(id));
+                    f.u8(col);
+                }
+            }
+        }
+        f.end();
+        f.tag(b"explicit children");
+        for (k, s) in self.kids.iter() {
+            f.item()?;
+            f.put(&k);
+            for x in s.iter() {
+                f.item()?;
+                f.put(&x);
+            }
+            f.end();
+        }
+        f.end();
+        f.u64(self.bytes);
+        f.u64(self.elems);
+        f.u64(self.col_elems);
+        f.put(&self.col_upto);
+        Ok(())
+    }
+
     /// Test builds: this root as the state digest reads it. A tour is derived, and when one is
     /// built isn't state: replicas build at different moments, and a refused update may build one
     /// and keep it on the restored state (`Doc::restore`).
@@ -3071,20 +3189,20 @@ impl RootText {
         Ok(())
     }
 
-    /// Insert one run at (`lab`, `ri`) (`ent.leaf` is set here). Whether the leaf is now over
-    /// a bound ([`RootText::rebalance`]'s test).
+    /// Insert one run at run `ri` of leaf `lab` (`ent.leaf` is set here), its text at byte `bs` of the
+    /// leaf: where the run before it ends (`None`: found here, from every run before it). Whether the
+    /// leaf is now over a bound ([`RootText::rebalance`]'s test), and the byte after the text put.
     fn put(
         &mut self,
-        lab: u64,
-        ri: usize,
+        (lab, ri, bs): (u64, usize, Option<usize>),
         id: RawId,
         len: u64,
         text: Option<&str>,
         ent: Ent,
-    ) -> R<bool> {
+    ) -> R<(bool, usize)> {
         let bytes = text.map_or(0, str::len) as u64;
-        let (over, num) = self.with_leaf(lab, |leaf| {
-            let bs = leaf.byte_start(ri);
+        let (over, num, end) = self.with_leaf(lab, |leaf| {
+            let bs = bs.unwrap_or_else(|| leaf.byte_start(ri));
             if let Some(t) = text {
                 // a small fixed step of room, not doubling: a live document's leaves stay as they
                 // grow (an eighth at least, for a paste landing in one leaf before it splits)
@@ -3108,6 +3226,7 @@ impl RootText {
                 leaf.runs.len() > 1
                     && (leaf.runs.len() > MAX_LEAF_RUNS || leaf.text.len() > MAX_LEAF_BYTES),
                 leaf.num,
+                bs + bytes as usize,
             ))
         })?;
         // no placement: an implicit continuation with its parent's right origin (or a collapsed
@@ -3132,7 +3251,7 @@ impl RootText {
         if text.is_none() {
             self.note_hidden(id, id.seq.saturating_add(len));
         }
-        Ok(over)
+        Ok((over, end))
     }
 
     /// Hide elements `id .. id + len` (a delete or a purge). Returns the live runs it hid,
@@ -3319,7 +3438,15 @@ impl RootText {
     /// its side; a resident child left on a collapsed element becomes explicit; collapsed runs
     /// join. Bits only ever go clear → set (asserted in debug builds). O(runs collapsed ×
     /// (log n + leaf)), amortized with the graph's compaction. Returns the runs collapsed.
-    pub(crate) fn collapse(&mut self, cs: &[(u64, u64)]) -> R<u64> {
+    /// The Swap's cancel (`cancel`, `ticks` the walk's count across its roots) is polled every
+    /// [`crate::history::CANCEL_POLL_STRIDE`] runs of the plan's pass, before any run collapses
+    /// (`MPCE-E1082`: the caller puts the splits back, as for any refusal here).
+    pub(crate) fn collapse(
+        &mut self,
+        cs: &[(u64, u64)],
+        cancel: Option<&crate::history::CutCancel>,
+        ticks: &mut u64,
+    ) -> R<u64> {
         let in_c = |id: RawId| {
             cs.binary_search_by_key(&id.agent, |x| x.0)
                 .ok()
@@ -3346,18 +3473,23 @@ impl RootText {
                     grown.push(e.leaf);
                 }
             }
-            todo.extend(
-                self.ids
-                    .range_from(RawId::new(a, from))
-                    .take_while(|(k, _)| k.agent == a && k.seq < next)
-                    .filter(|(_, e)| e.col & COL == 0)
-                    .map(|(k, _)| k),
-            );
+            // polled per run walked (one agent may hold every run: sw)
+            for (k, e) in self
+                .ids
+                .range_from(RawId::new(a, from))
+                .take_while(|(k, _)| k.agent == a && k.seq < next)
+            {
+                crate::history::stride_tick(cancel, ticks, crate::history::CancelWalk::Compaction)?;
+                if e.col & COL == 0 {
+                    todo.push(k);
+                }
+            }
         }
         let g_write = phase_guard!(ClPlan);
         // their bits, from the tree as it is (children collapsing in this batch included)
         let mut plan: Vec<(RawId, Ent, u8)> = Vec::with_capacity(todo.len());
         for first in &todo {
+            crate::history::stride_tick(cancel, ticks, crate::history::CancelWalk::Compaction)?;
             let e = self.ids.get(*first).ok_or(bug("run without its entry"))?;
             let last = add(*first, e.len - 1);
             let mut col = COL;
@@ -3376,6 +3508,7 @@ impl RootText {
         // collapse them: out of their parents' children, placement and right origin gone
         let mut parents: Vec<(RawId, Side)> = Vec::new();
         for (first, e, col) in &plan {
+            crate::history::stride_tick(cancel, ticks, crate::history::CancelWalk::Compaction)?;
             match e.place {
                 Some(pl) => {
                     self.remove_kid(pl.side, pl.parent, *first, e.ro)?;
@@ -3426,6 +3559,7 @@ impl RootText {
         // a child collapsing joins the tree below C: its parent (collapsed now or before, C
         // being down-closed) has a child on that side there
         for (p, side) in parents {
+            crate::history::stride_tick(cancel, ticks, crate::history::CancelWalk::Compaction)?;
             let (k, e) = self.ent_of(p).ok_or(bug("a collapsed element's parent"))?;
             if e.col & COL == 0 {
                 return Err(bug("a child in C of a resident parent"));
@@ -3445,6 +3579,7 @@ impl RootText {
         let g_write = phase_guard!(ClImplicit);
         // a resident implicit child of an element that collapsed becomes explicit
         for (first, e, _) in &plan {
+            crate::history::stride_tick(cancel, ticks, crate::history::CancelWalk::Compaction)?;
             let l = add(*first, e.len - 1);
             let n = add(l, 1);
             let Some((k, ne)) = self.ent_of(n) else {
@@ -3466,6 +3601,7 @@ impl RootText {
         let g_write = phase_guard!(ClJoin);
         // collapsed runs join
         for (first, _, _) in &plan {
+            crate::history::stride_tick(cancel, ticks, crate::history::CancelWalk::Compaction)?;
             if !self.ids.contains_key(*first) {
                 continue;
             }

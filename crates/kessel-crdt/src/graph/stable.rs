@@ -139,6 +139,7 @@ impl Graph {
     }
 
     pub(crate) fn d_hat_pair(&self, base: &[RawId]) -> DPair {
+        bench_count!(DHatPair, base.len());
         let held = self.pure_held(base, true);
         (
             self.d_hat_prime_from(held, true),
@@ -371,11 +372,36 @@ impl Graph {
 
     /// `Engine::set_stable`'s second half: the compaction switch, S and C move. Can't refuse.
     pub(crate) fn commit_stable(&mut self, plan: StablePlan) -> Moved {
+        let r = self.commit_stable_polled(plan, None);
+        debug_assert!(r.is_ok(), "an unpolled S step refused");
+        r.unwrap_or_default()
+    }
+
+    /// [`Graph::commit_stable`] on the Swap's throw-away pre-encode copy (only: `cancel` `Some`;
+    /// the live `set_stable` takes the unpolled form, which never refuses): its cancel polled
+    /// every [`crate::history::CANCEL_POLL_STRIDE`] pieces and changes of the advance and the
+    /// compaction, one count (`CancelWalk::CommitStable`, `MPCE-E1082`). A cancel leaves the
+    /// graph part moved: the caller drops the copy, never keeps it.
+    pub(crate) fn commit_stable_polled(
+        &mut self,
+        plan: StablePlan,
+        cancel: Option<&crate::history::CutCancel>,
+    ) -> Result<Moved, Refusal> {
+        use crate::history::CancelWalk;
+        let mut ticks = 0u64;
         self.compaction = plan.compaction;
         #[cfg(debug_assertions)]
         let before = self.compacted;
-        let moved = self.apply_advance(plan.adv);
-        self.maybe_compact();
+        let moved = swph_acc!(
+            "cs.advance",
+            self.apply_advance_polled(plan.adv, cancel, &mut ticks)
+        )?;
+        if self.compaction_fires(self.stable_changes) {
+            swph_acc!(
+                "cs.compact",
+                self.compact_polled(cancel, &mut ticks, CancelWalk::CommitStable)
+            )?;
+        }
         #[cfg(debug_assertions)]
         {
             assert_eq!(
@@ -391,7 +417,47 @@ impl Graph {
                 );
             }
         }
-        moved
+        Ok(moved)
+    }
+
+    /// The Swap's multi-writer target-S compaction, planned: S stays
+    /// where it is and every change wholly in S compacts, whatever the amortized rule
+    /// (`compaction_fires`) or the compaction switch says (a settle window's S moved with it off).
+    /// The plan names the owed digests it drops and C as it will be, as an S step's does. `None`:
+    /// nothing in S is left to compact. Reads only.
+    pub(crate) fn plan_compact_to_s(&self) -> Option<StablePlan> {
+        if self.stable_changes <= self.compacted {
+            return None;
+        }
+        let adv = Advance {
+            hi: BTreeMap::new(),
+            covers_old: true,
+        };
+        Some(StablePlan {
+            owed: self.owed_under(&adv),
+            compacts: Some(self.nexts_after(&adv)),
+            compaction: self.compaction,
+            adv,
+        })
+    }
+
+    /// [`Graph::plan_compact_to_s`]'s commit, after the caller settled `plan.owed` and collapsed
+    /// the text below C: every change wholly in S compacts; S and the compaction switch stay as
+    /// they are. Only the Swap's build calls it, on its throw-away pre-encode copy: `cancel` is
+    /// polled every [`crate::history::CANCEL_POLL_STRIDE`] changes walked
+    /// (`CancelWalk::CompactToS`, `MPCE-E1082`; the graph left part compacted, the copy dropped).
+    pub(crate) fn commit_compact_to_s(
+        &mut self,
+        plan: StablePlan,
+        cancel: Option<&crate::history::CutCancel>,
+    ) -> Result<(), Refusal> {
+        self.compact_polled(cancel, &mut 0, crate::history::CancelWalk::CompactToS)?;
+        debug_assert_eq!(
+            plan.compacts.as_ref(),
+            Some(&self.prefix_nexts()),
+            "the target-S plan and the compaction disagree on C"
+        );
+        Ok(())
     }
 
     /// Whether the step `adv` compacts under `compaction`: `maybe_compact`'s rule after the advance.
@@ -634,6 +700,21 @@ impl Graph {
 
     /// Raise the marks and recompute S's frontier and counters from an [`Advance`].
     fn apply_advance(&mut self, adv: Advance) -> Moved {
+        let r = self.apply_advance_polled(adv, None, &mut 0);
+        debug_assert!(r.is_ok(), "an unpolled advance refused");
+        r.unwrap_or_default()
+    }
+
+    /// [`Graph::apply_advance`], `cancel` polled every [`crate::history::CANCEL_POLL_STRIDE`]
+    /// pieces (`CancelWalk::CommitStable`, one count `ticks` with the step's compaction): the
+    /// Swap's throw-away pre-encode copy only ([`Graph::commit_stable_polled`]).
+    fn apply_advance_polled(
+        &mut self,
+        adv: Advance,
+        cancel: Option<&crate::history::CutCancel>,
+        ticks: &mut u64,
+    ) -> Result<Moved, Refusal> {
+        use crate::history::{stride_tick, CancelWalk};
         // the newly stable pieces of changes, in a causal order (lamport, then id)
         let mut pieces: Vec<(u64, u64, u64, u64, bool)> = Vec::new(); // (lamport, agent, from, to, whole start)
         let mut whole = 0u64;
@@ -651,6 +732,7 @@ impl Graph {
             for e in log.entries.iter_from(i).take_while(|e| e.start < h) {
                 let from = e.start.max(old);
                 let to = e.end().min(h);
+                stride_tick(cancel, ticks, CancelWalk::CommitStable)?;
                 pieces.push((e.lamport_at(from), a, from, to, from == e.start));
                 if to == e.end() {
                     whole += 1;
@@ -658,8 +740,9 @@ impl Graph {
                 }
             }
         }
-        pieces.sort_unstable();
+        swph_acc!("cs.sort", pieces.sort_unstable());
         for &(_, a, from, to, at_start) in &pieces {
+            stride_tick(cancel, ticks, CancelWalk::CommitStable)?;
             if at_start {
                 if let Some(e) = self.agents.get(&a).and_then(|l| l.entry_at(from)) {
                     for p in &e.parents {
@@ -703,7 +786,7 @@ impl Graph {
         }
         self.stable_changes = self.stable_changes.saturating_add(whole);
         self.weight_above = self.weight_above.saturating_sub(weight);
-        moved
+        Ok(moved)
     }
 }
 

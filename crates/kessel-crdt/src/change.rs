@@ -1,5 +1,6 @@
 //! Edits, change identity, provenance stamps and the applied-change stream.
 
+use crate::refusal::Refusal;
 use crate::structured::{ListApplied, ListOp, MapApplied, MapOp};
 use crate::text::{AppliedHunk, Hunk};
 use crate::{AgentId, ApplyPos, Canonical, EventId, IdRun};
@@ -173,6 +174,11 @@ pub enum Applied {
 pub struct Change {
     /// Its identities: empty when it wrote nothing (every op a no-op). A merged update may
     /// hold several authors' changes: one entry each, in apply order.
+    ///
+    /// One local edit may have several. A text insert of more than 65,536 characters
+    /// (`Limits::events_per_update` at its floor) has one identity per 65,536 of them, with
+    /// consecutive seqs: still one change, one `record` and one entry in the
+    /// history. Don't take the first for the whole edit.
     pub ids: Vec<ChangeId>,
     /// Where it sits in this document's apply order: strictly greater than every earlier
     /// change's, and never renumbered (see [`ApplyPos`]). `ApplyPos::ZERO` means nothing has
@@ -180,9 +186,11 @@ pub struct Change {
     /// every op a no-op) takes **no** position: its `ids` are empty and `at` is the last
     /// position taken (`ReadText::applied_through`), not a new one.
     pub at: ApplyPos,
-    /// The canonical update to relay and the record bytes to append to the store; `None`
-    /// when nothing was written. Both are the engine's own encodings.
-    pub update: Option<Canonical>,
+    /// The whole change as one update, for this crate's own use: a host sends [`Change::parts`],
+    /// the only way to what a peer gets, since no single update holds a change over
+    /// `Limits::events_per_update` places or `Limits::frame_bytes`. `None` then, when nothing was
+    /// written, and for every edit in single-replica mode, which encodes no update.
+    pub(crate) update: Option<Canonical>,
     /// The record to append to the store, `None` when nothing was written.
     pub record: Option<Canonical>,
     /// Single-replica mode only (`Config::single_replica`): the S record this change took right
@@ -207,7 +215,7 @@ pub struct Change {
     /// (plain or compacting); replicas that hold different concurrent changes may report different
     /// `work_units` (one holding concurrent siblings at a placement point walks more). It never
     /// feeds a verdict: the up-front bound (`place_seg_bound` per insert segment)
-    /// judges `MPCE-E960`. Hosts use it for rate limiting only.
+    /// judges `MPCE-E997`. Hosts use it for rate limiting only.
     pub work_units: u64,
     /// The merge-only runs among `ids`, in `ids`' order.
     pub(crate) merges: Vec<ChangeId>,
@@ -219,11 +227,13 @@ pub struct Change {
     /// The relay parts of a change cut into several, in order; EMPTY when the change is one frame,
     /// which is then `update` itself (no copy of it). Read through [`Change::parts`].
     pub(crate) split_parts: Vec<Canonical>,
+    /// Made in single-replica mode: nobody to send it to ([`Change::parts`] refuses).
+    pub(crate) solo: bool,
 }
 
 impl Change {
     /// The runs that carry ops: `ids` without the merge-only runs, in `ids`' order. For a local
-    /// edit, the edit's own run.
+    /// edit, the edit's own run, or runs (see `ids`).
     pub fn edit_ids(&self) -> Vec<ChangeId> {
         self.ids
             .iter()
@@ -238,17 +248,27 @@ impl Change {
         &self.merges
     }
 
-    /// The frames to relay to peers, in order, each within the door's placement bound:
-    /// `[update]` when the change fits one frame (the same bytes, borrowed); a local edit too large for one is cut into
-    /// several changes (`ids`), relayed as these parts, while `update` stays the whole change as
-    /// one frame for the host's own log. Empty exactly when `update` is `None`. A host sends these
-    /// to peers, never `update` once there are several.
-    pub fn parts(&self) -> &[Canonical] {
-        if self.split_parts.is_empty() {
+    /// The frames to send to peers, in order, each one a peer takes: ALL of them go, as one request
+    /// (`Engine::check_update_parts`), or none. A host that sends some and not others leaves its peers
+    /// without part of the change. One frame for an ordinary change, several for a large one; empty
+    /// only for a change that wrote nothing (`record` is `None`).
+    ///
+    /// In single-replica mode (`Config::single_replica`, the default) there is nobody to send to and
+    /// no frame was made: always `MPCE-E1008`, for a change that wrote nothing too, and for one made
+    /// before the document left the mode.
+    ///
+    /// The frames' bytes carry no checksum: whatever carries them to another party has to make sure
+    /// they arrive undamaged.
+    #[must_use = "every part goes to the peers, in order, or none does"]
+    pub fn parts(&self) -> Result<&[Canonical], Refusal> {
+        if self.solo {
+            return Err(Refusal::SingleReplicaMode);
+        }
+        Ok(if self.split_parts.is_empty() {
             self.update.as_slice()
         } else {
             &self.split_parts
-        }
+        })
     }
 }
 

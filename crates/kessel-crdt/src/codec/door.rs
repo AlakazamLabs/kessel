@@ -32,6 +32,9 @@ pub trait Door: sealed::Sealed {
     type Records;
 
     /// A wire or relay update. The cost is linear in `input`'s length.
+    ///
+    /// An update's bytes carry no checksum: whatever carries them has to make sure they arrive
+    /// undamaged.
     fn decode_update(input: Untrusted<'_>, limits: &Limits) -> Result<Self::Update, DecodeRefusal>;
 
     /// A peer's version vector in one frame (kind 2): at most [`Limits::vv_part_limit`]

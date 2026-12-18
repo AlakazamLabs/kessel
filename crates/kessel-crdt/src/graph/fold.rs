@@ -94,6 +94,8 @@ impl Graph {
         if ppe < 2 {
             return Err(Refusal::ChangeTooLarge {
                 bound: "parents_per_event",
+                over: None,
+                remedy: crate::refusal::Remedy::NotApplicable,
             });
         }
         // planted (`skips_own_line`, tests only): the agent's previous event, a head, left out of

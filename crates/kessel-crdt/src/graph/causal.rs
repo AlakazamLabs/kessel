@@ -14,6 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{DecodedRun, Graph, RawId};
 
+pub(crate) mod by_set;
+
 /// [`View::lamport_held`]'s answer: the lamport if readable, and whether the graph holds the event.
 pub(crate) type LamportHeld = (Option<u64>, bool);
 
@@ -96,6 +98,30 @@ pub(crate) enum SetsWalk {
     OverBudget { pops: u64 },
 }
 
+/// The changes a floored walk's jump on f's flag alone skipped, counted, not listed:
+/// in total and per author. Each skipped change is crossed
+/// and never popped, so it is in no walk result's `crossed` list when the walk counts
+/// ([`View::only_in_above_counted_metered`]): d is `crossed.len() + total`, and an author's
+/// count its popped crossed changes plus its entry here. Beside them, the walk's floor
+/// (step 9's walk alone): its probe steps and its raises.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Skipped {
+    /// Every skipped change.
+    pub(crate) total: u64,
+    /// Per author: its skipped changes (authors with none absent).
+    pub(crate) per_agent: BTreeMap<u64, u64>,
+    /// The floor's probe steps: each prefix lookup, each queued or `seen_b`
+    /// entry inspected, and the one scan of S. Beside the pops, never in them: the meter (`over`)
+    /// is asked with the pops alone; the walk's steps are `pops + probe_steps`.
+    pub(crate) probe_steps: u64,
+    /// The times the walk raised its floor.
+    pub(crate) floor_hits: u64,
+}
+
+/// The widest prefix frontier `F_p` the walk's floor checks: past it the probe
+/// is skipped in one lookup. Covers a 128-agent swarm on one device.
+pub(crate) const MAX_WALK_FLOOR_WIDTH: u32 = 256;
+
 /// How a metered walk ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Walk {
@@ -126,6 +152,83 @@ pub(crate) enum Walk {
     /// through compacted history; with the floor on (BelowStable for a relay
     /// or peer, BaseTooOld for a client) it fired 0 times on every honest row.
     CrossesCompacted { at: (u64, u64), pops: u64 },
+}
+
+/// The per-run S check's pass ([`View::sets_hold_s`]) as its floor reads it.
+struct SPass<'q, M> {
+    /// The queued events above S, by `(lamport, agent, seq)`, with their flags.
+    by_lamport: &'q BTreeMap<(u64, u64, u64), M>,
+    /// S's maximal events not settled yet, the same.
+    s_max: &'q BTreeMap<(u64, u64, u64), M>,
+    /// Per agent and set: the highest seq popped with the set's bit, + 1.
+    seen: &'q BTreeMap<u64, Vec<u64>>,
+}
+
+/// The test-only bugs of the per-run S check's floor (`Mutant::SFloor*`); none outside test builds.
+#[derive(Clone, Copy, Default)]
+struct SFloorPlants {
+    one_too_high: bool,
+}
+
+/// The floor of one pass of the per-run S check ([`View::sets_hold_s`]).
+struct SFloor<M> {
+    /// The least position asked ([`View::s_floor_min`]).
+    min_at: u64,
+    /// The positions, at or above `min_at`, of events met with a set's bit, with those bits: asked
+    /// when the pass pops an event at or below them.
+    waiting: BTreeMap<u64, M>,
+    /// The sets asked at each position (once each).
+    asked: BTreeMap<u64, M>,
+    /// S's maximal events settled so far, with their final flags.
+    settled: BTreeMap<RawId, M>,
+    /// The sets the floor found holding S.
+    resolved: M,
+    /// Probe steps: every event and line looked at. Beside the pops, never metered (as step 9's):
+    /// at most `limit`, the pops at the last probe plus [`MAX_WALK_FLOOR_WIDTH`].
+    steps: u64,
+    limit: u64,
+    /// Positions probed, and probes that decided a set.
+    probes: u64,
+    hits: u64,
+    plants: SFloorPlants,
+}
+
+impl<M: PassMask> SFloor<M> {
+    fn new(min_at: u64) -> SFloor<M> {
+        SFloor {
+            min_at,
+            waiting: BTreeMap::new(),
+            asked: BTreeMap::new(),
+            settled: BTreeMap::new(),
+            resolved: M::ZERO,
+            steps: 0,
+            limit: 0,
+            probes: 0,
+            hits: 0,
+            plants: SFloorPlants::default(),
+        }
+    }
+
+    /// `id`, at `at`, met with the bits `bits`: a position to ask at.
+    fn meet(&mut self, at: u64, bits: M) {
+        if at >= self.min_at {
+            let asked = self.asked.get(&at).copied().unwrap_or(M::ZERO);
+            let bits = bits & !asked & !self.resolved;
+            if bits != M::ZERO {
+                *self.waiting.entry(at).or_insert(M::ZERO) |= bits;
+            }
+        }
+    }
+}
+
+/// A floor plant's altered branch taken: counted in test builds ([`walk_floor_stats`]); nothing
+/// otherwise (no plant is on outside them).
+fn floor_plant_taken() {}
+
+/// Whether the jump on f's flag alone and the walk's floor are off: in test builds while
+/// `plain_walk::with` runs; never otherwise.
+fn parts_b_c_off() -> bool {
+    false
 }
 
 /// What one run's past holds, as [`Head::take`] found it from the run's parents alone.
@@ -319,6 +422,135 @@ pub(crate) struct View<'a> {
     /// Pending runs by `(agent, start)`.
     pub(crate) pending: BTreeMap<(u64, u64), &'a DecodedRun>,
     pops: std::cell::Cell<u64>,
+    /// The past of the run a load asks about ([`View::reaches_once`]).
+    once: std::cell::RefCell<Option<Once<'a>>>,
+    /// The walks rule C's questions of a check share, by external set ([`View::reaches_by_set`]).
+    by_set: std::cell::RefCell<by_set::SetWalks<'a>>,
+}
+
+/// The steps a load's shared walk takes before each step of the question's own walk
+/// ([`View::reaches_once`], where the two bounds it sets are).
+pub(crate) const SHARED_TURN: u64 = 8;
+
+/// One run's causal past as far as a load's questions needed it, walked once for all of them, by
+/// falling lamport: a question goes on where the last one stopped. Dropped with the next run.
+struct Once<'a> {
+    /// The run, `(agent, start)`.
+    run: (u64, u64),
+    /// Per agent: its highest seq found (its line is causal, so every earlier one is in the past
+    /// too), and the start of its lowest change walked through.
+    found: BTreeMap<u64, (u64, u64)>,
+    /// The events found and not walked through yet, by lamport, each with its change.
+    next: BTreeMap<(u64, RawId), ChangeView<'a>>,
+}
+
+impl<'a> Once<'a> {
+    /// No step taken yet from the run's parents `from`.
+    fn of(
+        view: &View<'a>,
+        run: (u64, u64),
+        from: &[RawId],
+        in_s: &dyn Fn(RawId) -> bool,
+    ) -> Option<Once<'a>> {
+        let (found, next) = (BTreeMap::new(), BTreeMap::new());
+        let mut o = Once { run, found, next };
+        from.iter().try_for_each(|x| o.find(view, *x, in_s))?;
+        Some(o)
+    }
+
+    /// `x` is in the past. An event of S is left out (S is causally closed, and no question is
+    /// about S); one whose lamport can't be read is a leaf, as in [`View::reaches`].
+    fn find(&mut self, view: &View<'a>, x: RawId, in_s: &dyn Fn(RawId) -> bool) -> Option<()> {
+        if !in_s(x) {
+            let top = &mut self.found.entry(x.agent).or_insert((x.seq, u64::MAX)).0;
+            *top = x.seq.max(*top);
+            let c = view.change_of(x)?;
+            if let Some(l) = c.lamport_at(x.seq) {
+                self.next.insert((l, x), c);
+            }
+        }
+        Some(())
+    }
+
+    /// Whether `t`, of lamport `lt`, is in the past; `None`: not known yet. Every event found was
+    /// queued by its lamport, and a queue with none above `t`'s can't lead to `t`.
+    fn answer(&self, t: RawId, lt: u64) -> Option<bool> {
+        if self.found.get(&t.agent).is_some_and(|f| f.0 >= t.seq) {
+            return Some(true);
+        }
+        let more = self
+            .next
+            .last_key_value()
+            .is_some_and(|((l, _), _)| *l > lt);
+        (!more).then_some(false)
+    }
+
+    /// One step: the queued event of the highest lamport, and the parents of its change.
+    fn step(
+        &mut self,
+        view: &View<'a>,
+        head: Option<&Head>,
+        in_s: &dyn Fn(RawId) -> bool,
+    ) -> Option<()> {
+        let ((_, x), c) = self.next.pop_last()?;
+        // an agent's events leave the queue newest first: a change not below the lowest one
+        // walked through was walked through
+        let low = &mut self.found.get_mut(&x.agent)?.1;
+        if c.start < *low {
+            *low = c.start;
+            match head.and_then(|h| h.line_jump(view.graph, &c)) {
+                Some(j) => self.find(view, j, in_s)?,
+                None => c
+                    .parents
+                    .iter()
+                    .try_for_each(|p| self.find(view, *p, in_s))?,
+            }
+        }
+        Some(())
+    }
+}
+
+/// A walk for one question alone, as [`View::reaches`] goes (with the agent-line jumps of `head`,
+/// when given), a step at a time.
+struct OwnWalk {
+    seen: BTreeSet<(u64, u64)>,
+    stack: Vec<RawId>,
+}
+
+impl OwnWalk {
+    fn of(from: &[RawId]) -> OwnWalk {
+        OwnWalk {
+            seen: BTreeSet::new(),
+            stack: from.to_vec(),
+        }
+    }
+
+    /// One step, and the answer when it gives one. `None`: a walked event is not in the view.
+    fn step(
+        &mut self,
+        view: &View<'_>,
+        t: RawId,
+        lt: u64,
+        head: Option<&Head>,
+    ) -> Option<Option<bool>> {
+        let Some(x) = self.stack.pop() else {
+            return Some(Some(false));
+        };
+        if x.agent == t.agent {
+            if x.seq >= t.seq {
+                return Some(Some(true));
+            }
+        } else {
+            let c = view.change_of(x)?;
+            if c.lamport_at(x.seq).is_some_and(|l| l > lt) && self.seen.insert((c.agent, c.start)) {
+                match head.and_then(|h| h.line_jump(view.graph, &c)) {
+                    Some(j) => self.stack.push(j),
+                    None => self.stack.extend_from_slice(c.parents),
+                }
+            }
+        }
+        Some(self.stack.is_empty().then_some(false))
+    }
 }
 
 impl<'a> View<'a> {
@@ -337,11 +569,14 @@ impl<'a> View<'a> {
             graph,
             pending: BTreeMap::new(),
             pops: std::cell::Cell::new(0),
+            once: std::cell::RefCell::new(None),
+            by_set: std::cell::RefCell::default(),
         }
     }
 
     /// The change holding `id`.
     pub(crate) fn change_of(&self, id: RawId) -> Option<ChangeView<'a>> {
+        // (test-only check removed)
         if let Some(e) = self.graph.entry_of(id) {
             return Some(ChangeView {
                 agent: id.agent,
@@ -451,10 +686,8 @@ impl<'a> View<'a> {
             }
         }
         let b: Vec<RawId> = ext.into_iter().collect();
-        Some(matches!(
-            View::of(g).only_in_above(&g.frontier(), &b)?,
-            Walk::Done { .. }
-        ))
+        let w = View::of(g).only_in_above(&g.frontier(), &b)?;
+        Some(matches!(w, Walk::Done { .. }))
     }
 
     /// Whether `t` is in the causal closure of `from` (inclusive: `t ∈ from` counts). `None`
@@ -493,6 +726,87 @@ impl<'a> View<'a> {
         Some(false)
     }
 
+    /// [`View::reaches`] at a load, for `t` outside `in_s` and not compacted, and the parents `from`
+    /// of `run`: one walk, shared by every question about the run ([`Once`]), and a walk for this
+    /// question alone ([`OwnWalk`]) take turns, [`SHARED_TURN`] steps to one, and the first to
+    /// answer ends both. The shared walk goes by falling lamport, so it crosses a long recent
+    /// branch before it reaches a target a short way back; the question's own walk may find that
+    /// target first.
+    ///
+    /// A load has no limit on these steps, so for every graph (a step reads one change and its
+    /// parents, which an update's limits bound):
+    ///
+    /// - a question takes at most `SHARED_TURN + 1` = 9 times the steps of its own walk. If that
+    ///   walk alone answers at its step `n`, it has taken at most `n - 1` steps without an
+    ///   answer, each after a turn of 8; so at most `n` turns of 8 begin, and `n` own steps.
+    /// - all the questions about one run take at most `1 + 1 / SHARED_TURN` = 9/8 times the steps
+    ///   of one crossing of the run's past. The shared walk keeps its place between questions and
+    ///   queues an event once (what leads to an event has a higher lamport, so it left the queue
+    ///   before), so its steps are one crossing at most; and each own step follows 8 of them.
+    pub(crate) fn reaches_once(
+        &self,
+        run: (u64, u64),
+        from: &[RawId],
+        t: RawId,
+        head: Option<&Head>,
+        in_s: &dyn Fn(RawId) -> bool,
+    ) -> Option<bool> {
+        let r = self.walk_once(run, from, t, head, in_s)?;
+        Some(r)
+    }
+
+    /// [`View::reaches_once`]'s walks.
+    fn walk_once(
+        &self,
+        run: (u64, u64),
+        from: &[RawId],
+        t: RawId,
+        head: Option<&Head>,
+        in_s: &dyn Fn(RawId) -> bool,
+    ) -> Option<bool> {
+        let lt = self.lamport_of(t)?;
+        let shared_lt = lt;
+        let mut slot = self.once.borrow_mut();
+        if slot.as_ref().is_none_or(|o| o.run != run) {
+            *slot = Some(Once::of(self, run, from, in_s)?);
+        }
+        let o = slot.as_mut()?;
+        self.turns(o, from, (t, lt), shared_lt, head, in_s)
+    }
+
+    /// Whether `t`, of lamport `lt`, is in the past of `from`: the shared walk `o` of it and a walk
+    /// for this question alone take turns ([`View::reaches_once`]). `shared_lt`: `lt`, the lamport
+    /// the shared walk goes down to (a test-only bug stops it early).
+    fn turns(
+        &self,
+        o: &mut Once<'a>,
+        from: &[RawId],
+        (t, lt): (RawId, u64),
+        shared_lt: u64,
+        head: Option<&Head>,
+        in_s: &dyn Fn(RawId) -> bool,
+    ) -> Option<bool> {
+        let (mut own, mut turn) = (None, 0);
+        loop {
+            // (test-only check removed)
+            if let Some(a) = o.answer(t, shared_lt) {
+                return Some(a);
+            }
+            let turn_of_own = true;
+            self.add_pop();
+            if turn < SHARED_TURN || !turn_of_own {
+                turn += 1;
+                o.step(self, head, in_s)?;
+                continue;
+            }
+            turn = 0;
+            let own = own.get_or_insert_with(|| OwnWalk::of(from));
+            if let Some(a) = own.step(self, t, lt, head)? {
+                return Some(a);
+            }
+        }
+    }
+
     /// The changes in the closure of `f` that are not in the closure of `b`, as
     /// `(agent, change start)`, sorted. `b`'s events must be in the view.
     ///
@@ -512,7 +826,17 @@ impl<'a> View<'a> {
         b: &[RawId],
         over: &dyn Fn(u64, u64) -> bool,
     ) -> Option<Walk> {
-        self.walk(f, b, false, over, self.jumps(), self.settles(), &mut None)
+        self.walk(
+            f,
+            b,
+            false,
+            over,
+            self.jumps(),
+            self.settles(),
+            &mut None,
+            None,
+            false,
+        )
     }
 
     /// Whether an event of S is settled at push (always, but under the reference mutant
@@ -554,43 +878,271 @@ impl<'a> View<'a> {
             self.jumps(),
             self.settles(),
             &mut None,
+            None,
+            false,
         )
     }
 
     /// [`View::only_in_above`] metered: after each pop `over(pops, crossed)` is asked, as in
-    /// [`View::only_in`], and past it the walk stops with [`Walk::OverBudget`].
-    pub(crate) fn only_in_above_metered(
+    /// [`View::only_in`], and past it the walk stops with [`Walk::OverBudget`]. The door's step 9
+    /// (one budget for both paths) needs d and the per-author counts
+    /// alone: the changes the jump on f's flag alone skips are counted in `skipped`, never listed
+    /// one by one, so `crossed` holds the popped crossed changes only. Otherwise a walk that
+    /// finishes returns what the unmetered one does: same meter (`over` is asked with every crossed
+    /// change counted), same outcome; d is `crossed.len() + skipped.total`. `skipped` is reset
+    /// first.
+    ///
+    /// **The floor**: this walk alone, on the
+    /// graph itself (no pending runs), takes the in-walk prefix-frontier floor, so its pops are at
+    /// most the unmetered walk's (the same queue order; the floor only takes events off it); its
+    /// probe steps are in `skipped.probe_steps`, its raises in `skipped.floor_hits`.
+    pub(crate) fn only_in_above_counted_metered(
         &self,
         f: &[RawId],
         b: &[RawId],
         over: &dyn Fn(u64, u64) -> bool,
+        skipped: &mut Skipped,
     ) -> Option<Walk> {
-        self.walk(f, b, true, over, self.jumps(), self.settles(), &mut None)
+        *skipped = Skipped::default();
+        let (jump, settle) = (self.jumps(), self.settles());
+        // test builds: off under `plain_walk`
+        let use_floor = settle && self.pending.is_empty() && !parts_b_c_off();
+        let w = self.walk(
+            f,
+            b,
+            true,
+            over,
+            jump,
+            settle,
+            &mut None,
+            Some(&mut *skipped),
+            use_floor,
+        )?;
+        Some(w)
     }
 
     /// - an event is open while it lacks IN_F or any set's bit; an S-maximal one while it has IN_F
     ///   and lacks a set's bit;
     /// - an S-maximal event settled (or popped) with IN_F and without set i's bit is set i's
     ///   witness: its closure lacks S;
-    /// - the agent-line inheritance is kept per bit; the jump fires only on a full flag (IN_F and
-    ///   every bit; the accepted cost caveat: it may pop more than the most of the single walks,
-    ///   never past their sum).
+    /// - the agent-line inheritance is kept per bit; the jump fires on any flags
+    ///   (a line only the head holds is jumped too; the accepted cost
+    ///   caveat: it may pop more than the most of the single walks, never past their sum).
+    ///
+    /// `f` is the graph's frontier (asserted in debug builds; its one caller, the per-run S
+    /// check, passes it): every event the pass reaches is in closure(`f`).
     ///
     /// For each set the answer is `only_in_above(f, set)`'s (`Walk::Done` or not). `over(pops)` is
     /// asked after every pop: past it the pass stops, `SetsWalk::OverBudget`. `None`: an event
     /// outside the view, or a jump below S (the caller's typed Invariant). With S empty every set
     /// holds it (no walk).
+    ///
+    /// **The floor.** Stopping when nothing is open alone, a pass walks an unseen change down to S,
+    /// and with it every change the sets hold, however many (`open` falls to 0 only once every
+    /// queued event has every bit). But S is inside closure(`F_p`) for every `F_p`, the frontier of
+    /// the changes applied at `≤ p`, with `p` at or above the latest compacted change and every
+    /// maximal event of S. So once a set's closure is known to hold such an `F_p`, it holds S and
+    /// the set is decided; the pass ends when every set is, by the floor or by a witness. A set with
+    /// a witness is never decided by the floor. Nothing is taken off the queue and its order is the
+    /// same, so the pass pops a prefix of what it would pop without the floor. The probes are
+    /// beside the pops ([`SFloor::steps`]): never asked of `over`.
     pub(crate) fn sets_hold_s(
         &self,
         f: &[RawId],
         sets: &[Vec<RawId>],
         over: &dyn Fn(u64) -> bool,
     ) -> Option<SetsWalk> {
-        if sets.len() <= ONE_PASS_SETS {
-            self.sets_hold_s_w::<u32>(f, sets, over)
-        } else {
-            self.sets_hold_s_w::<u128>(f, sets, over)
+        debug_assert!(
+            self.pending.is_empty() && {
+                let mut a = f.to_vec();
+                a.sort_unstable();
+                a.dedup();
+                let mut h = self.graph.frontier();
+                h.sort_unstable();
+                h.dedup();
+                a == h
+            },
+            "site 11's one pass runs from the graph's frontier, with no pending runs"
+        );
+        let pass = |floored: bool| {
+            if sets.len() <= ONE_PASS_SETS {
+                self.sets_hold_s_w::<u32>(f, sets, over, floored)
+            } else {
+                self.sets_hold_s_w::<u128>(f, sets, over, floored)
+            }
+        };
+        self.sets_hold_s_passes(sets, pass)
+    }
+
+    /// [`View::sets_hold_s`]'s passes: the floored one.
+    fn sets_hold_s_passes(
+        &self,
+        _sets: &[Vec<RawId>],
+        pass: impl Fn(bool) -> Option<SetsWalk>,
+    ) -> Option<SetsWalk> {
+        pass(true)
+    }
+
+    /// **The floor's question** at position `p` (the passes of [`View::sets_hold_s`]): the sets of
+    /// `want` whose closure is known to hold all of `F_p`, the frontier of the changes applied at
+    /// `≤ p`. Every maximal event of S is at or below [`SFloor::min_at`], so at such a `p` at or
+    /// above it S is inside closure(`F_p`), and a set holding `F_p` holds S.
+    ///
+    /// `F_p`'s width comes from the apply-position index; its events are counted from the ones the
+    /// pass has met: queued above S, a maximal event of S (settled or not), and on the line of an
+    /// agent popped with a set's bit, its last change at `≤ p`. A set holds an event whose flag
+    /// has its bit, or that is at or below the highest event of its agent popped with the bit. The
+    /// width met and a set holding each one: that set holds `F_p`. One short: no answer.
+    ///
+    /// **A compacted event is counted as held by its own flag alone**, unlike in step 9's floor: here
+    /// nothing has shown yet that the set holds S. It has no entry, so that it is in `F_p` is known
+    /// only while it is in the graph's frontier (no change names it); covered since, it isn't met,
+    /// and the probe has no answer.
+    fn s_floor_probe<M: PassMask>(
+        &self,
+        p: u64,
+        want: M,
+        popped: (RawId, M),
+        q: &SPass<'_, M>,
+        fl: &mut SFloor<M>,
+    ) -> M {
+        let g = self.graph;
+        // planted SFloorOneTooHigh: the width of the change below, the frontier of this one
+        let at_w = p.saturating_sub(u64::from(fl.plants.one_too_high));
+        let Some((_, w)) = g.prefix_counts(at_w) else {
+            return M::ZERO;
+        };
+        if w == 0 || w > MAX_WALK_FLOOR_WIDTH || fl.steps >= fl.limit {
+            return M::ZERO;
         }
+        fl.probes += 1;
+        let width = w as usize;
+        let in_f_p = |e: RawId| {
+            if g.compacted(e) {
+                g.frontier.contains(&e)
+            } else {
+                g.in_prefix_frontier(e, p) == Some(true)
+            }
+        };
+        // the sets holding every event of F_p, once all of them are met
+        let held = |heads: &BTreeMap<RawId, M>| -> M {
+            if heads.len() == width {
+                heads.values().fold(want, |m, x| m & *x)
+            } else {
+                M::ZERO
+            }
+        };
+        let mut heads: BTreeMap<RawId, M> = BTreeMap::new();
+        // the event just popped: a chain's frontier is it alone
+        let (id, flag) = popped;
+        fl.steps += 1;
+        if in_f_p(id) {
+            heads.insert(id, flag);
+        }
+        let m = held(&heads);
+        if m == want {
+            return m;
+        }
+        // the queued events and S's maximal ones, from the highest lamport down
+        let queued = q.by_lamport.iter().rev().chain(q.s_max.iter().rev());
+        let queued = queued.map(|(&(_, a, s), &flag)| (RawId::new(a, s), flag));
+        for (e, flag) in queued.chain(fl.settled.iter().map(|(e, flag)| (*e, *flag))) {
+            if fl.steps >= fl.limit {
+                return M::ZERO;
+            }
+            fl.steps += 1;
+            if in_f_p(e) {
+                let slot = heads.entry(e).or_insert(M::ZERO);
+                *slot |= flag;
+            }
+        }
+        let m = held(&heads);
+        if m == want {
+            return m;
+        }
+        // the lines popped with a set's bit: each one's last change at p or below
+        for (&a, rec) in q.seen {
+            if fl.steps >= fl.limit {
+                return M::ZERO;
+            }
+            fl.steps += 1;
+            let Some(log) = g.agents.get(&a) else {
+                continue;
+            };
+            let i = log.entries.partition_point(|x| x.at.get() <= p);
+            let Some(top) = i
+                .checked_sub(1)
+                .and_then(|j| log.entries.get(j))
+                .and_then(|x| x.end().checked_sub(1))
+                .map(|s| RawId::new(a, s))
+            else {
+                continue;
+            };
+            if in_f_p(top) {
+                let slot = heads.entry(top).or_insert(M::ZERO);
+                for (i, r) in rec.iter().enumerate() {
+                    if *r > top.seq {
+                        *slot |= M::bit(i);
+                    }
+                }
+            }
+        }
+        held(&heads)
+    }
+
+    /// Probe the floor at `p` for the sets of `want` not asked there before; a set it decides joins
+    /// [`SFloor::resolved`]. `pops`: the pass's so far (the steps' limit).
+    fn s_floor_ask<M: PassMask>(
+        &self,
+        p: u64,
+        want: M,
+        popped: (RawId, M),
+        q: &SPass<'_, M>,
+        fl: &mut SFloor<M>,
+        pops: u64,
+    ) {
+        let asked = fl.asked.entry(p).or_insert(M::ZERO);
+        let want = want & !*asked & !fl.resolved;
+        *asked |= want;
+        if want == M::ZERO {
+            return;
+        }
+        fl.limit = pops.saturating_add(u64::from(MAX_WALK_FLOOR_WIDTH));
+        let m = self.s_floor_probe(p, want, popped, q, fl);
+        if m != M::ZERO {
+            fl.hits += 1;
+            fl.resolved |= m;
+        }
+        debug_assert!(
+            fl.steps <= fl.limit,
+            "the per-run S check's floor took {} steps past its limit {}",
+            fl.steps,
+            fl.limit
+        );
+    }
+
+    /// The least position the floor may be asked at: the latest of every compacted change's and of
+    /// S's maximal events' (a compacted one has no entry, and is at most the first). `None` without
+    /// the apply-position index, with runs pending, or with a maximal event of S outside the
+    /// graph: no floor.
+    pub(super) fn s_floor_min(&self) -> Option<u64> {
+        let g = self.graph;
+        if !g.cut_index_ok || !self.pending.is_empty() {
+            return None;
+        }
+        let mut min = g.compacted_max_at;
+        for s in &g.stable {
+            if !g.compacted(*s) {
+                min = min.max(g.entry_of(*s)?.at.get());
+            }
+        }
+        Some(min)
+    }
+
+    /// What a pass's floor did, counted: its steps (the bench counters), and in test builds all of it.
+    fn s_floor_out<M: PassMask>(sf: Option<&SFloor<M>>, walked: bool, index_off: bool) {
+        bench_count!(SetsHoldSProbe, sf.map_or(0, |x| x.steps));
+        let _ = (sf.map(|x| (x.probes, x.hits)), walked, index_off);
     }
 
     /// [`View::sets_hold_s`] at mask `M`'s width.
@@ -599,6 +1151,7 @@ impl<'a> View<'a> {
         f: &[RawId],
         sets: &[Vec<RawId>],
         over: &dyn Fn(u64) -> bool,
+        floored: bool,
     ) -> Option<SetsWalk> {
         let in_f = M::IN_F;
         if sets.len() > M::SETS {
@@ -707,6 +1260,25 @@ impl<'a> View<'a> {
         // per agent, per bit: the highest seq popped with that bit, + 1 (0: none)
         let mut seen: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
         let mut pops = 0u64;
+        // the floor: the positions of the sets' own events, each asked at a pop (below), never before one
+        let walked = open > 0;
+        let mut sf: Option<SFloor<M>> = if floored && walked {
+            self.s_floor_min().map(SFloor::new)
+        } else {
+            None
+        };
+        if let Some(sf) = sf.as_mut() {
+            for (i, set) in sets.iter().enumerate() {
+                for e in set.iter().filter_map(|id| g.entry_of(*id)) {
+                    sf.meet(e.at.get(), bit(i));
+                }
+            }
+        }
+        // every set decided, at least one by the floor: the pass is over
+        let decided = |sf: &Option<SFloor<M>>, lacking: M| {
+            sf.as_ref()
+                .is_some_and(|f| f.resolved != M::ZERO && (f.resolved | lacking) == all)
+        };
         #[cfg(debug_assertions)]
         let mut last_lamport = u64::MAX;
         while open > 0 {
@@ -714,7 +1286,7 @@ impl<'a> View<'a> {
                 if open == 0 || by_lamport.last_key_value().is_some_and(|(t, _)| *t > k) {
                     break;
                 }
-                let (_, fl) = s_max.pop_last()?;
+                let ((_, a, s), fl) = s_max.pop_last()?;
                 count!(CountPrSettles, 1);
                 if is_open(fl, At::Frontier) {
                     open -= 1;
@@ -722,8 +1294,11 @@ impl<'a> View<'a> {
                 if fl & in_f != M::ZERO {
                     lacking |= all & !fl;
                 }
+                if let Some(x) = sf.as_mut() {
+                    x.settled.insert(RawId::new(a, s), fl);
+                }
             }
-            if open == 0 {
+            if open == 0 || decided(&sf, lacking) {
                 break;
             }
             let ((lam, agent, seq), flag) = by_lamport.pop_last()?;
@@ -737,6 +1312,7 @@ impl<'a> View<'a> {
             pops += 1;
             count!(CountPrPops, 1);
             if over(pops) {
+                Self::s_floor_out(sf.as_ref(), walked, floored && !g.cut_index_ok);
                 return Some(SetsWalk::OverBudget { pops });
             }
             by_id.remove(&(agent, seq));
@@ -751,9 +1327,13 @@ impl<'a> View<'a> {
                 .range((agent, low)..(agent, seq))
                 .next_back()
                 .map(|(k, _)| *k);
-            let full = flag & in_f != M::ZERO && flag & all == all;
+            // the agent-line jump on any flags: this pass counts
+            // nothing, it carries flags down to S's maximal events, and a skipped event pushed
+            // later takes back every set's bit from `seen`. No inheritance of f's flag is needed:
+            // f is the frontier, so every event the pass can reach is in closure(f) and carries
+            // f's flag whatever pushes it (as `only_in_above` writes for its own f).
             let jump_to = if self.jumps() && lower.is_none() {
-                self.jump_target(id, &c, if full { 3 } else { 0 }, mark, true, &by_id)?
+                self.jump_target(id, &c, 3, mark, true, &by_id)?
             } else {
                 None
             };
@@ -766,6 +1346,29 @@ impl<'a> View<'a> {
                         *r = (*r).max(seq + 1);
                     }
                 }
+            }
+            // the floor: an event popped with an undecided set's bit, and every position met so far
+            // at or above its own (what the set holds above it in the walk's order is met)
+            if let Some(x) = sf.as_mut() {
+                let undecided = bits & !x.resolved & !lacking;
+                if undecided != M::ZERO && !x.waiting.is_empty() {
+                    let here = g.entry_of(id)?.at.get();
+                    let q = SPass {
+                        by_lamport: &by_lamport,
+                        s_max: &s_max,
+                        seen: &seen,
+                    };
+                    while let Some((&p, &want)) = x.waiting.last_key_value() {
+                        if p < here {
+                            break;
+                        }
+                        x.waiting.pop_last();
+                        self.s_floor_ask(p, want, (id, flag), &q, x, pops);
+                    }
+                }
+            }
+            if decided(&sf, lacking) {
+                break;
             }
             let mut targets: Vec<RawId> = Vec::new();
             match (lower, jump_to) {
@@ -788,12 +1391,24 @@ impl<'a> View<'a> {
                         }
                     }
                 }
+                if let Some(x) = sf.as_mut().filter(|_| fl & all != M::ZERO) {
+                    if let Some(e) = g.entry_of(t) {
+                        x.meet(e.at.get(), fl & all);
+                    }
+                }
                 push(t, fl, &mut by_lamport, &mut by_id, &mut s_max, &mut open)?;
             }
         }
+        Self::s_floor_out(sf.as_ref(), walked, floored && !g.cut_index_ok);
+        let resolved = sf.as_ref().map_or(M::ZERO, |f| f.resolved);
+        let honest = true;
+        debug_assert!(
+            !honest || resolved & lacking == M::ZERO,
+            "the per-run S check's floor holds S for a set the pass found lacking it"
+        );
         Some(SetsWalk::Done {
             holds: (0..sets.len())
-                .map(|i| lacking & bit(i) == M::ZERO)
+                .map(|i| resolved & bit(i) != M::ZERO || lacking & bit(i) == M::ZERO)
                 .collect(),
             pops,
         })
@@ -825,6 +1440,27 @@ impl<'a> View<'a> {
     /// popped above S, their order, the crossed set and the witnesses are those of the walk that queued
     /// S's events (the equivalence property test, `frontier_pt.rs`); only S's pops are gone (P_3 = 0). Each costs
     /// one map operation inside the pop that pushed it, as any push does.
+    ///
+    /// **The changes the jump on f's flag alone skips**: with `counted`
+    /// `None` they are listed in the result's `crossed`, each by its `(agent, start)` (the
+    /// result is the plain walk's, for callers that need the IDs); with `Some` they are counted
+    /// there instead, in total and per author, and `crossed` holds the popped crossed changes
+    /// alone (a skipped change is never popped). The pops, the meter and the outcome are the
+    /// same either way: `over` is asked with every crossed change counted.
+    ///
+    /// **The floor** (`use_floor`: step 9's walk alone, floored, settled, unrecorded, with the
+    /// apply-position index on). The queue order is
+    /// unchanged. On popping an event `id` with both flags at its change's position `p`, the walk
+    /// checks whether `F_p` (the frontier of the changes at positions `≤ p`) is inside
+    /// closure(`b`): `id` is in `F_p`, and every other member is a queued event with both flags or
+    /// below an event of its agent popped with b's flag; and `p` is at or above every compacted
+    /// change and every maximal event of S. Then every event at a position `≤ p` is in
+    /// closure(`F_p`) ⊆ closure(`b`): the floor rises to `p`, every queued event at or below it
+    /// and every queued maximal event of S is taken off the queue (closed: both flags), `id` is
+    /// not descended, and every later push at or below it is dropped. The answer is the walk's
+    /// without the floor; the pops never more. The probe's own work (`floor_probe_steps`) is
+    /// bounded: a probe starts only while its steps are at most the pops, and stops past the pops
+    /// plus [`MAX_WALK_FLOOR_WIDTH`]; it is returned in `counted`, never asked of `over`.
     #[allow(clippy::too_many_arguments)]
     fn walk(
         &self,
@@ -835,6 +1471,8 @@ impl<'a> View<'a> {
         jump: bool,
         settle: bool,
         rec: &mut Option<BTreeMap<(u64, u64), u8>>,
+        mut counted: Option<&mut Skipped>,
+        use_floor: bool,
     ) -> Option<Walk> {
         const IN_F: u8 = 1;
         const IN_B: u8 = 2;
@@ -865,9 +1503,12 @@ impl<'a> View<'a> {
             s_max: BTreeMap<(u64, u64, u64), u8>,
             /// planted (test builds, `SettleFrontierAtPush`): a maximal event of S dropped at push too
             drop_max: bool,
+            /// the floor: the queued events by `(apply position, agent, seq)`, so a
+            /// raise takes those at or below it off in one range (empty without the floor)
+            by_at: BTreeSet<(u64, u64, u64)>,
         }
         impl Q {
-            fn push(&mut self, l: u64, id: RawId, flag: u8, at: At) {
+            fn push(&mut self, l: u64, id: RawId, flag: u8, at: At, pos: Option<u64>) {
                 if self.settle && at != At::Above {
                     if at == At::Interior || self.drop_max {
                         return;
@@ -887,6 +1528,9 @@ impl<'a> View<'a> {
                 *slot |= flag;
                 let after = *slot;
                 self.by_id.insert((id.agent, id.seq), l);
+                if let Some(x) = pos {
+                    self.by_at.insert((x, id.agent, id.seq));
+                }
                 let was = before != 0 && is_open(before, at);
                 match (was, is_open(after, at)) {
                     (false, true) => self.open += 1,
@@ -913,7 +1557,64 @@ impl<'a> View<'a> {
             settle,
             s_max: BTreeMap::new(),
             drop_max,
+            by_at: BTreeSet::new(),
         };
+        /// The floor's state, per walk.
+        struct Floor {
+            /// on: step 9's walk, floored, settled, unrecorded, the index on (`cut_index_ok`)
+            on: bool,
+            /// `b_at_floor`: every event at a position at or below it is in closure(b) (0: none)
+            b_at: u64,
+            /// above it no `F_p` can be inside closure(b): an event at or below `p` lacks b's flag
+            max_valid_p: u64,
+            /// the least `p` the floor may take: the latest position of a compacted change or of
+            /// a maximal event of S (read once, at the first probe that gets that far)
+            min_floor_at: Option<u64>,
+            /// the last position probed (each probed once in a row)
+            last_checked_p: u64,
+            /// `floor_probe_steps`
+            steps: u64,
+            /// raises
+            hits: u64,
+        }
+        let mut floor = Floor {
+            on: use_floor && floored && settle && rec.is_none() && self.graph.cut_index_ok,
+            b_at: 0,
+            max_valid_p: u64::MAX,
+            min_floor_at: None,
+            last_checked_p: u64::MAX,
+            steps: 0,
+            hits: 0,
+        };
+        // the floor's probe steps and raises, into `counted` (every exit with an answer)
+        fn floor_out(k: Option<&mut Skipped>, fl: &Floor) {
+            if let Some(k) = k {
+                k.probe_steps = fl.steps;
+                k.floor_hits = fl.hits;
+            }
+        }
+        // an event's apply position (the floor only): its change's; a compacted event's, its
+        // prefix's latest (at most `compacted_max_at`, which a raised floor is at or above)
+        let pos_of = |id: RawId| -> Option<u64> {
+            if let Some(e) = self.graph.entry_of(id) {
+                return Some(e.at.get());
+            }
+            if !self.graph.compacted(id) {
+                return None;
+            }
+            Some(
+                self.graph
+                    .agents
+                    .get(&id.agent)
+                    .map_or(self.graph.compacted_max_at, |l| l.prefix().max_at.get()),
+            )
+        };
+        // outside test builds, nothing is planted
+        let [plant_disabled, plant_ignores_stable, plant_skips_check, plant_at_order] = [false; 4];
+        // planted WalkUsesAtOrder: the walk itself is the plant's path
+        if plant_at_order {
+            floor_plant_taken();
+        }
         // the walk's key: an event is classified before its
         // lamport is read, and an S-interior event of a floored walk is dropped unread (settled
         // at push): a compacted deep event is always S-interior, so no unreadable lamport
@@ -930,13 +1631,18 @@ impl<'a> View<'a> {
                 id.agent,
                 id.seq
             );
+            // planted WalkUsesAtOrder: keyed by apply position (also a reverse causal order)
+            if plant_at_order {
+                return pos_of(id).map(Some);
+            }
             self.readable_lamport(id).map(Some)
         };
         for (set, flag) in [(f, IN_F), (b, IN_B)] {
             for id in set {
                 let a = at(*id);
+                let pos = if floor.on { pos_of(*id) } else { None };
                 if let Some(l) = key(*id, a)? {
-                    q.push(l, *id, flag, a);
+                    q.push(l, *id, flag, a, pos);
                 }
             }
         }
@@ -949,6 +1655,14 @@ impl<'a> View<'a> {
         let mut seen_b: BTreeMap<u64, u64> = BTreeMap::new();
         let no_inherit = false;
         let mut out: BTreeSet<(u64, u64)> = BTreeSet::new();
+        // the changes the jump on f's flag alone skipped, (agent, start): crossed, never popped;
+        // listed when the caller wants the IDs, else counted in `counted` (`skipped_n`, the total)
+        let mut skipped: Vec<(u64, u64)> = Vec::new();
+        let mut skipped_n = 0u64;
+        // each skipped run, `(agent, lo, hi)`: the agent's changes with starts in `lo..hi` (one per
+        // jump that skips any)
+        let mut ranges: Vec<(u64, u64, u64)> = Vec::new();
+        let skips_counting = false;
         let mut pops = 0u64;
         // the changes of S's maximal events that b's closure lacks
         let mut lacking: BTreeSet<(u64, u64)> = BTreeSet::new();
@@ -982,12 +1696,13 @@ impl<'a> View<'a> {
             let ((_lam, agent, seq), flag) = q.by_lamport.pop_last()?;
             #[cfg(debug_assertions)]
             {
-                assert!(_lam <= last_lamport, "a walk popped out of lamport order: ({agent}, {seq}) at {_lam} after {last_lamport}");
+                assert!(plant_at_order || _lam <= last_lamport, "a walk popped out of lamport order: ({agent}, {seq}) at {_lam} after {last_lamport}");
                 last_lamport = _lam;
             }
             pops += 1;
             super::cut::step();
-            if over(pops, out.len() as u64) {
+            if over(pops, (out.len() as u64).saturating_add(skipped_n)) {
+                floor_out(counted.as_deref_mut(), &floor);
                 return Some(Walk::OverBudget { pops });
             }
             q.by_id.remove(&(agent, seq));
@@ -996,6 +1711,11 @@ impl<'a> View<'a> {
             }
             let id = RawId::new(agent, seq);
             let here = at(id);
+            // the floor: the popped event's position, and off the position index
+            let pop_pos = if floor.on { pos_of(id) } else { None };
+            if let Some(x) = pop_pos {
+                q.by_at.remove(&(x, agent, seq));
+            }
             // W: an event of a compacted prefix the base's known closure lacks (its flag is final
             // here: every event handing it a flag has a higher lamport and popped already; the
             // agent-line inheritance counted too)
@@ -1005,6 +1725,7 @@ impl<'a> View<'a> {
                 && self.graph.compacted(id)
                 && !seen_b.get(&agent).is_some_and(|x| *x > seq)
             {
+                floor_out(counted.as_deref_mut(), &floor);
                 return Some(Walk::CrossesCompacted {
                     at: (agent, seq),
                     pops,
@@ -1046,6 +1767,168 @@ impl<'a> View<'a> {
                 }
                 continue;
             }
+            // the floor: an event popped with f's flag alone is outside closure(b)
+            // and in closure(F_p) for every p at or above its position: no such F_p is inside it
+            if let Some(x) = pop_pos.filter(|_| flag == IN_F) {
+                floor.max_valid_p = floor.max_valid_p.min(x.saturating_sub(1));
+            }
+            // (2): popped with both flags at its change's position p, once per p in a row, while
+            // the probes' steps are at most the pops: is F_p inside closure(b)?
+            let probe_at = match pop_pos {
+                Some(p)
+                    if flag == BOTH
+                        && p > floor.b_at
+                        && p <= floor.max_valid_p
+                        && p != floor.last_checked_p
+                        && p >= self.graph.compacted_max_at
+                        && floor.min_floor_at.is_none_or(|m| p >= m)
+                        && floor.steps <= pops =>
+                {
+                    Some(p)
+                }
+                _ => None,
+            };
+            if let Some(p) = probe_at {
+                floor.last_checked_p = p;
+                let mut check_skipped = false;
+                let raise = 'probe: {
+                    // F_p's width, one lookup: none, or too wide (fallback shape (ii)), no probe
+                    let Some((_, w)) = self.graph.prefix_counts(p) else {
+                        break 'probe false;
+                    };
+                    if w == 0 || w > MAX_WALK_FLOOR_WIDTH {
+                        break 'probe false;
+                    }
+                    floor.steps += 1;
+                    if self.graph.in_prefix_frontier(id, p) != Some(true) {
+                        break 'probe false;
+                    }
+                    // F_p's other members, each in closure(b), one agent each: a queued event with
+                    // both flags, or an agent's last event at p at or below its highest event
+                    // popped with b's flag. Every entry looked at is a step; past the pops +
+                    // MAX_WALK_FLOOR_WIDTH steps the probe stops (its work stays bounded)
+                    let heads_ok = 'scan: {
+                        if w == 1 {
+                            break 'scan true;
+                        }
+                        let limit = pops.saturating_add(u64::from(MAX_WALK_FLOOR_WIDTH));
+                        let want = w as usize;
+                        let mut heads: BTreeSet<u64> = BTreeSet::new();
+                        heads.insert(agent);
+                        for (&(_, a, s), &fl) in q.by_lamport.iter().rev() {
+                            if heads.len() == want {
+                                break;
+                            }
+                            floor.steps += 1;
+                            if floor.steps > limit {
+                                break 'scan false;
+                            }
+                            let e = RawId::new(a, s);
+                            if fl == BOTH
+                                && !heads.contains(&a)
+                                && pos_of(e).is_some_and(|x| x <= p)
+                                && self.graph.in_prefix_frontier(e, p) == Some(true)
+                            {
+                                heads.insert(a);
+                            }
+                        }
+                        for (&a, &s_hi) in &seen_b {
+                            if heads.len() == want {
+                                break;
+                            }
+                            floor.steps += 1;
+                            if floor.steps > limit {
+                                break 'scan false;
+                            }
+                            if heads.contains(&a) {
+                                continue;
+                            }
+                            let Some(log) = self.graph.agents.get(&a) else {
+                                continue;
+                            };
+                            // the agent's last change at or below p (its line is in apply order)
+                            let i = log.entries.partition_point(|x| x.at.get() <= p);
+                            let Some(top) = i
+                                .checked_sub(1)
+                                .and_then(|j| log.entries.get(j))
+                                .map(|x| RawId::new(a, x.end() - 1))
+                            else {
+                                continue;
+                            };
+                            if top.seq <= s_hi
+                                && self.graph.in_prefix_frontier(top, p) == Some(true)
+                            {
+                                heads.insert(a);
+                            }
+                        }
+                        heads.len() == want
+                    };
+                    if !heads_ok {
+                        if !plant_skips_check {
+                            break 'probe false;
+                        }
+                        // planted WalkFloorSkipsFrontierCheck: F_p's other members not all counted
+                        check_skipped = true;
+                    }
+                    // S and every compacted change at or below p (the d cut's own guard), read
+                    // once per walk, its |S| lookups counted
+                    let floor_min = match floor.min_floor_at {
+                        Some(m) => m,
+                        None => {
+                            let n = self.graph.stable.len() as u64;
+                            floor.steps = floor.steps.saturating_add(n);
+                            let m = self
+                                .graph
+                                .stable
+                                .iter()
+                                .filter_map(|s| self.graph.entry_of(*s).map(|e| e.at.get()))
+                                .fold(self.graph.compacted_max_at, u64::max);
+                            // planted WalkFloorIgnoresStable: the compacted changes' alone
+                            let m = if plant_ignores_stable {
+                                if m != self.graph.compacted_max_at {
+                                    floor_plant_taken();
+                                }
+                                self.graph.compacted_max_at
+                            } else {
+                                m
+                            };
+                            floor.min_floor_at = Some(m);
+                            m
+                        }
+                    };
+                    p >= floor_min
+                };
+                if raise && plant_disabled {
+                    // planted WalkFloorDisabled: the raise that would have happened, not taken
+                    floor_plant_taken();
+                } else if raise {
+                    if check_skipped {
+                        floor_plant_taken();
+                    }
+                    floor.b_at = p;
+                    floor.hits += 1;
+                    bench_count!(WalkFloorHit, 1u64);
+                    // every maximal event of S is in closure(F_p) ⊆ closure(b): closed, none lacks
+                    for (_, fl) in std::mem::take(&mut q.s_max) {
+                        if is_open(fl, At::Frontier) {
+                            q.open -= 1;
+                        }
+                    }
+                    // every queued event at a position at or below p: in closure(F_p), closed
+                    let above = q.by_at.split_off(&(p.saturating_add(1), 0, 0));
+                    for (_, a, s) in std::mem::replace(&mut q.by_at, above) {
+                        let Some(l) = q.by_id.remove(&(a, s)) else {
+                            continue;
+                        };
+                        let fl = q.by_lamport.remove(&(l, a, s));
+                        if fl.is_some_and(|fl| is_open(fl, At::Above)) {
+                            q.open -= 1;
+                        }
+                    }
+                    // `id` is not descended: every parent is at or below p
+                    continue;
+                }
+            }
             if flag == IN_F {
                 out.insert((agent, c.start));
             }
@@ -1060,28 +1943,96 @@ impl<'a> View<'a> {
                 (None, None) if low > c.start => targets.push(RawId::new(agent, low - 1)),
                 (None, None) => targets.extend_from_slice(c.parents),
             }
+            // a jump on f's flag alone: the changes strictly between the target's change and this
+            // one are crossed, each counted once (the target's change pops itself; a
+            // target in S or the compacted prefix leaves every held change below this one)
+            if let (None, Some(t), IN_F) = (lower, jump_to, flag) {
+                if !skips_counting && t.agent == agent {
+                    if let Some(log) = self.graph.agents.get(&agent) {
+                        let i_c = log.entries.partition_point(|e| e.start < c.start);
+                        let first = log.entries.partition_point(|e| e.start <= t.seq);
+                        let n = i_c.saturating_sub(first);
+                        let first_e = log.entries.iter_from(first).next();
+                        let lo = first_e.map(|e| e.start);
+                        // never a skipped change at or below the floor's b_at (all in closure(b)).
+                        // Holds given f == g.frontier() (step 9's caller), and since step (i)
+                        // raises b_at only on a pop with flag == BOTH.
+                        debug_assert!(
+                            n == 0 || first_e.is_some_and(|e| e.at.get() > floor.b_at),
+                            "a jump on f's flag alone skipped a change at or below b_at_floor"
+                        );
+                        if let Some(lo) = lo.filter(|_| n > 0) {
+                            // the floor: the skipped changes carry f's flag alone;
+                            // the first is the lowest in apply order
+                            if let Some(e) = first_e.filter(|_| floor.on) {
+                                let x = e.at.get().saturating_sub(1);
+                                floor.max_valid_p = floor.max_valid_p.min(x);
+                            }
+                            // the skipped run: the starts lo..c.start of this agent's line
+                            ranges.push((agent, lo, c.start));
+                            skipped_n = skipped_n.saturating_add(n as u64);
+                            match counted.as_deref_mut() {
+                                Some(k) => {
+                                    k.total = k.total.saturating_add(n as u64);
+                                    let slot = k.per_agent.entry(agent).or_insert(0);
+                                    *slot = slot.saturating_add(n as u64);
+                                }
+                                None => {
+                                    for e in log.entries.iter_from(first).take(n) {
+                                        skipped.push((agent, e.start));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             for t in targets {
+                // the floor: an event at a position at or below it is in
+                // closure(F_p) ⊆ closure(b), so it has both flags and is closed: dropped
+                let pos = if floor.on { pos_of(t) } else { None };
+                if floor.b_at > 0 && pos.is_some_and(|x| x <= floor.b_at) {
+                    continue;
+                }
                 let inherit = !no_inherit && seen_b.get(&t.agent).is_some_and(|x| *x > t.seq);
                 let fl = if inherit { flag | IN_B } else { flag };
                 let a = at(t);
                 if let Some(l) = key(t, a)? {
-                    q.push(l, t, fl, a);
+                    q.push(l, t, fl, a, pos);
                 }
             }
         }
+        floor_out(counted, &floor);
+        // the skipped ranges, disjoint, in order: a change is in the last one starting at or
+        // before it or in none
+        ranges.sort_unstable();
+        let in_ranges = |x: &(u64, u64)| {
+            let after = ranges.partition_point(|(a, lo, _)| (*a, *lo) <= *x);
+            after
+                .checked_sub(1)
+                .and_then(|i| ranges.get(i))
+                .is_some_and(|(a, _, hi)| *a == x.0 && x.1 < *hi)
+        };
+        // a change partly in S may be both crossed (above S) and a witness (its part in S)
+        let uncovered = lacking
+            .iter()
+            .filter(|x| !out.contains(*x) && !in_ranges(x))
+            .count() as u64;
+        // listed: the popped crossed changes and the skipped ones, sorted; counted: the popped
+        // ones alone
+        let mut crossed: Vec<(u64, u64)> = out.into_iter().collect();
+        if !skipped.is_empty() {
+            crossed.extend(skipped);
+            crossed.sort_unstable();
+        }
         if floored && !lacking.is_empty() {
-            // a change partly in S may be both crossed (above S) and a witness (its part in S)
-            let uncovered = lacking.difference(&out).count() as u64;
             return Some(Walk::BaseLacksStable {
-                crossed: out.into_iter().collect(),
+                crossed,
                 uncovered,
                 pops,
             });
         }
-        Some(Walk::Done {
-            crossed: out.into_iter().collect(),
-            pops,
-        })
+        Some(Walk::Done { crossed, pops })
     }
 
     /// The agent-line jump's target for popped event `id` of change `c` with `flag` (see
@@ -1105,7 +2056,15 @@ impl<'a> View<'a> {
                 on
             }};
         }
-        let flag_ok = flag == BOTH || (flag == 1 && planted!(JumpOnFOnly));
+        let in_f_only = flag == 1;
+        // the jump on f's flag alone: floored walks
+        // only, with the marks, counting what it skips; the old plant took it anywhere, unmarked,
+        // uncounted, stopping at the queued event itself
+        let old_plant = planted!(JumpOnFOnly);
+        let ignores_marks = old_plant || planted!(JumpOnFOnlyIgnoresExtChild);
+        let stops_at_queued = old_plant || planted!(JumpOnFOnlyStopsAtQueuedEvent);
+        // (test builds: off under `plain_walk`; the old plant stays as it was)
+        let flag_ok = flag == BOTH || (in_f_only && ((floored && !parts_b_c_off()) || old_plant));
         let agent = id.agent;
         let pure = c.start > 0
             && c.parents.len() == 1
@@ -1113,12 +2072,17 @@ impl<'a> View<'a> {
         let Some(log) = self.graph.agents.get(&agent) else {
             return Some(None);
         };
-        // only a change the graph holds, starting at or above S's mark (a change partly below it
-        // is handed to S's top event by the caller)
         if !flag_ok || !pure || c.start < mark || log.entry_at(c.start).is_none() {
             return Some(None);
         }
-        // the nearest queued event of the agent below the change, at or above S's mark
+        // f alone: another agent names an event inside this change, below the popped one; its
+        // child may hand b's flag to the change's lower part later: the plain step
+        if in_f_only && !ignores_marks && id.seq > c.start && log.has_ext_child(c.start) {
+            return Some(None);
+        }
+        // the nearest queued event of the agent below the change, at or above S's mark; on f's
+        // flag alone, the top of the change holding it (popped first, with f's flag alone, it is
+        // counted; the plain step then goes down to the queued event)
         let queued = if planted!(JumpPastQueued) {
             None
         } else {
@@ -1126,6 +2090,11 @@ impl<'a> View<'a> {
                 .range((agent, mark)..(agent, c.start))
                 .next_back()
                 .map(|(k, _)| k.1)
+        };
+        let queued = if in_f_only && !stops_at_queued {
+            queued.map(|s| log.entry_of(s).map_or(s, |e| e.end() - 1))
+        } else {
+            queued
         };
         // the last event of the nearest change below that is not pure-line
         let i = log.ext.partition_point(|s| *s < c.start);
@@ -1135,14 +2104,43 @@ impl<'a> View<'a> {
             .and_then(|j| log.ext.get(j))
             .and_then(|s| log.entry_at(*s))
             .map(|e| e.end() - 1);
-        let floor = (floored && mark > 0 && !planted!(JumpIgnoresFloor)).then(|| mark - 1);
-        let Some(target) = [queued, ext_last, floor].into_iter().flatten().max() else {
+        // f alone: the last event of the nearest change below that another agent names
+        let ext_child_last = match (in_f_only && !ignores_marks)
+            .then(|| log.ext_child_below(c.start))
+            .flatten()
+        {
+            None => None,
+            Some(s) => match log.entry_at(s) {
+                Some(e) => Some(e.end() - 1),
+                // a mark on no held change's start: never (pruned with the prefix); no jump
+                None => return Some(None),
+            },
+        };
+        let floor = (floored && mark > 0 && !planted!(JumpIgnoresFloor)).then(|| {
+            // f alone: a change straddling S is stopped on at its top (above S, it is crossed)
+            match log.entry_of(mark - 1) {
+                Some(e) if in_f_only && e.end() > mark => e.end() - 1,
+                _ => mark - 1,
+            }
+        });
+        let Some(target) = [queued, ext_last, ext_child_last, floor]
+            .into_iter()
+            .flatten()
+            .max()
+        else {
             return Some(None);
         };
         // the floor assertion: the jump never lands below S
         if floored && mark > 0 && target < mark - 1 {
             return None;
         }
+        // f alone: never across a compacted event above S (S moved back after a compaction; the
+        // plain walk stops there, W)
+        if in_f_only && !old_plant && target.saturating_add(1) < log.prefix().next {
+            bench_count!(JumpCompacted, log.entries.len());
+            return Some(None);
+        }
+        debug_assert!(target < c.start, "a jump target at or above its change");
         Some(Some(RawId::new(agent, target)))
     }
 }

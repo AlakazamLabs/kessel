@@ -56,7 +56,7 @@ pub(crate) const SEC_PARTS: u8 = 0x04;
 pub const PARTS_RESERVE: usize = 18;
 
 /// Least bytes of one `start` (a 1-byte name and its length, an entry).
-const MIN_START: usize = 3;
+pub(crate) const MIN_START: usize = 3;
 
 // slot run flags (text's, without 0x01 live and 0x20 provenance)
 const R_EXPLICIT: u8 = 0x02;
@@ -75,14 +75,14 @@ const K_NESTED: u8 = 2;
 const K_RESTORES: u8 = 0x04;
 
 // least encoded sizes (KN2)
-const MIN_RUN: usize = 4;
-const MIN_ELEM: usize = 6;
-const MIN_HIST: usize = 5;
-const MIN_INNER: usize = 7; // nested id 2 + a keyw
-const MIN_ID: usize = 2;
-const MIN_KEYW: usize = 5;
-const MIN_NESTED: usize = 3;
-const MIN_SECTION: usize = 8;
+pub(crate) const MIN_RUN: usize = 4;
+pub(crate) const MIN_ELEM: usize = 6;
+pub(crate) const MIN_HIST: usize = 5;
+pub(crate) const MIN_INNER: usize = 7; // nested id 2 + a keyw
+pub(crate) const MIN_ID: usize = 2;
+pub(crate) const MIN_KEYW: usize = 5;
+pub(crate) const MIN_NESTED: usize = 3;
+pub(crate) const MIN_SECTION: usize = 8;
 
 /// One root's section (or a piece of one, in a record).
 #[non_exhaustive]
@@ -1679,6 +1679,11 @@ fn read_section(
 }
 
 /// Root sections until `r` is empty: at least one, names strictly ascending.
+///
+/// Their list doubles from four, each new capacity charged in full before it is reserved, but
+/// never past one section for each `MIN_SECTION` (8) bytes of `r`, plus one. So it charges at most
+/// two sections for each section it holds and one for each `MIN_SECTION` bytes of them all: the
+/// floor of `alloc_per_input_byte` counts on that (`limits.rs`, `parts`: `SECTION_SHARE`).
 pub(crate) fn read_sections(
     r: &mut Reader<'_>,
     limits: &Limits,
@@ -2100,6 +2105,15 @@ pub fn record_at(
     v: GraphVersion,
 ) -> Result<crate::codec::Canonical, DecodeRefusal> {
     crate::codec::encode::record_at(r, limits, v)
+}
+
+/// How many bytes [`record_at`] writes `r` as at version `v` (`None`: the record's own version,
+/// as [`crate::codec::encode::record`] writes it), by the same writer, before its decode-back measures
+/// them against `record_bytes`: a purge's rewrite of a checkpoint, sized without being sealed.
+/// Its one caller in kessel-crdt: `store/purge.rs` (the rewrite past `record_bytes`).
+pub fn rewrite_len_at(r: &crate::codec::Record, v: Option<GraphVersion>) -> usize {
+    let v = v.unwrap_or_else(|| crate::codec::record::own_graph_version(&r.body));
+    crate::codec::record::write_record_at(r, v).len()
 }
 
 /// The canonical bytes of one root section (the goldens; tests).

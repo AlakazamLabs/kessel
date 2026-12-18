@@ -202,13 +202,102 @@ fn probe_plain(input: &[u8], limits: &Limits) -> bool {
 /// ([`Validated::Checkpoint`]); anything else through the full decoder ([`Validated::Records`]).
 /// Refuses exactly as `Codec::decode_records` does, on every input.
 pub fn validate_entry(entry: Untrusted<'_>, limits: &Limits) -> Result<Validated, DecodeRefusal> {
+    let mut never = || false;
+    let mut poll = Poll::new(&mut never);
+    validate_with(entry, limits, &mut poll)
+}
+
+/// [`validate_entry`] with `stop` asked between its steps, so a caller can give up mid-way:
+/// every [`POLL_RUNS`] run heads or texts read and every [`POLL_BYTES`] bytes of the record's
+/// checksum. `None` once `stop` returned `true` (nothing kept); otherwise exactly
+/// [`validate_entry`]'s answer (same checks, same order, same refusals).
+pub fn validate_entry_polled(
+    entry: Untrusted<'_>,
+    limits: &Limits,
+    stop: &mut dyn FnMut() -> bool,
+) -> Option<Result<Validated, DecodeRefusal>> {
+    let mut poll = Poll::new(stop);
+    let r = validate_with(entry, limits, &mut poll);
+    (!poll.stopped).then_some(r)
+}
+
+/// A polled validation asks its `stop` once every this many runs (heads or texts).
+pub const POLL_RUNS: u64 = 1_024;
+
+/// A polled validation's checksum asks its `stop` once every this many bytes.
+pub const POLL_BYTES: usize = 64 * 1_024;
+
+/// The stop a validation asks between its steps; once it said stop, every later step refuses at
+/// once (the refusal never reaches a caller: [`validate_entry_polled`] answers `None`).
+struct Poll<'s> {
+    stop: &'s mut dyn FnMut() -> bool,
+    runs: u64,
+    stopped: bool,
+}
+
+impl<'s> Poll<'s> {
+    fn new(stop: &'s mut dyn FnMut() -> bool) -> Self {
+        Self {
+            stop,
+            runs: 0,
+            stopped: false,
+        }
+    }
+
+    /// One step: `stop` asked now.
+    fn step(&mut self) -> Result<(), DecodeRefusal> {
+        if self.stopped || (self.stop)() {
+            self.stopped = true;
+            return Err(DecodeRefusal::Amplification);
+        }
+        Ok(())
+    }
+
+    /// One run read: `stop` asked at the first and every [`POLL_RUNS`] after.
+    fn run(&mut self) -> Result<(), DecodeRefusal> {
+        let k = self.runs;
+        self.runs = k.wrapping_add(1);
+        if k.is_multiple_of(POLL_RUNS) {
+            self.step()
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn validate_with(
+    entry: Untrusted<'_>,
+    limits: &Limits,
+    poll: &mut Poll<'_>,
+) -> Result<Validated, DecodeRefusal> {
     let input = entry.0;
     if probe_plain(input, limits) {
-        if let Some(v) = validate_plain(input, limits)? {
+        if let Some(v) = validate_plain(input, limits, poll)? {
             return Ok(Validated::Checkpoint(v));
         }
     }
+    poll.step()?;
     Codec::decode_records(entry, limits).map(Validated::Records)
+}
+
+/// The record's checksum over `input` (one whole record: its last 4 bytes the stored CRC), read
+/// [`POLL_BYTES`] at a time with `poll` asked between: the check `read_frame` makes last, so
+/// made right after it the order of refusals is the same.
+fn checksum_polled(input: &[u8], poll: &mut Poll<'_>) -> Result<(), DecodeRefusal> {
+    let end = input.len().saturating_sub(4);
+    let (covered, stored) = input.split_at(end);
+    let mut c = !0u32;
+    for piece in covered.chunks(POLL_BYTES) {
+        poll.step()?;
+        c = crate::codec::record::crc32c_on(c, piece);
+    }
+    let stored = <[u8; 4]>::try_from(stored).ok().map(u32::from_le_bytes);
+    if stored != Some(!c) {
+        return Err(DecodeRefusal::Checksum {
+            record: crate::codec::format::RecordIndex(0),
+        });
+    }
+    Ok(())
 }
 
 /// The full decoder's path over one checkpoint record, building no runs: `None` where the input
@@ -217,6 +306,7 @@ pub fn validate_entry(entry: Untrusted<'_>, limits: &Limits) -> Result<Validated
 fn validate_plain(
     input: &[u8],
     limits: &Limits,
+    poll: &mut Poll<'_>,
 ) -> Result<Option<ValidatedCheckpoint>, DecodeRefusal> {
     let mut budget = Budget::for_input(input.len(), limits);
     let mut r = Reader::new(input, 0);
@@ -224,12 +314,18 @@ fn validate_plain(
         return Ok(None);
     }
     grow_records(0, 0, input.len(), &mut budget)?;
-    let mut f = read_frame(input, &mut r, 0, limits, false)?;
+    // the frame read with its checksum left to `checksum_polled` when the frame is the whole
+    // input (`read_frame` checks it last, so the order of refusals is the same); a frame that
+    // isn't the whole input is never a plain checkpoint, its checksum checked by `read_frame`
+    let mut f = read_frame(input, &mut r, 0, limits, true)?;
+    if r.offset() == input.len() {
+        checksum_polled(input, poll)?;
+    }
     if f.kind != KIND_CHECKPOINT {
         return Ok(None);
     }
     let mut sealed = sealed_checkpoint(&mut f)?;
-    let (head, g) = validate_body(&mut sealed, limits, &mut budget)?;
+    let (head, g) = validate_body(&mut sealed, limits, &mut budget, poll)?;
     if read_after_text(&mut sealed, limits, &mut budget)?.is_some() {
         return Ok(None);
     }
@@ -267,6 +363,7 @@ fn validate_body(
     r: &mut Reader<'_>,
     limits: &Limits,
     budget: &mut Budget,
+    poll: &mut Poll<'_>,
 ) -> Result<(CheckpointHead, crate::codec::checkpoint::GraphCanon), DecodeRefusal> {
     let (at, doc_bytes, prefixes, changes, floor, version, g) = read_graph(r, limits, budget)?;
     let nr = root_count(r)?;
@@ -280,6 +377,7 @@ fn validate_body(
         let heads = st.clone();
         let (mut live, mut collapsed) = (0u64, 0u64);
         for _ in 0..k {
+            poll.run()?;
             let h = read_run_head(&mut st)?;
             live = count_live(live, &h)?;
             collapsed = collapsed.saturating_add(u64::from(h.collapsed));
@@ -292,6 +390,7 @@ fn validate_body(
         let mut again = heads;
         let mut text_bytes = 0u64;
         for _ in 0..k {
+            poll.run()?;
             let h = read_run_head(&mut again)?;
             if h.live {
                 text_bytes = text_bytes

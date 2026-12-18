@@ -1,4 +1,4 @@
-//! Maps from string keys (the reference model). Spec of record: map.qnt.
+//! Maps from string keys (the reference model).
 //!
 //! - **Per key** (`kessel_crdt_reg::key`): the grow-only set of the key's writes (set a value, set a
 //!   new nested root, delete) and a pure LWW read: the winner is the highest `(lamport, agent)`
@@ -76,7 +76,6 @@ impl From<RegError> for KError {
     }
 }
 
-/// a key's winner as a cell (map.qnt's `Cell`)
 #[derive(Clone, PartialEq, Eq, Debug, Hash)]
 pub struct Cell {
     pub key: String,

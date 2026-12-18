@@ -4,6 +4,280 @@ Every 0.0.x may still break the API; each one lists its API and refusal-code cha
 Stores written by 0.0.1 stay readable by every later 0.0.x. Any change to that is listed under
 Breaking, with how to migrate.
 
+## 0.0.7
+
+### Breaking
+
+- **A purge whose rewrite of the checkpoint (record 1) would be over `record_bytes` is refused
+  with another code:** `MPCE-E980` (`Refusal::ChangeTooLarge`, bound `checkpoint`, `over` the bytes
+  past `record_bytes`), was `MPCE-E171` (`Refusal::Decode`). Nothing is taken, as before, and the
+  same purges are refused. `ChangeTooLarge` gains `remedy` (`refusal::Remedy`, non-exhaustive):
+  `CutFirst` at bound `checkpoint` where a cut first makes room for the purge, `NeedsNewerFormat`
+  where it doesn't, `NotKnownHere` where that isn't computed (`rewrite_after`, whose purge is
+  already applied with its rewrite pending, so a cut can't be adopted first; or a `purge` with an
+  earlier rewrite still pending), `NotApplicable` at every other bound; the next step says to cut
+  first only in the first case, that the document cannot delete that text for good until the
+  store format splits text into parts only in the second, and in the third names no route (only
+  that nothing was erased and the checkpoint would be too large for one record).
+  `rewrite_after` gives the same `MPCE-E980` bound `checkpoint` where its rewrite of record 1
+  would be over `record_bytes` (was `MPCE-E171`).
+  To migrate: where you matched `MPCE-E171` on a purge, match `MPCE-E980` with bound `checkpoint`.
+
+- **`leave_single_replica` refuses a store from a newer engine with another code:** `MPCE-E560`
+  (`Refusal::StoreNewer`), was `MPCE-E165` (`Refusal::Decode`). It applies when the store's
+  checkpoint is at a version this engine doesn't know, and is the code a load gives for a newer
+  store. Nothing changes in the document, as before. To migrate: where you match `MPCE-E165` from
+  this call, match `MPCE-E560`.
+- **With `unstable-multi-writer`, an update whose store record is over `Limits::record_bytes` is
+  refused with another code:** `MPCE-E980` (`Refusal::ChangeTooLarge`, bound `record_bytes`), was
+  `MPCE-E163` (`Refusal::Decode`), from `apply` and `apply_unanswered`, and from `check_update` and
+  `check_update_parts` where they encode that record. It is the code a local edit over the same
+  limit gives. Nothing is applied, as before. To migrate: where you match `MPCE-E163` from these
+  calls for an update over the limit, match `MPCE-E980`.
+
+- **`encode_state` and `encode_state_from` refuse a history over a count or the allocation budget of
+  one frame with another code:** `MPCE-E982` (`Refusal::OutboundFrameTooLarge`, cause `FrameBytes`),
+  was `MPCE-E166` or `MPCE-E168` (`Refusal::Decode`). With `unstable-multi-writer`, `encode_diff`,
+  `encode_since` and their `_from` forms too. Nothing is sent, as before. To migrate: where you match
+  `MPCE-E166` or `MPCE-E168` from these calls, match `MPCE-E982`, and use the parts form.
+- **`checkpoint` refuses a checkpoint that takes more than one record with another code:**
+  `MPCE-E980` (`Refusal::ChangeTooLarge`, bound `checkpoint_part_bytes`), was `MPCE-E171`
+  (`Refusal::Decode`). Nothing is made, as before. To migrate: where you match `MPCE-E171` from this
+  call, match `MPCE-E980`, and use `checkpoint_parts` or `cut`.
+
+- **A document whose `record_bytes` leaves no room for an erase is no longer made or opened.**
+  `Limits::record_bytes` below `3 * frame_bytes + 4096` is now refused by `Engine::new` and
+  `Engine::load` with `MPCE-E985`, field `record_bytes`; `Limits::check` names the same field. The
+  default limits are not affected. Two kinds of host are:
+  - one that lowered `record_bytes` below 12,587,008, the least at the least `frame_bytes`
+    (4 MiB);
+  - one that raised `frame_bytes` above 22,368,256 and left `record_bytes` at its default
+    (64 MiB).
+
+  Raise `record_bytes` to at least `3 * frame_bytes + 4096`. Documents stored under the lower one
+  then open as they are: the limits in force count, not those a store was written under. Why:
+  erasing text for good can make a stored record 2.5 times as large, and without this room the
+  erase was refused. The rule does not cover a checkpoint: an erase in one can still be refused for
+  its size.
+- **A change whose stored record leaves no room for an erase is refused when it is made.** Every log
+  record, whatever makes it, has to be at most `record_bytes` together with 1.5 bytes for each
+  character of its text and 64, else `MPCE-E980` with the bound `record_bytes` and nothing taken.
+  At the limits a document takes, one update always fits, and so does an edit that one update
+  holds. Three kinds of change can be over it: an edit larger than one update (of many places, or
+  of more than `frame_bytes`; make it as smaller edits), one that restores a great many separate
+  pieces of deleted text (restore it in several changes), and a request of several parts (send them
+  as smaller requests). `Refusal::next_step` says so; the refusal's `over` says by how many bytes,
+  the room counted. Records stored before this are read as they were.
+  A request whose parts come to at most `2 * record_bytes / 5 - 128` bytes always fits.
+- **A healthy document over a lowered limit has a refusal of its own: `MPCE-E1083
+  store_record_over_limit`, where the load answered `MPCE-E561 store_corrupt`.** So did every call
+  that takes a record, when another document under higher limits had written the store's last record
+  (a cut, say): it answers as the load does now. A host that
+  matches on `MPCE-E561` (say, to restore a backup) sees the new code when a stored record is whole
+  and longer than `record_bytes`, or holds a string longer than `string_bytes_per_op`.
+  `Refusal::StoreRecordOverLimit` names the record, the limit, its value and the size needed. Nothing
+  is damaged and nothing was changed: open the document with that limit raised to at least that size,
+  and keep it raised. A record whose length is wrong, or that fails its checksum, is `MPCE-E561` as
+  before.
+- **`Limits::alloc_per_input_byte` below 64 is no longer taken.** `Engine::new` and `Engine::load`
+  refuse it with `MPCE-E985`, field `alloc_per_input_byte`, and `Limits::check` names the same field.
+  Below 64, the default, a document could be made whose text can't be purged afterwards, or that
+  doesn't open again after the purge; at the lowest values, one that doesn't open after an edit. From
+  64 up none of these can happen. If you set a lower value, raise it to at least 64: a document
+  stored under the lower one opens as it is.
+- **With `unstable-multi-writer`, an update with too many text inserts for its size is now refused
+  with `MPCE-E997`, no longer `MPCE-E960`.** The refusal is
+  `CausalCheckOverLimit` with `limit: "placement"`; its `value` is what `Budget`'s `needed` was, and
+  `max` is the limit. `check_update` and `check_update_parts` return it as well as `apply`. The limit
+  itself is the same as in every release since
+  0.0.1. What to do: split the update and send the parts, never the same update again. `E960` stays
+  for an update over the work budget. Who can meet it: only builds with
+  `unstable-multi-writer`, since a default build doesn't have the calls that take updates. Updates
+  made by `Change::parts`, `encode_state_from`, `encode_diff_from` and the `encode_*_parts_from`
+  calls are within the limit. How to migrate: where you match `MPCE-E960` to split an update, match
+  `MPCE-E997` too.
+- **With `unstable-multi-writer`, an update with one run over the same limit on its own is refused
+  too, with `MPCE-E997` and `limit: "placement_run"`.** `check_update` and `check_update_parts` now
+  judge each run of an update alone, at its fewest bytes, by the measure the engine cuts its own
+  changes by. No release since 0.0.1 makes such a run. What to do: such an update can't be split; set
+  it aside and report it, and don't send it again. A store that holds such a run opens as before. How
+  to migrate: where you split an update on `MPCE-E997`, look at `limit` first.
+
+- **`Purged::change` is gone; `Purged::changes()` gives every change of the purge, in order,** and
+  `Purged` is `#[must_use]`. A purge is no longer refused for its number of pieces: one of more
+  than 65,536 separate pieces was `MPCE-E980`. It is one change up to `Limits::record_bytes`, and
+  several, each valid alone, only past that. The one size refusal left: a purge whose rewrite of
+  the checkpoint (record 1) would be over `record_bytes` is `MPCE-E980` bound `checkpoint`, before
+  anything is taken, until the store format splits text into parts. With `unstable-multi-writer`
+  (behind its flag), a replica near that bound keeps the purged text in its
+  stored checkpoint until that format: its owed rewrite (`rewrite_after`) is refused `MPCE-E980`
+  bound `checkpoint`, remedy `NotKnownHere`. That state is visible to its host, never silent: the
+  refusal, asked again, says the same.
+  To migrate: where you stored or sent `purged.change`, do it for every one of `purged.changes()`,
+  in order; leave none out, or what it erases stays readable there. `Engine::purge_generation`
+  already writes all their records. Send each one's `Change::parts` (with `unstable-multi-writer`; see
+  the next entry). Take what you need of them before you move `purged.rewrite` or `purged.switch`. To show
+  the purge as one entry in a history, keep its changes under one group of your own.
+- **A single-replica document keeps no op log in memory, from birth**.
+  A document made by `Doc::new`, or by `fork` at an earlier version, in single-replica mode kept
+  every change's runs in memory until its first cut, growing with every edit; a loaded one already
+  did not. Undo and history never read them (they replay from the records).
+  `is_history_resident()` is `false` from birth, and every store-free call that read the op log
+  now answers `MPCE-E263` on such a document from birth, as it already did after a load or a cut.
+  They are, each with its migration (the `_from` form, given the host's records):
+  - `encode_state()`: use `encode_state_from(&records)`, or `encode_state_parts_from(&records)`
+    for a state too large for one frame.
+  - `encode_diff(remote)` (`unstable-multi-writer`; in the mode it is `MPCE-E1008`, so this is a
+    document born single-replica after `leave_single_replica`): use
+    `encode_diff_from(remote, &records)`, or `encode_diff_parts_from(remote, &records)` /
+    `encode_diff_parts_from_vv(&vv_parts, &records)` for a diff too large for one frame.
+  - `encode_since(&since)` (`unstable-multi-writer`, the same case as `encode_diff`): use
+    `encode_since_from(&since, &records)`.
+  - `fork(Some(earlier), nonce)` (it rebuilt that version from the op log); a fork at the current
+    version, `fork(None, nonce)`, is unchanged. See below.
+
+  In place of `fork(Some(earlier), nonce)`: read the earlier version from the records with
+  `History::text_at(root, &earlier, &records)` (and `change_at` / `changes_since` for what
+  changed), and branch with `fork(None, nonce)`, a twin at the current version. A writable
+  document at an earlier version has no single-replica replacement, as it had none after a load
+  or a cut; with the `unstable-multi-writer` feature, a document made with
+  `Config::with_single_replica(false)` keeps its op log and still forks at an earlier version.
+  A host that forks only at the current version (`fork(None, ..)`) is unaffected.
+
+- **`Change::update` is private: a host sends `Change::parts`.** One change may now be more than one
+  update holds (see the next entries), and a host that read `update` would have stored such an edit
+  and sent nothing of it, without an error. `Change::parts` returns
+  `Result<&[Canonical], Refusal>` and is `#[must_use]`. With `unstable-multi-writer`, outside
+  single-replica mode, it is `Ok`: every frame of the change, in order. Send all of them as one
+  request, or none. The list is empty only for a change that wrote nothing. In single-replica
+  mode (the default) it is always `MPCE-E1008`: there is nobody to send to.
+  To migrate: in single-replica mode, drop any read of `update`; `record` and `stable_record` are
+  what you store. With `unstable-multi-writer`, replace `change.update` with `change.parts()?`, and
+  hand the receiver all of them in one `Engine::check_update_parts`, not one by one.
+- **`Refusal::ChangeTooLarge` (`MPCE-E980`) has a new field, `over: Option<u64>`,** and the variant is
+  `#[non_exhaustive]`, so a later field breaks nobody. It holds how many bytes an edit's record is
+  over `Limits::record_bytes` (bound `record_bytes`), or a purge's rewritten checkpoint is past it
+  (bound `checkpoint`), and `None` at every other bound. To migrate, match it with
+  `ChangeTooLarge { bound, .. }`. The refusal's `Display` says the number in words.
+- **An edit of many places, or of more than 4 MiB, is no longer refused.** An edit of more than
+  65,536 places (a replace-all, or a select-all and delete over many pieces) or of more bytes than
+  `Limits::frame_bytes` was `MPCE-E980`. It is now one change: one `record` and one history entry,
+  up to `Limits::record_bytes`. No single update holds it: with
+  `unstable-multi-writer`, `Change::parts` gives the frames to send: all of them, in order, as one
+  request. `Change::ids` holds one id for each run. One value too large for a frame by itself is
+  still refused. Every other edit is written byte for byte as before.
+- **A paste of more than 65,536 characters can be purged and still be sent.** Purging many
+  separate places of one long insert cut it into pieces, and over 65,536 pieces it could no longer
+  be sent to another device (`MPCE-E166`). One insert of more than 65,536 characters is now
+  written as several, each of at most 65,536. It is still one edit: one `Change`,
+  one `record`, one entry in the history.
+  What a host may see now: `Change::ids`, `Change::edit_ids` and a history entry's `ids`
+  (`ChangeShape::ids`) hold one id for each 65,536 characters where they held one for the whole
+  insert. The ids follow each other without a gap. A host that reads only the first must read them
+  all.
+  To migrate: where you take `ids[0]` or `edit_ids()[0]` for the edit, take the whole list. The runs
+  follow each other, so the first one's start and all their lengths added up give the old answer.
+  Each further part takes about 30 bytes of the update. Documents written before keep their long
+  inserts as they are. No API or format changes: 0.0.1 to 0.0.6 read these updates.
+
+### Added
+
+- **A cut built off the document's lock and switched in with a short hold.** Under the lock,
+  `Engine::prepare_cut` makes a `history::CutJob` in constant time: a copy-on-write copy of the
+  document at its position, and the store's record count then. It reads no record, and typing goes
+  on on the document. It refuses, with nothing made, `MPCE-E990` (the document is unusable),
+  `MPCE-E584` (a store switch is open), `MPCE-E1013` (single-replica mode, S not at the head) and
+  `MPCE-E566` (no store secret). Off the edit path, with no lock held:
+  1. `CutJob::build` reads what the cut owes from the old generation, compacts the copy to its S,
+     and encodes and seals the new generation's base records (`history::EncodedCut`). The host
+     writes them as the new generation.
+  2. `EncodedCut::verify_staged` loads the new generation back from the host's store and checks
+     that it loads to the state the copy had (`history::BuiltCut`).
+  3. `BuiltCut::catch_up`, as often as needed, reads the records the document took since,
+     verifies each under the old generation's chain, seals it again for the new one and replays
+     it (`history::CutDeltaBatch`: the records for the host to write after the base).
+  Back under the lock, `Engine::stage_cut` seals and replays the records taken since the last
+  catch-up, at most `history::SMALL_DELTA_THRESHOLD` (16), and installs the caught-up document as
+  the live one, with no load. It returns `history::CutStaged`: those records, to write in the
+  switch's transaction, the old generation's records dropped and kept, and the store switch
+  (`erase::SwitchPending`), open until the host releases it with `Engine::generation_switched`.
+  The state it replaced moves into the `BuiltCut`, for the host to drop off the edit path; the
+  `BuiltCut` is then spent (`MPCE-E188` if staged again). A refused stage takes nothing from it,
+  so the host can run another catch-up and stage again. The same calls are on `engine::Doc`.
+- **A document with several writers is cut too** (not only in single-replica mode): the build
+  compacts its copy to the document's current S before it encodes.
+- `history::CutCancel`: a shared flag. The build, the read-back and a catch-up check it between
+  their steps; once the host cancels it (before a purge, for one) they stop with `MPCE-E1082`
+  and keep nothing. A stage after a purge since the build is refused `MPCE-E568`.
+- `history::MAX_CATCHUP_ROUNDS` (3): the catch-up rounds a host runs before it paces or abandons
+  a cut. `history::SWAP_STAGE_C_MAX_ABOVE_S` (15,000): the most changes above S a stage with
+  records to apply accepts; a stage with none swaps whatever lies above S.
+  `Meter::cut_swap_deferrals` counts the stages refused for it (`MPCE-E1086`).
+- `CutJob::at`, `CutJob::snapshot_record_count`; `EncodedCut::at`, `base_records`,
+  `compaction_units`, `next_record_index`, `pre_cut_digest` (compare it only within one process:
+  it is no stable encoding), `snapshot_record_count`; `BuiltCut::applied_through`,
+  `catch_up_rounds`, `covered_old_records`, `next_record_index`.
+- `history::RecordSource` is implemented for `&T` wherever `T` implements it, so a host keeping
+  its store passes `&store`.
+- New refusals, each with nothing switched and the old generation kept:
+  - `MPCE-E1082 cut_cancelled` (`Refusal::CutCancelled`): the build, the read-back or a catch-up
+    saw its `CutCancel` cancelled. The host sweeps any staged records of the new generation.
+  - `MPCE-E1084 cut_readback_failed` (`Refusal::CutReadbackFailed`, its `reason` a
+    `refusal::CutReadbackReason`: `Load`, `StableBehindHead` or `StateMismatch`): the staged new
+    generation did not load, loaded with S behind its head, or loaded to another state than the
+    copy's; from `stage_cut` too, when the replay is refused or leaves S behind the head. A fault
+    to report, never retried; the host discards the staged generation.
+  - `MPCE-E1085 cut_delta_too_large` (`Refusal::CutDeltaTooLarge { remaining, limit }`): more
+    records since the last catch-up than a stage takes. Run another catch-up, or retry when the
+    document is quieter.
+  - `MPCE-E1086 cut_swap_deferred` (`Refusal::CutSwapDeferred { changes_above_s, limit }`): a
+    stage with records to apply while more changes lie above S than it takes. Retry once S moves.
+  - `MPCE-E1087 cut_multi_writer_unsupported` (`Refusal::CutMultiWriterUnsupported`): registered
+    and never returned, since a document with several writers is cut; never reused.
+  Each has its `refusal::codes` constant: `CUT_CANCELLED`, `CUT_READBACK_FAILED`,
+  `CUT_DELTA_TOO_LARGE`, `CUT_SWAP_DEFERRED`, `CUT_MULTI_WRITER_UNSUPPORTED`.
+
+### Changed
+
+- The texts of `Refusal::next_step` changed for these codes: `MPCE-E162`–`E173`, `E175`–`E181`,
+  `E184`–`E186`, `E192`, `E195`, `E196`, `E199`, `E262`, `E265`, `E266`, `E584`, `E860`–`E866`, `E960`,
+  `E961`, `E963`, `E970`, `E980`, `E982`, `E995`, `E1000` and `E1003`. The texts are for people: no
+  code may match on them, match on `Refusal::code`.
+
+- The next step of `MPCE-E1010` (a checkpoint over a limit, `Refusal::next_step`) says what helps
+  today: open the document with the limit named raised to at least the size named, if the host can
+  afford it, and keep it raised. After that cut the document opens only under a limit that large;
+  set back to the old one, its load is refused (`MPCE-E1083`) and nothing in the store changes. No
+  API changed.
+
+- Writing an insert of many pieces now takes time in step with their number.
+
+- **A door check with S set may now charge more work units than before, never fewer, and the same
+  on every replica.** The check that each run's own past holds S charged the steps its walk
+  took, and those followed how the replica held the document (whether it was cut, the order it
+  took the changes in), so one update could be charged different units on two replicas holding
+  the same document. It now charges the cost of the questions it asks, worked out from the
+  document's state at S, the same on every replica, and never less than the steps its walk
+  takes. Which updates are refused, and with which codes, is unchanged. The earlier change
+  that made these questions share one walk said it changed no budget; that did not hold for work
+  units.
+
+- A purge of a document that was never cut takes time in step with its records.
+- A purge's time grows in step with the pieces purged and the document's runs.
+- A purge of many pieces of one long typed run no longer rebuilds the run for each piece.
+- In single-replica mode an edit no longer encodes an update nobody is sent.
+
+### Fixed
+
+- `MPCE-E980` for a local edit whose store record is over `Limits::record_bytes` names that limit
+  (`bound: "record_bytes"`). It named `frame_bytes`, which such an edit fits.
+
+- **With `Limits::alloc_per_input_byte` at 0 or 1, a purge could be refused after it was taken**
+  (`MPCE-E168`), so the document had to be opened again. It took a purge that rewrites many records:
+  over a hundred at the default `alloc_slack`. Nothing was lost: the store was as before the purge,
+  and the text to be erased was still in it. Such a purge now goes through. The default, 64, and
+  every other value from 2 up were not affected. In 0.0.1 to 0.0.6.
+
 ## 0.0.6
 
 ### Fixed

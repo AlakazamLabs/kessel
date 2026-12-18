@@ -23,9 +23,9 @@
 //! | `E660–E699` | erasure | purge |
 //! | `E860–E879` | structured | list and map ops |
 //! | `E880–E899` | structured | reserved for other root kinds |
-//! | `E960–E989` | limits | budgets, caps, purge preconditions (E961: a client's update past the size budget; E963: a client's update past the resident cap, client admission only; E965–E979: the sync block; E980: a local change past a decoder bound; E982: an outbound single frame over `frame_bytes` or the door's causal limits; E983–E985: the version-vector parts and the limits floor; E986: a malformed request of parts; E987: a part size below the largest checkpoint entry; E970: a structured restore's cover, declared with the structured ops) |
+//! | `E960–E989` | limits | budgets, caps, purge preconditions (E961: a client's update past the size budget; E963: a client's update past the resident cap, client admission only; E965–E979: the sync block; E980: a change over a limit of this side, made here or arrived; E982: an outbound single frame over `frame_bytes` or the door's causal limits; E983–E985: the version-vector parts and the limits floor; E986: a malformed request of parts; E987: a part size below the largest checkpoint entry; E970: a structured restore's cover, declared with the structured ops) |
 //! | `E1000–` | four digits | new limit and class codes, in blocks the registry records; E1000: a change naming two parents on one agent's line; E1003: a schema with a list or map root, which 0.0.1 doesn't open (not produced since) |
-//! | `E990–E999` | limits | internal: an invariant broke, or a walk passed its proven bound (a bug; nothing applied); E995: a merge run that doesn't fold; E997: a causal-past check over its per-update limits, K, L_T, L_E and P, the limit named |
+//! | `E990–E999` | limits | internal: an invariant broke, or a walk passed its proven bound (a bug; nothing applied); E995: a merge run that doesn't fold; E997: an update over a per-update limit counted from the update alone, K, L_T, L_E, P, `placement` or `placement_run`, the limit named |
 //!
 //! **One check order at every site**: an update is
 //! checked by one function, the engine's step check, at the door, at a store's
@@ -40,6 +40,8 @@
 //! 6. parents and the causal order: `E182`, `E264`, `E174`, `E175`;
 //! 7. the agent's line and lamport: `E195`, `E995`, `E179`, `E181`;
 //! 8. the resident cap: `E963`; 9. work: `E960`.
+//!
+//! At the door, the limits counted from the update alone (`E997`) come between 6 and 7.
 //!
 //! So `E1000` comes before `E176`: a forged run naming two parents on one line and equivocating
 //! is `E1000` everywhere. A store reports the rules it has no typed name for as its own check
@@ -58,10 +60,140 @@ use crate::{AgentId, EventId};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Code(pub &'static str);
 
+/// What a client does when it gets a refusal: the class of its code ([`Refusal::class`],
+/// [`Code::class`], the whole table in [`codes::CLASSES`]).
+///
+/// **A person's work is set aside only for what is wrong with the edit itself, never for a limit,
+/// a setting, a version or a server.**
+///
+/// In every class but [`EditSkipped`](RefusalClass::EditSkipped) and
+/// [`CallRefused`](RefusalClass::CallRefused), the edits the client made and hasn't seen accepted
+/// are kept until they are in or a person has decided about them.
+///
+/// The class is about an update that was refused. The same code met while a host opens its own
+/// store is the host's matter: [`Refusal::next_step`] says what to do.
+///
+/// Feature `unstable-multi-writer`: Unstable and not covered by any compatibility promise.
+#[cfg(feature = "unstable-multi-writer")]
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefusalClass {
+    /// Wait and retry without asking anyone: keep the pending edits in order, later edits behind
+    /// the refused one, and send them again unchanged under the same agent id. Nothing is lost,
+    /// and nothing is wrong with the edits.
+    Wait,
+    /// This one edit doesn't apply: tell its author and go on with the rest. Only for an edit the
+    /// host re-bases for a client (something it names was taken or removed meanwhile). Between
+    /// replicas it never happens: both edits are taken.
+    EditSkipped,
+    /// The author's own engine refused the call before making an edit: nothing was made, so there
+    /// is nothing to send, keep or undo. Fix the call. For the same code on an update another
+    /// party sent, see [`RefusalClass::over_wire`].
+    CallRefused,
+    /// Put the two sides in step, then send the pending edits again. Nothing is lost, and nothing
+    /// is wrong with the edits. Usually one side is behind or they diverged: fetch what is missing
+    /// or resync first. Four cases differ:
+    ///
+    /// - **The update is over a limit for one update** (`MPCE-E984`, `MPCE-E997`): send it again
+    ///   in smaller parts. For both, the same over-limit update (for `MPCE-E984`, a peer's
+    ///   version-vector frame) twice on one connection ends it: the host closes that connection
+    ///   (the update is refused every time, so the sender isn't splitting it), over
+    ///   `placement_run` and over the vector's hint as well, where splitting doesn't help.
+    /// - **It was damaged on the way** (`MPCE-E162`, `MPCE-E164`, `MPCE-E169`, `MPCE-E170`): send
+    ///   it again from what the client holds. Only if the client's own copy gives the same error
+    ///   again is it [`Quarantine`](RefusalClass::Quarantine).
+    /// - **The other side runs a newer engine** (`MPCE-E165`): an update of the app is needed. The
+    ///   text stays pending and shown until then.
+    /// - **The two sides differ in engine version or limits** ([`Peer::Differs`]): bring them into
+    ///   line first, then send it again.
+    Resync,
+    /// The document is full, or the right to write is gone: the text is kept, still shown and can
+    /// be copied, and it goes in by itself once there is room or the right is back. Nobody types
+    /// it again.
+    Parked,
+    /// The update is broken, forged or of a kind this document doesn't take, and sending it again
+    /// won't help: set it and the edits after it aside, tell the person and report the fault. The
+    /// text stays available to merge back.
+    ///
+    /// For an update from another party only between two with the same engine version and the same
+    /// limits: [`RefusalClass::over_wire`] takes that comparison as its [`Peer`].
+    Quarantine,
+    /// Not about the client's edit: a matter of the store, a setting, the host's own call or the
+    /// engine. An edit already made stays pending as it is. [`Refusal::next_step`] says what the
+    /// host does.
+    HostSide,
+}
+
+#[cfg(feature = "unstable-multi-writer")]
+impl RefusalClass {
+    /// The class when the refused update came over the wire from another party, `peer` saying how
+    /// its engine version and its [`Limits`](crate::codec::Limits) compare with this side's:
+    ///
+    /// - [`Peer::Equal`]: [`CallRefused`](RefusalClass::CallRefused) becomes
+    ///   [`Quarantine`](RefusalClass::Quarantine), every other class stays. The sender's own engine
+    ///   would have refused such an edit before making it, so no honest engine made this update.
+    /// - [`Peer::Differs`]: [`CallRefused`](RefusalClass::CallRefused) and
+    ///   [`Quarantine`](RefusalClass::Quarantine) both become [`Resync`](RefusalClass::Resync),
+    ///   every other class stays. An honest edit can be refused here too, so nothing is set aside:
+    ///   the text stays pending and shown until one side is updated or the limits are brought into
+    ///   line, and is sent again then. A forged update stays pending as well; a host may close a
+    ///   connection that keeps sending one.
+    pub const fn over_wire(self, peer: Peer) -> RefusalClass {
+        match (self, peer) {
+            (RefusalClass::CallRefused, Peer::Equal) => RefusalClass::Quarantine,
+            (RefusalClass::CallRefused | RefusalClass::Quarantine, Peer::Differs) => {
+                RefusalClass::Resync
+            }
+            (
+                RefusalClass::Wait
+                | RefusalClass::EditSkipped
+                | RefusalClass::Resync
+                | RefusalClass::Parked
+                | RefusalClass::Quarantine
+                | RefusalClass::HostSide,
+                _,
+            ) => self,
+        }
+    }
+}
+
+/// How the other party's engine version and [`Limits`](crate::codec::Limits) compare with this
+/// side's, for [`RefusalClass::over_wire`]. Compare both when the client joins.
+///
+/// Feature `unstable-multi-writer`: Unstable and not covered by any compatibility promise.
+#[cfg(feature = "unstable-multi-writer")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Peer {
+    /// Compared, and both are the same: the same engine version and the same limits.
+    Equal,
+    /// The engine version or a limit differs, or they were not compared.
+    Differs,
+}
+
+#[cfg(feature = "unstable-multi-writer")]
+impl Code {
+    /// What a client does about this code: its row in [`codes::CLASSES`]. Every code of
+    /// [`codes::ALL`] has a class.
+    ///
+    /// `None` only for a code this engine doesn't know (one from a newer engine):
+    /// treat it as [`Wait`](RefusalClass::Wait), with a notice to the host that names the code, and
+    /// never as [`Quarantine`](RefusalClass::Quarantine). The text stays pending and shown.
+    ///
+    /// Feature `unstable-multi-writer`: Unstable and not covered by any compatibility promise.
+    pub fn class(&self) -> Option<RefusalClass> {
+        codes::CLASSES
+            .iter()
+            .find(|(_, row)| row.contains(self))
+            .map(|(class, _)| *class)
+    }
+}
+
 /// The allocated codes (append-only, as the host registry's). [`Refusal::code`] gives a
 /// refusal's.
 pub mod codes {
     use super::Code;
+    #[cfg(feature = "unstable-multi-writer")]
+    use super::RefusalClass;
 
     // E162–E173: the door (the codec's `DecodeRefusal::code`)
     /// `DecodeRefusal`: see its variant.
@@ -230,6 +362,36 @@ pub mod codes {
     /// `string_bytes_per_op`; the cause is typed ([`super::CheckpointLimit`]). Nothing was written
     /// or adopted; the document is unchanged. Class: store/limit, not retryable.
     pub const CHECKPOINT_OVER_LIMIT: Code = Code("MPCE-E1010");
+    /// A load, or a call that takes a record (it reads the store's last one, which another document
+    /// may have written under higher limits), under limits lower than the document was stored with:
+    /// a record is whole (its header
+    /// gives exactly the bytes the store handed over, its checksum is right) and longer than
+    /// `record_bytes`, or it holds one string longer than `string_bytes_per_op` and decodes without
+    /// that limit. The limit, its value and the size needed are named. Nothing was opened or changed,
+    /// and nothing is damaged: a record that fails any of this is `MPCE-E561`. Class: host, not
+    /// retryable as is (raise the limit named). See [`super::Refusal::next_step`].
+    pub const STORE_RECORD_OVER_LIMIT: Code = Code("MPCE-E1083");
+    /// The Swap: a cut's off-thread build, staged read-back or catch-up saw its `CutCancel`
+    /// cancelled (a purge, for one) and exited, dropping its copy. Nothing was switched. Class:
+    /// host. See [`super::Refusal::next_step`].
+    pub const CUT_CANCELLED: Code = Code("MPCE-E1082");
+    /// The Swap: the staged new generation, loaded back from the staged bytes, did not load, loaded
+    /// with S behind its head, or did not match the pre-encode state (cut-state digest, version,
+    /// applied position). Nothing was switched; a fault to report, never a retry loop. Class: host.
+    /// See [`super::Refusal::next_step`].
+    pub const CUT_READBACK_FAILED: Code = Code("MPCE-E1084");
+    /// The Swap: too many records arrived since the last catch-up for the switch; nothing was
+    /// taken from the built cut. Class: host, retryable. See [`super::Refusal::next_step`].
+    pub const CUT_DELTA_TOO_LARGE: Code = Code("MPCE-E1085");
+    /// The Swap: too many changes lie above S to swap within the hold bound; nothing was taken
+    /// from the built cut. Class: host, retryable. See [`super::Refusal::next_step`].
+    pub const CUT_SWAP_DEFERRED: Code = Code("MPCE-E1086");
+    /// The Swap: no longer returned. An engine version before multi-writer target-S compaction
+    /// refused `prepare_cut` on a multi-writer document (not single-replica mode) with it, up
+    /// front, before any work. This version cuts a multi-writer document (its build compacts the
+    /// copy to the target S). The code stays registered and is never reused. Class: host. See
+    /// [`super::Refusal::next_step`].
+    pub const CUT_MULTI_WRITER_UNSUPPORTED: Code = Code("MPCE-E1087");
     /// Another document changed this document's store after this one last read or wrote it:
     /// the store has records past this document's last one,
     /// or its last record isn't the one this document holds there. Asked by every call that takes
@@ -421,6 +583,9 @@ pub mod codes {
     /// counts), so a reload after a cut can change how much room a document has, and an `MPCE-E961`
     /// verdict can differ between a cut-loaded and a replayed host. E961 is client-only, so this never
     /// splits replicas.
+    ///
+    /// **For a host:** when the document is full and much of it is deleted, a cut now is the way to make
+    /// room, as far as the stable point allows.
     pub const DOC_TOO_LARGE: Code = Code("MPCE-E961");
     /// Too many live snapshots of one document.
     pub const SNAPSHOT_CAP: Code = Code("MPCE-E962");
@@ -431,9 +596,12 @@ pub mod codes {
     /// A purge while read snapshots are live: the host drains its snapshot
     /// jobs first. Snapshots are never revoked mid-read.
     pub const SNAPSHOTS_LIVE: Code = Code("MPCE-E964");
-    /// A local change whose update or store record would pass a decoder bound
-    /// (`Limits::events_per_update`, `frame_bytes`, `string_bytes_per_op`, ...): refused whole,
-    /// never split, nothing stored (every receiver and this store's own load would refuse it).
+    /// A change over a limit of this side (`Limits::events_per_update`, `frame_bytes`,
+    /// `string_bytes_per_op`, `record_bytes`, ...): one made here whose update or store record would
+    /// pass it (every receiver and this store's own load would refuse it), or an update that arrived
+    /// whose store record would. Refused whole, never split, nothing stored or applied. Also
+    /// `Engine::checkpoint` when the checkpoint takes more than one record
+    /// (`checkpoint_part_bytes`): nothing was made.
     pub const CHANGE_TOO_LARGE: Code = Code("MPCE-E980");
     /// An outbound single-frame update (`encode_state`, and with `unstable-multi-writer` `encode_diff` and
     /// `encode_since`, and their `_from` forms) over `Limits::frame_bytes`, or past the
@@ -587,21 +755,186 @@ pub mod codes {
         OS_RANDOM_UNAVAILABLE,
         CHECKPOINT_PAIRED_WITH_NEW_STORE_HEADER,
         SINGLE_REPLICA_STORE,
+        STORE_RECORD_OVER_LIMIT,
+        CUT_CANCELLED,
+        CUT_READBACK_FAILED,
+        CUT_DELTA_TOO_LARGE,
+        CUT_SWAP_DEFERRED,
+        CUT_MULTI_WRITER_UNSUPPORTED,
         PAUSE_OVER_BOUND,
         EASY_PENDING_FULL,
         PENDING_BOUND_OVER_CAP,
     ];
+
+    /// What a client does about each code: one row per class, in the order of [`RefusalClass`],
+    /// every code of [`ALL`] in exactly one. This is the only place a code's class is written
+    /// ([`Code::class`] reads it).
+    ///
+    /// Feature `unstable-multi-writer`: Unstable and not covered by any compatibility promise.
+    #[cfg(feature = "unstable-multi-writer")]
+    pub const CLASSES: &[(RefusalClass, &[Code])] = &[
+        (
+            RefusalClass::Wait,
+            &[BUDGET, RESIDENT_CAP, PURGE_SWITCH_PENDING],
+        ),
+        (
+            RefusalClass::EditSkipped,
+            &[KEY_REUSED_CONCURRENTLY, ANCHOR_DROPPED_CONCURRENTLY],
+        ),
+        (
+            RefusalClass::CallRefused,
+            &[
+                FRAME_TOO_LARGE,
+                BAD_OFFSET,
+                BAD_HUNKS,
+                NO_ROOT,
+                WRONG_KIND,
+                SCHEMA_REJECT,
+                BAD_SCHEMA,
+                BAD_POSITION,
+                KEY_REUSED,
+                UNKNOWN_KEY,
+                ANCHOR_DROPPED,
+                SELF_ANCHOR,
+                DROP_LIVE,
+                BAD_KEY,
+                TARGET_DROPPED,
+                UNDEL_COVER_TOO_LARGE,
+                CHANGE_TOO_LARGE,
+                PAUSE_OVER_BOUND,
+                EASY_PENDING_FULL,
+                PENDING_BOUND_OVER_CAP,
+            ],
+        ),
+        (
+            RefusalClass::Resync,
+            &[
+                MISSING_DEPS,
+                BASE_TOO_OLD,
+                BELOW_STABLE,
+                OTHER_EPOCH,
+                UNKNOWN_VERSION,
+                UNKNOWN_CHANGE,
+                // damaged on the way
+                TRUNCATED,
+                TRAILING_BYTES,
+                BAD_MAGIC,
+                CHECKSUM,
+                // a newer engine on the other side
+                UNKNOWN_FIELD,
+                // send again: in smaller parts, or from the state
+                VV_REFUSED,
+                CAUSAL_CHECK_OVER_LIMIT,
+                APPEND_FAILS_LOAD_RULES,
+            ],
+        ),
+        (RefusalClass::Parked, &[DOC_TOO_LARGE]),
+        (
+            RefusalClass::Quarantine,
+            &[
+                NON_CANONICAL,
+                COUNT_OVER_BOUND,
+                TOO_DEEP,
+                AMPLIFICATION,
+                BAD_UTF8,
+                INT_OVER_JS_SAFE,
+                CYCLE,
+                EQUIVOCATION,
+                FOREIGN_AGENT,
+                OVERLAPPING_RANGES,
+                COUNTER_OVERFLOW,
+                BAD_AGENT,
+                BAD_LAMPORT,
+                CLIENT_PROVENANCE,
+                DROP_NOT_ALLOWED,
+                AGENT_LINE_FORK,
+                PURGE_NOT_ALLOWED,
+                REF_NOT_IN_PAST,
+                FORGED_RIGHT_CHILD,
+                FORGED_LEFT_CHILD,
+                RESTORE_COVER_MISMATCH,
+                MERGE_NOT_A_FOLD,
+                OWN_LINE_PARENTS,
+            ],
+        ),
+        (
+            RefusalClass::HostSide,
+            &[
+                ROOT_KIND_NOT_NATIVE,
+                // a receipt is no edit: the numbering of sends is at fault
+                FALSE_RECEIPT,
+                STABLE_REGRESS,
+                HISTORY_COMPACTED,
+                HISTORY_NOT_RESIDENT,
+                STORE_NEWER,
+                STORE_CORRUPT,
+                STORE_TORN,
+                LOAD_CHECK,
+                WRONG_ENGINE,
+                CHECKPOINT_INCOMPLETE,
+                STORE_SECRET_MISSING,
+                CHECKPOINT_MAC,
+                CUT_PURGE_PENDING,
+                RECHECK_NEEDS_CHECK,
+                RESEND_NEEDS_SETTLE,
+                STORE_KEYS_WRONG,
+                LOAD_WALK_CEILING,
+                STABLE_PART_OF_CHANGE,
+                RECORD_MAC,
+                STABLE_RECORD_REGRESSED,
+                RECORD_KIND_MISMATCH,
+                UNSTAMPED_STORE_REFUSED,
+                S_INDEX_INVALID,
+                S_RECORD_MISSING,
+                CHECKPOINT_DROPS_S_RECORD,
+                STORE_NONCE_INVALID,
+                SWITCH_TOKEN_MISMATCH,
+                PURGE_EMPTY,
+                PURGE_UNKNOWN,
+                SNAPSHOT_CAP,
+                SNAPSHOTS_LIVE,
+                INVARIANT,
+                CHECKPOINT_LAMPORT_ABOVE_CEILING,
+                SINGLE_REPLICA_MODE,
+                STABLE_NOT_AT_HEAD,
+                CHECKPOINT_PAIRED_WITH_NEW_STORE_HEADER,
+                SINGLE_REPLICA_STORE,
+                STORE_MOVED,
+                WEAK_STORE_KEY,
+                OS_RANDOM_UNAVAILABLE,
+                WRONG_REPLICA,
+                OUTBOUND_FRAME_TOO_LARGE,
+                VV_TOO_LARGE,
+                LIMITS_BELOW_FLOOR,
+                REQUEST_MALFORMED,
+                PART_CAP_BELOW_ENTRY,
+                CHECKPOINT_OVER_LIMIT,
+                STORE_RECORD_OVER_LIMIT,
+                // the Swap's five: host calls, as every cut code
+                CUT_CANCELLED,
+                CUT_READBACK_FAILED,
+                CUT_DELTA_TOO_LARGE,
+                CUT_SWAP_DEFERRED,
+                CUT_MULTI_WRITER_UNSUPPORTED,
+            ],
+        ),
+    ];
 }
+
+/// The text placements' limit asked of one run alone, as `MPCE-E997` names it
+/// ([`Refusal::CausalCheckOverLimit`]): its next step is not the other limits'.
+pub(crate) const PLACE_RUN_LIMIT: &str = "placement_run";
 
 /// Why an outbound single frame is refused (`MPCE-E982`): hosts branch on it.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutboundCause {
-    /// Over `Limits::frame_bytes`.
+    /// Over `Limits::frame_bytes`, or over another limit on what one frame holds
+    /// (`Limits::events_per_update`, `string_bytes_per_op`, the decoder's allocation budget).
     FrameBytes,
     /// Past the door's placement bound: `inserts` text
     /// insert segments at `place_seg_bound` each over the placement cap of `bytes` wire bytes,
-    /// which every receiver refuses (`MPCE-E960`). The parts form cuts it.
+    /// which every receiver refuses (`MPCE-E997`, limit `placement`). The parts form cuts it.
     Placement {
         /// The frame's text insert segments.
         inserts: u64,
@@ -618,6 +951,28 @@ pub enum OutboundCause {
         /// The limit.
         max: u64,
     },
+}
+
+/// The remedy for a purge refused at `MPCE-E980` bound `checkpoint`
+/// ([`Refusal::ChangeTooLarge`]): hosts branch on it, and its next step says the same.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Remedy {
+    /// Not a purge's checkpoint refusal: every other bound.
+    NotApplicable,
+    /// A cut first makes room: record 1 as a cut would write it now, with this purge's erasure,
+    /// is within `record_bytes`. Cut, then purge again.
+    CutFirst,
+    /// A cut first does not make room: this document cannot delete that text for good until the
+    /// store format splits text into parts.
+    NeedsNewerFormat,
+    /// Not known where the refusal was made, so no route is named: only that nothing was erased
+    /// and that this document's checkpoint would be too large for one record. `rewrite_after`
+    /// gives it (the purge already applied, its rewrite pending: a cut can't be adopted until
+    /// that rewrite finishes, `MPCE-E568`, so whether a cut first makes room isn't computed
+    /// there), and `purge` where an earlier purge's rewrite is still pending or the cut it
+    /// measures refuses.
+    NotKnownHere,
 }
 
 /// Which key of a document's keys is weak: named, never
@@ -729,6 +1084,19 @@ impl WorkSpent {
     }
 }
 
+/// How the Swap's staged read-back failed ([`Refusal::CutReadbackFailed`], `MPCE-E1084`).
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CutReadbackReason {
+    /// The staged records did not load: the load's own refusal.
+    Load(Box<crate::erase::LoadFailure>),
+    /// They loaded with S behind their head.
+    StableBehindHead,
+    /// They loaded to another state than the pre-encode copy's (cut-state digest, version or
+    /// applied position).
+    StateMismatch,
+}
+
 /// A refusal: what was refused and why. Nothing was applied.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -802,6 +1170,9 @@ pub enum Refusal {
     /// `MPCE-E187`.
     StableRegress,
     /// `MPCE-E573`: S would hold a part of a change; S doesn't move and nothing changes.
+    /// The unit of S is a run: an edit of many places is written as several, and S may stand
+    /// between two of them. An edit is kept, shown and undone whole, wherever S stands. The history
+    /// and cuts go by whole records, so no entry and no undo is ever split by it.
     StablePartOfChange,
     /// `MPCE-E188`.
     WrongReplica,
@@ -899,11 +1270,61 @@ pub enum Refusal {
         /// The unknown required feature bits, as a mask.
         unknown_required: u64,
     },
-    /// `MPCE-E561`.
+    /// `MPCE-E561`: damage only. An entry that fails the door (its checksum, its structure),
+    /// holds no record or more than one, or can't be read. A whole, undamaged record over a limit
+    /// in force is never this: it names the limit, [`Refusal::StoreRecordOverLimit`], wherever it
+    /// is met (a load, or a read back of a record the store took).
     StoreCorrupt {
         /// The record.
         record: RecordIndex,
     },
+    /// `MPCE-E1083`: the document is whole, and one of its stored records is over a limit in force
+    /// ([`codes::STORE_RECORD_OVER_LIMIT`]); nothing was opened or changed. Wherever a good record
+    /// over a limit is met, at the load or on a read back of a record the store took, it is this
+    /// and never [`Refusal::StoreCorrupt`] (`MPCE-E561`), which means damage only.
+    StoreRecordOverLimit {
+        /// The record.
+        record: RecordIndex,
+        /// The `Limits` field: `"record_bytes"` or `"string_bytes_per_op"`.
+        limit: &'static str,
+        /// That limit's value in force.
+        value: u64,
+        /// The least value this record opens under: its own length, or its longest string's.
+        needed: u64,
+    },
+    /// `MPCE-E1082`: the Swap's build, staged read-back or catch-up saw its
+    /// [`crate::history::CutCancel`] cancelled and exited, dropping its copy
+    /// ([`codes::CUT_CANCELLED`]). Nothing was switched; the document is unchanged.
+    CutCancelled,
+    /// `MPCE-E1084`: the Swap's staged new generation, loaded back from the staged bytes, failed
+    /// ([`codes::CUT_READBACK_FAILED`]): the reason says how. Nothing was switched; the document is
+    /// unchanged. A fault to report, never retried in a loop.
+    CutReadbackFailed {
+        /// How the read-back failed.
+        reason: CutReadbackReason,
+    },
+    /// `MPCE-E1085`: more records arrived since the built cut's last catch-up than the switch
+    /// takes under the lock ([`codes::CUT_DELTA_TOO_LARGE`]); nothing was taken from the built cut.
+    CutDeltaTooLarge {
+        /// The records not yet caught up.
+        remaining: u64,
+        /// The most the switch takes.
+        limit: u64,
+    },
+    /// `MPCE-E1086`: more changes lie above S than the switch's hold bound takes
+    /// ([`codes::CUT_SWAP_DEFERRED`]); nothing was taken from the built cut.
+    CutSwapDeferred {
+        /// The changes above S.
+        changes_above_s: u64,
+        /// The most the hold takes.
+        limit: u64,
+    },
+    /// `MPCE-E1087` ([`codes::CUT_MULTI_WRITER_UNSUPPORTED`]): no longer returned. An engine
+    /// version before multi-writer target-S compaction refused
+    /// [`crate::api::Engine::prepare_cut`] on a multi-writer document (not single-replica mode)
+    /// with it, up front, nothing made or switched. This version cuts a multi-writer document
+    /// (the Swap's target-S compaction). The code stays registered and is never reused.
+    CutMultiWriterUnsupported,
     /// `MPCE-E562`.
     StoreTorn {
         /// The torn record.
@@ -1136,10 +1557,30 @@ pub enum Refusal {
         /// How many are live.
         live: u32,
     },
-    /// `MPCE-E980`: a local change past a decoder bound; nothing was stored or applied.
+    /// `MPCE-E980`: a change over a limit of this side: a local change past a decoder bound, or any
+    /// change, made here or arrived, whose stored record would be over `record_bytes` or too near it
+    /// to be written again after an erase (bound `record_bytes`; the sum is on
+    /// [`crate::codec::Limits::record_bytes`]). Nothing was stored or applied. At bound
+    /// `record_bytes`, `over` holds how many bytes the record and the room kept for writing it
+    /// again after an erase come to past `record_bytes`.
+    ///
+    /// Bound `checkpoint`: a purge whose rewrite of the checkpoint (record 1, where all text lives
+    /// until the store format splits text into parts) would be over `record_bytes`, refused
+    /// before anything was taken; `over` holds how many bytes the rewrite, as its writer writes
+    /// it, comes to past `record_bytes`, and `remedy` what makes room for the purge
+    /// ([`Remedy::CutFirst`] when record 1 as a cut would write it now, with this purge's erasure,
+    /// is within `record_bytes`; [`Remedy::NeedsNewerFormat`] when it isn't;
+    /// [`Remedy::NotKnownHere`] where that isn't computed, as at `rewrite_after`).
+    #[non_exhaustive]
     ChangeTooLarge {
-        /// Which bound (a `Limits` field name).
+        /// Which bound (a `Limits` field name, or `checkpoint`).
         bound: &'static str,
+        /// How many bytes the change's record (at bound `checkpoint`, the rewritten checkpoint)
+        /// is over `Limits::record_bytes`; `None` at every other bound.
+        over: Option<u64>,
+        /// At bound `checkpoint`: what makes room for the purge. [`Remedy::NotApplicable`] at
+        /// every other bound.
+        remedy: Remedy,
     },
     /// `MPCE-E982`: an outbound single-frame update over `frame_bytes` or past the door's
     /// causal-past limits, refused at the sender; nothing was sent or changed. The parts forms
@@ -1155,12 +1596,17 @@ pub enum Refusal {
         entries: u64,
     },
     /// `MPCE-E984`: a received version-vector frame over this host's `Limits::vv_part_limit`,
-    /// or a limits hint over its fixed size; nothing changed.
+    /// or a limits hint over its fixed size; nothing changed. Counted from the frame alone, so
+    /// the same frame is refused every time: send the vector in parts
+    /// (`Engine::encode_version_vector_parts`). Its class is `Resync`, and the same refused frame
+    /// twice on one connection ends it: the host closes that connection. Over the hint's fixed
+    /// size, splitting doesn't help.
     VvRefused {
         /// The refused frame's index among those given.
         part: usize,
     },
-    /// `MPCE-E985`: a `Limits` field below `Limits::FLOOR`; nothing was made or loaded.
+    /// `MPCE-E985`: a `Limits` field below `Limits::FLOOR`, `alloc_per_input_byte` below 64, or `record_bytes` below
+    /// `3 * frame_bytes + 4096`; nothing was made or loaded.
     LimitsBelowFloor {
         /// Which field (a `Limits` field name).
         field: &'static str,
@@ -1211,13 +1657,22 @@ pub enum Refusal {
         /// The work done before refusing ([`Refusal::work_spent`]).
         spent: WorkSpent,
     },
-    /// `MPCE-E997`: the update's causal-past check passes a per-update limit, counted from the
-    /// update alone before any walk (the same on every replica); nothing changed. A single run is
-    /// always within every limit, and the engine's parts encoders cut by the same counts.
+    /// `MPCE-E997`: the update is over a per-update limit. The limit is counted from the update
+    /// alone, before any walk (the same on every replica), and is named; nothing changed. The same
+    /// update is refused every time: split it and send the parts. Its class is
+    /// `Resync`, and the same over-limit update twice on one connection ends it: the host closes
+    /// that connection.
+    /// Over `placement_run` alone, splitting doesn't help: set the update aside and report it.
+    ///
+    /// The engine's parts forms (`Change::parts`, `encode_*_parts_from`) cut by the same counts. A
+    /// single run is always within the causal-past check's limits.
     CausalCheckOverLimit {
-        /// Which limit: `K` (distinct external sets walked), `L_T` (the named-target sweep's word
-        /// operations), `L_E` (the work of building the candidates' external sets) or `P` (a
-        /// part's distinct content-run external sets).
+        /// Which limit. Of the causal-past check: `K` (distinct external sets walked), `L_T` (the
+        /// named-target sweep's word operations), `L_E` (the work of building the candidates'
+        /// external sets) or `P` (a part's distinct content-run external sets). Of the text
+        /// placements: `placement` (the update's text inserts, each at the most any replica could
+        /// be charged for it, against an allowance for the update's bytes), or
+        /// `placement_run` (the same of one run alone, at its fewest bytes: such a run can't be split).
         limit: &'static str,
         /// The update's count (for `L_E`, where the count stopped: past the limit).
         value: u64,
@@ -1233,7 +1688,7 @@ pub enum Refusal {
 /// from this host's own edit, fix the call; a re-based op that lost a concurrent race, tell its
 /// author.
 fn op_next_step(code: Code) -> &'static str {
-    const PEER_OR_CALL: &str = "Nothing was applied: a structured op breaks a rule (the rule's code is named). From a peer it is malformed or forged: drop it, and if the peer keeps sending such updates, close it as hostile and resync from the host. From this host's own edit: fix the call.";
+    const PEER_OR_CALL: &str = "Nothing was applied: a structured op breaks a rule (the rule's code is named). From this host's own edit: fix the call. From a peer it is malformed or forged: set it aside and report it; the person's text is kept.";
     if code == codes::KEY_REUSED_CONCURRENTLY {
         "Nothing was applied: a re-based insert reuses a key that a concurrent insert took first. Tell the op's author the key was taken concurrently; don't resend it as is."
     } else if code == codes::ANCHOR_DROPPED_CONCURRENTLY {
@@ -1332,16 +1787,20 @@ impl Refusal {
     /// What a host can tell its user to do next: every refusal has one (an exhaustive match, so a
     /// new variant without a text doesn't build).
     pub fn next_step(&self) -> Option<&'static str> {
+        use DecodeRefusal as D;
         match self {
             Refusal::Op { code, .. } if *code == codes::UNDEL_COVER_TOO_LARGE => Some("Nothing was applied: the row has been restored too many times (its undel cover is past the limit). Re-create the row."),
             Refusal::BelowStable { .. } => Some("Nothing was applied: the update's base lies below this replica's stable point. Resync from state; keep pending local changes and resend them as client ops so the host re-bases them; never relay them."),
             Refusal::MissingDeps { .. } => Some("Nothing was applied: this update names a change this replica doesn't hold. Send the missing changes first, or resync from state."),
             Refusal::BaseTooOld { .. } => Some("Nothing was applied: this change's base is older than the document's stable point. Resync from state; keep pending local changes and resend them as client ops so the host re-bases them."),
             // E199: every host-facing code has a next step
-            Refusal::RefNotInPast { .. } => Some("Nothing was applied: the update references an event outside its own past, so it is malformed or forged. Drop it; if a peer keeps sending such updates, close it as hostile and resync from the host."),
+            Refusal::RefNotInPast { .. } => Some("Nothing was applied: the update references an event outside its own past, so it is malformed or forged. Set it aside and report it; the person's text is kept."),
             // E1002
             Refusal::CheckpointLamportAboveCeiling { .. } => Some("Nothing was restored: a checkpoint record's lamport is above the ceiling its deep compacted parent allows. Restore the checkpoint record, or restore it from another copy of the document: the host's state, for a replica; for the host's own store, a peer replica, a backup, or another copy the host keeps, in any format."),
             Refusal::StoreCorrupt { .. } => Some("Nothing was opened past this record: it fails the load's checks. If this host lowered its limits, raise them again; if it releases records, check that it settled their digests first; if the host crashed part-way through writing a purge, open the copy of the store from before the purge and run the purge again; otherwise restore it from another copy of the document: the host's state, for a replica; for the host's own store, a peer replica, a backup, or another copy the host keeps, in any format."),
+            // E1083, one arm a limit
+            Refusal::StoreRecordOverLimit { limit: "string_bytes_per_op", .. } => Some("Nothing was opened or changed: this document has a record larger than string_bytes_per_op allows. The document isn't damaged. Open it with that limit raised to at least the size named, and keep it raised."),
+            Refusal::StoreRecordOverLimit { .. } => Some("Nothing was opened or changed: this document has a record larger than record_bytes allows. The document isn't damaged. Open it with that limit raised to at least the size named, and keep it raised."),
             Refusal::StoreSecretMissing => {
                 Some("Nothing was created or opened: the store's secret is missing. Restore it from where the store came from; never create a new one for an existing store.")
             }
@@ -1361,55 +1820,97 @@ impl Refusal {
             Refusal::CheckpointDropsSRecord { .. } => Some("Nothing was written: the checkpoint drops an S record its kept log records name. The checkpoint must keep every one; this is an engine bug, report it."),
             Refusal::StoreNonceInvalid => Some("Nothing was created or opened: the store nonce is invalid. Pass a fresh random 16-byte nonce with the store's keys."),
             // E584: the purge window's barrier (worded for the cut too)
-            Refusal::PurgeSwitchPending => Some("Nothing was taken: a purge's or an adopted cut's new store isn't switched in yet. Write its new generation and make it durable (the file, its rename and the directory), release it with generation_switched, then retry; if that write failed, drop this document and load it again from the store."),
+            Refusal::PurgeSwitchPending => Some("Nothing was taken: the document is being switched to its new store. Wait and send again; the host finishes the switch."),
             // E585: a release with a token that isn't this document's pending window
             Refusal::SwitchTokenMismatch => Some("Nothing was changed: this switch token is another document's, already released, or unknown. Release the token the purge or cut returned on this same document."),
             Refusal::StablePartOfChange => Some("Nothing changed: the S passed splits a change; pass an apply-order prefix of whole changes. At load: the store holds an S record that splits a change, which no released engine version writes (only a pre-E573 development build could); nothing is lost: restore it from another copy of the document: the host's state, for a replica; for the host's own store, a peer replica, a backup, or another copy the host keeps, in any format."),
-            Refusal::OutboundFrameTooLarge { .. } => Some("Nothing was sent or changed: this update doesn't fit one frame under frame_bytes, the door's causal limits or its placement bound (the limit is named). Use the parts form (encode_*_parts_from)."),
+            Refusal::OutboundFrameTooLarge { .. } => Some("Nothing was sent or changed: this update doesn't fit one frame under frame_bytes, the limits on what one frame holds, the door's causal limits or its placement bound. Use the parts form (encode_*_parts_from)."),
             Refusal::VvTooLarge { .. } => Some("Nothing was sent: this document's version vector doesn't fit the single kind-2 frame. Send it as vv-range parts (encode_version_vector_parts)."),
             Refusal::VvRefused { .. } => Some("Nothing changed: the part is refused. The peer must re-send in parts of at most FLOOR.vv_part_bytes."),
+            Refusal::LimitsBelowFloor { field: "record_bytes" } => Some("Nothing was made or loaded: record_bytes is below 3 * frame_bytes + 4,096 (12,587,008 at the least frame_bytes, 4 MiB). Raise record_bytes to at least that; documents stored with the lower one open with it too."),
+            Refusal::LimitsBelowFloor { field: "alloc_per_input_byte" } => Some("Nothing was made or loaded: alloc_per_input_byte is below 64, so a document could be made whose text can't be purged afterwards, or that doesn't open again after the purge. Raise alloc_per_input_byte to at least 64, the default; a document stored under a lower value opens as it is."),
             Refusal::LimitsBelowFloor { .. } => Some("Nothing changed: a Limits field is below Limits::FLOOR (the field is named). Raise it to at least the floor."),
             Refusal::RequestMalformed => Some("Nothing changed: the request of parts is malformed. Pass every part of one answer, in order, with relay or peer admission."),
-            Refusal::DocTooLarge { .. } => Some("Nothing changed: the document is at its size budget (live_doc_bytes). Purge content or raise the budget, then resend."),
+            Refusal::DocTooLarge { .. } => Some("Nothing was added: the document is full. The text is kept and goes in by itself once there's room. Deleting makes room at the document's next cut, not at once."),
             Refusal::PartCapBelowEntry { .. } => Some("Nothing was made or loaded: a part size is below the largest single checkpoint entry these limits admit. Raise checkpoint_part_bytes (and record_bytes) to at least checkpoint_entry_part_bytes, or lower string_bytes_per_op."),
-            Refusal::CausalCheckOverLimit { .. } => Some("Nothing was applied: the update is over a causal-check limit (the limit is named). Split it at run boundaries into parts each within the limits (a single run always is), and send them in causal order."),
-            Refusal::OwnLineParents { .. } => Some("Nothing changed: a change names more than one parent on one agent's line. Name only the latest parent on each agent's line. At load: the store holds a run no released engine version writes; nothing is lost: restore it from another copy of the document: the host's state, for a replica; for the host's own store, a peer replica, a backup, or another copy the host keeps, in any format."),
-            Refusal::Cycle => Some("Nothing was applied: the update's parents form a cycle, so it is malformed or forged. Drop it; if the peer keeps sending such updates, close it as hostile and resync from the host."),
-            Refusal::Equivocation { .. } => Some("Nothing was applied: the update reuses a known (agent, seq) with different content, so its author equivocated. Drop it and report the author; if the peer keeps sending such updates, close it as hostile and resync from the host."),
-            Refusal::ForeignAgent { .. } => Some("Nothing was applied: the update carries events of an agent this connection doesn't own. A client sends only its own agent's changes; from a peer it is forged: drop it, and if the peer keeps sending such updates, close it as hostile and resync from the host."),
-            Refusal::OverlappingRanges { .. } => Some("Nothing was applied: the update's event ranges overlap each other or partly overlap held ones, so it is malformed or forged. Drop it; if the peer keeps sending such updates, close it as hostile and resync from the host."),
-            Refusal::CounterOverflow => Some("Nothing was applied: a seq or lamport would pass 2^53 - 1, which no honest peer reaches. Drop it; if the peer keeps sending such updates, close it as hostile and resync from the host."),
-            Refusal::BadAgent => Some("Nothing was applied: the update names agent 0 or an agent past 2^53 - 1, so it is malformed or forged. Drop it; if the peer keeps sending such updates, close it as hostile and resync from the host."),
-            Refusal::BadLamport { .. } => Some("Nothing was applied: a lamport isn't one past its parents' greatest, so the update is malformed or forged (don't branch on E181 versus E182: with two faults either may be found first). Drop it; if the peer keeps sending such updates, close it as hostile and resync from the host."),
-            Refusal::ClientProvenance { .. } => Some("Nothing was applied: a client's update carries provenance, which only the host sets. Drop it; if the client keeps sending it, close it as hostile and resync it from the host."),
-            Refusal::FalseReceipt { .. } => Some("Nothing was recorded: the receipt names a send that was never made to that peer, or goes below its last one. Drop it; if the peer keeps sending such receipts, close it as hostile and resync it from the host."),
-            Refusal::DropNotAllowed => Some("Nothing was applied: the update carries a drop where this admission allows none. Drop it; if the peer keeps sending such updates, close it as hostile and resync from the host."),
-            Refusal::PurgeNotAllowed => Some("Nothing was applied: a client's or peer's update carries a purge, which only the host or its own replicas issue. Drop it; if the sender keeps sending purges, close it as hostile and resync it from the host."),
-            Refusal::AgentLineFork { .. } => Some("Nothing was applied: an agent's event doesn't have its previous event in its past, so the agent forked its own line. Drop it; if the peer keeps sending such updates, close it as hostile and resync from the host."),
-            Refusal::ForgedRightChild { .. } => Some("Nothing was applied: the update forges a right child of a collapsed element. Drop it; if the peer keeps sending such updates, close it as hostile and resync from the host."),
-            Refusal::ForgedLeftChild { .. } => Some("Nothing was applied: the update forges a left child of a collapsed element. Drop it; if the peer keeps sending such updates, close it as hostile and resync from the host."),
-            Refusal::MergeNotAFold { .. } => Some("Nothing was applied: a merge run doesn't fold (the rule it breaks is named). From a peer it is malformed or forged: drop it, and if the peer keeps sending such updates, close it as hostile and resync from the host. If this host's own encoder produced it, it is an engine bug: report it with the record."),
-            Refusal::Decode(_) => Some("Nothing was applied or opened: the bytes failed the decoder (the reason is named). From a peer: drop them, and if the peer keeps sending such bytes, close it as hostile and resync from the host. Met while loading a store: the store is corrupt; quarantine it and restore it from another copy of the document: the host's state, for a replica; for the host's own store, a peer replica, a backup, or another copy the host keeps, in any format. From this engine's own encoder: a part or record is over a bound under the limits in force; raise the limits or send the parts form."),
-            Refusal::PartDecode { .. } => Some("Nothing was applied: one part of the request failed the decoder (its index and the reason are named). From a peer: drop the request, and if the peer keeps sending such parts, close it as hostile and resync from the host. Met while loading a store: the store is corrupt; quarantine it and restore it from another copy of the document: the host's state, for a replica; for the host's own store, a peer replica, a backup, or another copy the host keeps, in any format."),
+            Refusal::CausalCheckOverLimit { limit, .. } if *limit == PLACE_RUN_LIMIT => Some("Nothing was applied: one run of this update is denser than any engine makes, so it can't be split. Set it aside and report it; don't send it again. The person's text is kept."),
+            Refusal::CausalCheckOverLimit { .. } => Some("Nothing was applied: the update is over a per-update limit, counted from the update alone (the limit is named). Split it and send the parts, in causal order: Change::parts for an edit, encode_*_parts_from for a catch-up. Unsplit, it is refused every time."),
+            Refusal::OwnLineParents { .. } => Some("Nothing changed: a change names more than one parent on one agent's line. Name only the latest parent on each agent's line. At load: the store holds a run no released engine version writes; nothing is lost: restore it from another copy of the document: the host's state, for a replica; for the host's own store, a peer replica, a backup, or another copy the host keeps, in any format. From another party: set it aside and report it; the person's text is kept."),
+            Refusal::Cycle => Some("Nothing was applied: the update's parents form a cycle, so it is malformed or forged. Set it aside and report it; the person's text is kept."),
+            Refusal::Equivocation { .. } => Some("Nothing was applied: the update reuses a known (agent, seq) with different content, so its author equivocated. Set it aside and report its author; the person's text is kept."),
+            Refusal::ForeignAgent { .. } => Some("Nothing was applied: the update carries events of an agent this connection doesn't own. A client sends only its own agent's changes. Set it aside and report it; the person's text is kept."),
+            Refusal::OverlappingRanges { .. } => Some("Nothing was applied: the update's event ranges overlap each other or partly overlap held ones, so it is malformed or forged. Set it aside and report it; the person's text is kept."),
+            Refusal::CounterOverflow => Some("Nothing was applied: a seq or lamport would pass 2^53 - 1, which no honest peer reaches. Set it aside and report it; the person's text is kept."),
+            Refusal::BadAgent => Some("Nothing was applied: the update names agent 0 or an agent past 2^53 - 1, so it is malformed or forged. Set it aside and report it; the person's text is kept."),
+            Refusal::BadLamport { .. } => Some("Nothing was applied: a lamport isn't one past its parents' greatest, so the update is malformed or forged (don't branch on E181 versus E182: with two faults either may be found first). Set it aside and report it; the person's text is kept."),
+            Refusal::ClientProvenance { .. } => Some("Nothing was applied: a client's update carries provenance, which only the host sets. Set it aside and report it; the person's text is kept."),
+            Refusal::FalseReceipt { .. } => Some("Nothing was recorded: the receipt names a send that was never made to that peer, or goes below its last one. Go on without it; if this host has restarted since, number the sends to that peer anew when it next joins. An edit that came with it isn't at fault."),
+            Refusal::DropNotAllowed => Some("Nothing was applied: the update carries a drop where this admission allows none. Set it aside and report it; the person's text is kept."),
+            Refusal::PurgeNotAllowed => Some("Nothing was applied: a client's or peer's update carries a purge, which only the host or its own replicas issue. Set it aside and report it; the person's text is kept."),
+            Refusal::AgentLineFork { .. } => Some("Nothing was applied: an agent's event doesn't have its previous event in its past, so the agent forked its own line. Set it aside and report it; the person's text is kept."),
+            Refusal::ForgedRightChild { .. } => Some("Nothing was applied: the update forges a right child of a collapsed element. Set it aside and report it; the person's text is kept."),
+            Refusal::ForgedLeftChild { .. } => Some("Nothing was applied: the update forges a left child of a collapsed element. Set it aside and report it; the person's text is kept."),
+            Refusal::MergeNotAFold { .. } => Some("Nothing was applied: a merge run doesn't fold (the rule it breaks is named). If this host's own encoder produced it, it is an engine bug: report it with the record. From a peer it is malformed or forged: set it aside and report it; the person's text is kept."),
+            // The decode codes, E162–E173, by code (for a part of a request too). They are about
+            // bytes that arrived: a load reports a record that doesn't decode with the store's own
+            // codes (`store::door_refusal`: `StoreTorn`, `StoreCorrupt`, `StoreNewer`,
+            // `WrongEngine`), never with one of these.
+            // E162, E164, E169, E170
+            Refusal::Decode(
+                D::Truncated { .. } | D::TrailingBytes { .. } | D::BadMagic | D::Checksum { .. },
+            )
+            | Refusal::PartDecode {
+                refusal:
+                    D::Truncated { .. } | D::TrailingBytes { .. } | D::BadMagic | D::Checksum { .. },
+                ..
+            } => Some("Nothing was applied: the bytes were damaged on the way. Ask the sender to send it again from what it holds. If the same error comes back, set it aside and report it; the person's text is kept."),
+            // E165
+            Refusal::Decode(D::UnknownField { .. })
+            | Refusal::PartDecode {
+                refusal: D::UnknownField { .. },
+                ..
+            } => Some("Nothing was applied: this comes from a newer engine than this one. Update the older side; until then the edit stays pending and nothing is lost."),
+            // E166, E168
+            Refusal::Decode(D::CountOverBound { .. } | D::Amplification)
+            | Refusal::PartDecode {
+                refusal: D::CountOverBound { .. } | D::Amplification,
+                ..
+            } => Some("Nothing was applied: this is over a limit of this side. Compare engine version and limits with the sender: if they differ, bring them into line and send again; if they're equal, set it aside and report it; the person's text is kept."),
+            // E171
+            Refusal::Decode(D::FrameTooLarge)
+            | Refusal::PartDecode {
+                refusal: D::FrameTooLarge,
+                ..
+            } => Some("Nothing was applied: the edit is too large for one frame. It has to be made again in smaller edits; the person's text is kept."),
+            // E163, E167, E172, E173
+            Refusal::Decode(_) | Refusal::PartDecode { .. } => Some("Nothing was applied: the bytes failed the decoder (the reason is named). Set them aside and report it; the person's text is kept."),
             Refusal::OtherEpoch => Some("Nothing was applied: the frontier comes from another store epoch (the store was reseeded). Resync from the host's state."),
             Refusal::UnknownVersion => Some("Nothing was read or changed: this replica doesn't hold that version or event. Sync it first, or ask a replica that holds it."),
             Refusal::UnknownChange => Some("Nothing was read or changed: this replica doesn't hold that change. Sync it first, or ask with a change it holds."),
-            Refusal::HistoryCompacted => Some("Nothing was read or sent: the history before that point was compacted away. Send a state transfer (encode_state) instead of a diff from there."),
+            Refusal::HistoryCompacted => Some("Nothing was read or sent: the history before that point was compacted away, so neither a diff nor a state transfer can be made from it. To read, ask from the cut or later. To bring another replica of your own up, give it this store's records or its checkpoint, opened under the same store secret, and a writer of its own. Two copies must never write as the same writer."),
             Refusal::HistoryNotResident => Some("Nothing was read or made: the history isn't resident in memory. An encode has a _from form: call it with the host's store. A fork at an earlier version has none: fork at the current version, or from a document whose history is still resident. A snapshot keeps no history: read it from the document, with the host's store."),
             Refusal::StableRegress => Some("Nothing changed: the stable point was asked to move backwards. Pass a version at or above the current stable point."),
             Refusal::WrongReplica => Some("Nothing was applied: the checked update belongs to another replica. Apply a check's token only on the replica that made it."),
             Refusal::BadOffset { .. } => Some("Nothing changed: an offset is off a scalar boundary or past the end. Fix the call: pass offsets on scalar boundaries within the text."),
             Refusal::BadHunks => Some("Nothing changed: the hunks are unsorted, overlapping or reversed. Fix the call: pass sorted, disjoint hunks."),
             Refusal::NoRoot { .. } => Some("Nothing changed: the schema has no such root. Fix the call: name a root the schema declares."),
-            Refusal::WrongKind { .. } => Some("Nothing changed: the root is of another kind than the call or update uses. Use the read or edit for that root's kind; an update for list or map roots can't be applied to this document, so drop it or ask its sender which schema it was made for."),
+            Refusal::WrongKind { .. } => Some("Nothing changed: this root is of another kind than the call is for. Use the read or the edit for its kind."),
             Refusal::SchemaReject { .. } => Some("Nothing changed: the host's own schema hook refused an op of the batch (its index is named). Fix the edit, or the hook's rule, and retry."),
             Refusal::BadSchema => Some("Nothing was made: the schema has a bad, duplicate or reserved root name. Fix the schema."),
-            Refusal::CheckpointOverLimit { .. } => Some("Nothing was written: keep the document as it is. It loads and takes edits from its log, more slowly as the log grows. Cut it once the engine writes a store format that splits the checkpoint."),
+            Refusal::CheckpointOverLimit { .. } => Some("Nothing was written: keep the document as it is. It loads and takes edits from its log, more slowly as the log grows. To cut it now, open it with the limit named (record_bytes or string_bytes_per_op) raised to at least the size named, if the host can afford records that large, and keep it raised: after that cut the document opens only under a limit that large. Otherwise cut it once the engine writes a store format that splits the checkpoint."),
             Refusal::RootKindNotNative { .. } => Some("Nothing was made or opened: this code is reserved and no longer raised, since list and map roots open from 0.0.2. A host can drop any case that matches on it."),
             Refusal::SingleReplicaMode => Some("Nothing changed: the document is open in single-replica mode. Edit it with edit_as. To sync it with other replicas, call leave_single_replica first, then hand it to the sync layer."),
             Refusal::SingleReplicaStore => Some("Nothing was changed: open it, and keep it, in single-replica mode. This store was saved in single-replica form, which keeps no per-writer history, so it can't accept changes from other replicas."),
             // E1013
             Refusal::StableNotAtHead => Some("Nothing was cut: the stable point isn't at the head yet. Load the document in single-replica mode, or make one change, then cut again."),
+            // E1082, E1084, E1085, E1086: the Swap's four, each with its next step
+            Refusal::CutCancelled => Some("Nothing was switched: the cut was cancelled. Sweep any staged records of the new generation and keep the old generation."),
+            Refusal::CutReadbackFailed { .. } => Some("Nothing switched. The document is unchanged and the staged generation was discarded. This is a fault to report; do not retry."),
+            Refusal::CutDeltaTooLarge { .. } => Some("Nothing switched. Retry when the document is quieter."),
+            Refusal::CutSwapDeferred { .. } => Some("Nothing switched. Retry once the stable point moves."),
+            // E1087 (no longer returned: the Swap cuts multi-writer documents; registered, never
+            // reused, its next step kept)
+            Refusal::CutMultiWriterUnsupported => Some("Nothing switched. This engine version can't cut a document with several writers yet; it keeps working from its log."),
             Refusal::StoreMoved { .. } => Some("Nothing was written: another document changed this store. Reload the document from the store, then make the change again."),
             Refusal::WeakStoreKey { .. } => Some("Nothing was made: the store key is weak. Make new keys with TextDoc::single_writer (it draws them from the operating system's random source) and keep them beside the saved records. Never use a fixed or test key."),
             // E1020
@@ -1432,11 +1933,33 @@ impl Refusal {
             Refusal::CheckpointIncomplete { .. } => Some("Nothing past the header was opened: a checkpoint's records are incomplete or out of order. Quarantine the store and restore it from another copy of the document: the host's state, for a replica; for the host's own store, a peer replica, a backup, or another copy the host keeps, in any format."),
             Refusal::CheckpointMac { .. } => Some("Nothing was opened past it: a checkpoint's MAC doesn't verify under this store's key, so it was changed or copied in from another store, a security signal. Keep the store aside for inspection, report it, and restore it from another copy of the document: the host's state, for a replica; for the host's own store, a peer replica, a backup, or another copy the host keeps, in any format. Never rebuild or repair over it automatically."),
             Refusal::LoadWalkCeiling { .. } => Some("Nothing past that record was opened: its walk passed the load's ceiling (not corruption: the store was written under higher limits than those in force). Open the store with the limits it was written under, or restore it from another copy of the document: the host's state, for a replica; for the host's own store, a peer replica, a backup, or another copy the host keeps, in any format."),
-            Refusal::Budget { .. } => Some("Nothing was applied: the update's walk is over this replica's work budget. From a relay or peer: resync from state; keep pending local changes and resend them as client ops so the host re-bases them; never relay them. A client's update is the client's to split or re-base."),
+            Refusal::Budget { .. } => Some("Nothing was applied yet: checking this costs more than is allowed right now. Keep it in its place and send it again unchanged once the stable point has moved."),
             Refusal::SnapshotCap => Some("Nothing was made: too many snapshots of this document are live. Release one, then retry."),
-            Refusal::ResidentCap { .. } => Some("Nothing changed: the client's update would put more changes above the stable point than the resident cap. Retry after the stable point advances, or send fewer changes at once."),
+            Refusal::ResidentCap { .. } => Some("Nothing was applied yet: too many changes wait above the stable point. Keep this one in its place and send it again unchanged once it has moved."),
             Refusal::SnapshotsLive { .. } => Some("Nothing was purged: read snapshots are live. Release them, then purge again."),
-            Refusal::ChangeTooLarge { .. } => Some("Nothing was stored or applied: the local change is past a decoder bound. Split it into smaller edits."),
+            // E980 from `Engine::checkpoint` (its one record), a record's size, then a change. At
+            // `record_bytes` with the bytes over known, `Display` says the number (a next step is
+            // a fixed text)
+            Refusal::ChangeTooLarge { bound: "checkpoint_part_bytes", .. } => Some("Nothing was made: the checkpoint is too large for one record. Use checkpoint_parts or cut."),
+            // a purge's rewrite of record 1 past `record_bytes`: the next step that is true, by
+            // the computed `remedy`; never "raise a limit", never "smaller batches" (they grow
+            // record 1 the same). Where no remedy was computed, no route: only what is sure.
+            Refusal::ChangeTooLarge {
+                bound: "checkpoint",
+                remedy: Remedy::CutFirst,
+                ..
+            } => Some(PURGE_CHECKPOINT_CUT_FIRST),
+            Refusal::ChangeTooLarge {
+                bound: "checkpoint",
+                remedy: Remedy::NeedsNewerFormat,
+                ..
+            } => Some(PURGE_CHECKPOINT_NOT_YET),
+            Refusal::ChangeTooLarge {
+                bound: "checkpoint",
+                ..
+            } => Some(PURGE_CHECKPOINT_NOT_KNOWN),
+            Refusal::ChangeTooLarge { bound: "record_bytes", .. } => Some("Nothing was stored or applied: this change would be too large to store (over record_bytes, or too close to it to be written again after a deletion). If it was made here, split it into smaller edits; to put back deleted text, put it back in several changes; for a request of several parts, send the parts as smaller requests, in order. If it arrived from somebody else, compare your versions and limits first; the person's text is kept, and it can be made again in smaller edits."),
+            Refusal::ChangeTooLarge { .. } => Some("Nothing was stored or applied: this change is over a limit of this side. If it was made here, split it into smaller edits. If it arrived from somebody else, compare versions and limits first; the person's text is kept, and it can be made again in smaller edits."),
             Refusal::Invariant { .. } => Some("Nothing was applied: an engine invariant broke (its name is given), a bug, never the sender's fault. Report it with the record; don't retry it in a loop."),
             Refusal::WalkBoundExceeded { .. } => Some("Nothing was applied: the walk exceeded its bound (an internal engine check), which is an engine bug. Report it with the update or record; no retry will help."),
             // E860–E868: a structured op's rule, from a peer or from this host's own edit
@@ -1506,6 +2029,12 @@ impl Refusal {
             Refusal::StoreNewerFeatures { .. } => STORE_NEWER,
             Refusal::BelowStable { .. } => BELOW_STABLE,
             Refusal::StoreCorrupt { .. } => STORE_CORRUPT,
+            Refusal::StoreRecordOverLimit { .. } => STORE_RECORD_OVER_LIMIT,
+            Refusal::CutCancelled => CUT_CANCELLED,
+            Refusal::CutReadbackFailed { .. } => CUT_READBACK_FAILED,
+            Refusal::CutDeltaTooLarge { .. } => CUT_DELTA_TOO_LARGE,
+            Refusal::CutSwapDeferred { .. } => CUT_SWAP_DEFERRED,
+            Refusal::CutMultiWriterUnsupported => CUT_MULTI_WRITER_UNSUPPORTED,
             Refusal::StoreTorn { .. } => STORE_TORN,
             Refusal::LoadCheck { .. } => LOAD_CHECK,
             Refusal::CheckpointLamportAboveCeiling { .. } => CHECKPOINT_LAMPORT_ABOVE_CEILING,
@@ -1547,7 +2076,34 @@ impl Refusal {
             Refusal::CausalCheckOverLimit { .. } => CAUSAL_CHECK_OVER_LIMIT,
         }
     }
+
+    /// What a client does about this refusal: the class of its code ([`Code::class`]).
+    ///
+    /// `None` only for a [`Refusal::Op`] built with a code this engine doesn't know:
+    /// treat it as [`Wait`](RefusalClass::Wait), with a notice to the host that names the code, and
+    /// never as [`Quarantine`](RefusalClass::Quarantine). The text stays pending and shown.
+    ///
+    /// Feature `unstable-multi-writer`: Unstable and not covered by any compatibility promise.
+    #[cfg(feature = "unstable-multi-writer")]
+    pub fn class(&self) -> Option<RefusalClass> {
+        self.code().class()
+    }
 }
+
+/// `MPCE-E980` bound `checkpoint`'s next step when a cut first makes room for the purge
+/// ([`Remedy::CutFirst`]).
+pub(crate) const PURGE_CHECKPOINT_CUT_FIRST: &str =
+    "Nothing was erased: erasing that text would make the document's checkpoint too large for one record. Cut first, which makes room for it, then delete it for good again.";
+
+/// `MPCE-E980` bound `checkpoint`'s next step when a cut first doesn't make room
+/// ([`Remedy::NeedsNewerFormat`]).
+pub(crate) const PURGE_CHECKPOINT_NOT_YET: &str =
+    "Nothing was erased: erasing that text would make the document's checkpoint too large for one record, and a cut first would not make room. This document cannot delete that text for good until the format that splits text into parts.";
+
+/// `MPCE-E980` bound `checkpoint`'s next step where no remedy was computed
+/// ([`Remedy::NotKnownHere`], e.g. at `rewrite_after`): only what is sure, no route.
+pub(crate) const PURGE_CHECKPOINT_NOT_KNOWN: &str =
+    "Nothing was erased: erasing that text would make this document's checkpoint too large for one record.";
 
 /// The code and the help line ([`Refusal::code`], [`Refusal::next_step`]), e.g. `MPCE-E571:
 /// Nothing was read: ...`; a decode refusal shows its reason in place of the bare code
@@ -1557,6 +2113,22 @@ impl core::fmt::Display for Refusal {
         match self {
             Refusal::Decode(d) | Refusal::PartDecode { refusal: d, .. } => write!(f, "{d}")?,
             _ => f.write_str(self.code().0)?,
+        }
+        // (a next step is a fixed text: the number is said here, in `record_bytes`'s one text)
+        if let Refusal::ChangeTooLarge {
+            bound: "checkpoint",
+            over: Some(n),
+            ..
+        } = self
+        {
+            let step = self.next_step().unwrap_or_default();
+            return write!(
+                f,
+                ": {step} (The checkpoint would be {n} bytes past one record.)"
+            );
+        }
+        if let Refusal::ChangeTooLarge { over: Some(n), .. } = self {
+            return write!(f, ": Nothing was stored or applied: this change would be too large to store ({n} bytes over record_bytes, counting the room kept for writing it again after a deletion). If it was made here, split it into smaller edits; to put back deleted text, put it back in several changes; for a request of several parts, send the parts as smaller requests, in order. If it arrived from somebody else, compare your versions and limits first; the person's text is kept, and it can be made again in smaller edits.");
         }
         match self.next_step() {
             Some(step) => write!(f, ": {step}"),

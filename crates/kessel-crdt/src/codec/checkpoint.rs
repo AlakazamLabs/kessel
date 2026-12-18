@@ -14,8 +14,8 @@ use crate::codec::id::{AgentId, ApplyPos, EventId, Lamport, Seq};
 use crate::codec::{DecodeRefusal, Limits, RightOrigin, Side};
 
 /// Least encoded sizes (KN2).
-const MIN_CHANGE_BYTES: usize = 7; // agent, seq, len, lamport, 0 parents, at, digest flag
-const MIN_RUN_BYTES: usize = 4; // agent, seq, len, flags
+pub(crate) const MIN_CHANGE_BYTES: usize = 7; // agent, seq, len, lamport, 0 parents, at, digest flag
+pub(crate) const MIN_RUN_BYTES: usize = 4; // agent, seq, len, flags
 const MIN_PARENT_BYTES: usize = 2;
 const MIN_TEXT_BYTES: usize = 2;
 
@@ -51,10 +51,10 @@ pub(crate) const KIND_TEXT: u8 = 0x01;
 /// The text section's version this codec reads and writes.
 pub(crate) const TEXT_VERSION: u64 = 1;
 /// Least encoded size of a root section and of a prefix.
-const MIN_SECTION_BYTES: usize = 5; // name (2), kind, version, body_len
-const MIN_PREFIX_BYTES: usize = 40; // agent, next, changes, max_at, count 1 + a pair (2), 32, flag, flags
+pub(crate) const MIN_SECTION_BYTES: usize = 5; // name (2), kind, version, body_len
+pub(crate) const MIN_PREFIX_BYTES: usize = 40; // agent, next, changes, max_at, count 1 + a pair (2), 32, flag, flags
 /// Least encoded size of a floor entry: agent, next, top lamport.
-const MIN_FLOOR_BYTES: usize = 3;
+pub(crate) const MIN_FLOOR_BYTES: usize = 3;
 /// Most `recent` pairs a prefix may hold (the engine keeps fewer: `RECENT`).
 pub const MAX_RECENT: u64 = 64;
 /// Prefix flags.

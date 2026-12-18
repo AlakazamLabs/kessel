@@ -26,7 +26,9 @@ use crate::admit::{DigestKey, StoreNonce, StoreSecret};
 use crate::audit::AuditFinding;
 use crate::change::{Change, ChangeId, Edit, EditOptions};
 use crate::erase::{LoadFailure, LoadReport, PurgeSpan, Purged, Rewritten, SwitchPending};
-use crate::history::{ChangeShape, Cut, CutAdopted, RecordSource, Settled};
+use crate::history::{
+    BuiltCut, ChangeShape, Cut, CutAdopted, CutJob, CutStaged, RecordSource, Settled,
+};
 use crate::meter::{AgentMeter, LoadEstimate, Meter};
 use crate::refusal::Refusal;
 use crate::schema::{Schema, SchemaHook};
@@ -46,11 +48,12 @@ use crate::Untrusted;
 #[non_exhaustive]
 #[derive(Clone)]
 pub struct Config {
-    /// The decoder bounds: each floored field at least `Limits::FLOOR`'s, else
+    /// The decoder bounds: each floored field at least `Limits::FLOOR`'s and `record_bytes` at
+    /// least `3 * frame_bytes + 4096`, else
     /// [`Engine::new`] and [`Engine::load`] refuse with `MPCE-E985` naming the field. A local
-    /// change is encoded under
-    /// these with `frame_bytes` and `events_per_update` no larger than the floor's (H5: a change
-    /// over the floor is `MPCE-E980` naming the field, so it fits every valid peer).
+    /// change is encoded under these with `frame_bytes` and `events_per_update` no larger than the
+    /// floor's, so each part fits every valid peer: a change over a frame or `events_per_update` is
+    /// taken in parts, and one over `record_bytes` is `MPCE-E980` naming the field.
     pub limits: Limits,
     /// The host's per-op schema check, if any.
     pub hook: Option<Arc<dyn SchemaHook>>,
@@ -495,6 +498,8 @@ pub trait Engine: ReadText + Sized + Send {
     /// Load from the store's records: any cut the host hands over (a checkpoint plus the
     /// records after it, or any valid prefix). Every byte goes through the one
     /// door; a failure tells the host to quarantine.
+    /// One failure doesn't: `MPCE-E1083`, a whole record over a limit this host set lower than the
+    /// document needs. Nothing is damaged; open it with the limit named raised.
     ///
     /// An empty source loads as [`Engine::new`] makes a document: a native store,
     /// required bit 3 and the host's [`Config::store_nonce`] (`MPCE-E566` with no store secret,
@@ -584,7 +589,10 @@ pub trait Engine: ReadText + Sized + Send {
     /// document holds; a store behind the document is compared by its last record's checksum only,
     /// and a last record the store can't give by the length alone: the two stated weaker checks. A
     /// last record that fails its own checksum is `MPCE-E561`, one whose MAC fails `MPCE-E575`
-    /// (`MPCE-E567` for a checkpoint record): a store fault is never named E1018. Nothing is taken
+    /// (`MPCE-E567` for a checkpoint record): a store fault is never named E1018.
+    /// A whole last record that another document wrote under higher limits, over one in force here, is
+    /// `MPCE-E1083`, as a load answers: reopen with the limit named raised.
+    /// Nothing is taken
     /// and the edit stays the caller's: reload, then make it again.
     fn edit_as(
         &mut self,
@@ -635,6 +643,9 @@ pub trait Engine: ReadText + Sized + Send {
     /// s_record_missing` naming that index, and nothing is admitted: append the S record
     /// set_stable returned, then retry. [`Engine::check_update_parts`] checks the same.
     ///
+    /// The bytes of an update carry no checksum: whatever carries them here has to make sure they
+    /// arrive undamaged.
+    ///
     /// For a single update. Calling it on each part of a cut answer in turn is **not**
     /// cut-invariant: each part's work allowance is its own bytes', so an answer the receiver
     /// would admit uncut can be refused cut (`MPCE-E960`). A catch-up answer in several parts
@@ -653,8 +664,11 @@ pub trait Engine: ReadText + Sized + Send {
     /// Decode and check one answer delivered as
     /// consecutive parts (`encode_diff_parts_from_vv`'s, all of them, in order), as the one
     /// update they were cut from: one token, applied whole by [`Engine::apply`] (one change,
-    /// one record). **Cut-invariant:** for any answer of at most `Limits::record_bytes`, the
+    /// one record). **Cut-invariant:** for any answer whose record fits (`Limits::record_bytes` says
+    /// what a record leaves free; past it `apply` refuses with `MPCE-E980`, nothing taken), the
     /// verdict and the resulting state are the uncut update's.
+    /// **Cut by this number:** parts whose lengths come to at most `2 * record_bytes / 5 - 128` bytes
+    /// make a record that always fits, so `apply` never refuses them for `record_bytes`.
     ///
     /// - One part: exactly [`Engine::check_update`], under this document's own limits.
     /// - Two parts or more, under relay or peer admission only (else `MPCE-E986`, so a client
@@ -669,7 +683,7 @@ pub trait Engine: ReadText + Sized + Send {
     ///   resend of a change whose digest is owed, capped against the merged
     ///   update's own size. In a stamped-log store it must hold the latest S record
     ///   [`Engine::set_stable`] returned, as for [`Engine::check_update`]: else `MPCE-E580`.
-    /// - An empty slice: `MPCE-E986`. An answer over `record_bytes` is the host's to apply as
+    /// - An empty slice: `MPCE-E986`. An answer past that is the host's to apply as
     ///   consecutive sub-requests, each cut at a part boundary, in order: the guarantee above
     ///   these sizes is liveness, not invariance.
     ///
@@ -706,7 +720,10 @@ pub trait Engine: ReadText + Sized + Send {
     /// document holds; a store behind the document is compared by its last record's checksum only,
     /// and a last record the store can't give by the length alone: the two stated weaker checks. A
     /// last record that fails its own checksum is `MPCE-E561`, one whose MAC fails `MPCE-E575`
-    /// (`MPCE-E567` for a checkpoint record): a store fault is never named E1018. Nothing is taken
+    /// (`MPCE-E567` for a checkpoint record): a store fault is never named E1018.
+    /// A whole last record that another document wrote under higher limits, over one in force here, is
+    /// `MPCE-E1083`, as a load answers: reopen with the limit named raised.
+    /// Nothing is taken
     /// and the edit stays the caller's: reload, then make it again.
     ///
     /// Feature `unstable-multi-writer`: Unstable and not covered by any compatibility promise. Not
@@ -1021,6 +1038,18 @@ pub trait Engine: ReadText + Sized + Send {
     /// them.
     fn cut(&self, records: &dyn RecordSource) -> Result<Cut, Refusal>;
 
+    /// The Swap's Stage A: under the document's lock, in O(1), an
+    /// owned, `Send` [`CutJob`]: a copy-on-write copy of this document at its position, sharing
+    /// its persistent state, and the store's record count. Typing goes on on this document; the
+    /// host runs [`CutJob::build`] off the edit path with a [`crate::history::CutCancel`].
+    /// Doesn't read the store.
+    ///
+    /// Refuses, in this order, nothing made: `MPCE-E990` (the document is unusable), `MPCE-E584`
+    /// (a store switch is still open: switch it first), `MPCE-E1013` (single-replica mode, S not
+    /// at the head) and `MPCE-E566` (no store secret). A multi-writer document is cut too: the
+    /// build compacts its copy to the current S (the target-S compaction).
+    fn prepare_cut(&self) -> Result<CutJob, Refusal>;
+
     /// Make this document's store the cut's: the records up to the cut's
     /// position are gone from its index and the history base moves there, with no reload: text,
     /// graph (but for the digests the fork still owed, kept from the `Cut`: O(what it owed)), S and
@@ -1104,7 +1133,10 @@ pub trait Engine: ReadText + Sized + Send {
     /// document holds; a store behind the document is compared by its last record's checksum only,
     /// and a last record the store can't give by the length alone: the two stated weaker checks. A
     /// last record that fails its own checksum is `MPCE-E561`, one whose MAC fails `MPCE-E575`
-    /// (`MPCE-E567` for a checkpoint record): a store fault is never named E1018. Nothing is taken
+    /// (`MPCE-E567` for a checkpoint record): a store fault is never named E1018.
+    /// A whole last record that another document wrote under higher limits, over one in force here, is
+    /// `MPCE-E1083`, as a load answers: reopen with the limit named raised.
+    /// Nothing is taken
     /// and the edit stays the caller's: reload, then make it again.
     fn adopt_cut(
         &mut self,
@@ -1112,24 +1144,67 @@ pub trait Engine: ReadText + Sized + Send {
         old_generation: &dyn RecordSource,
     ) -> Result<CutAdopted, Refusal>;
 
+    /// The Swap's Stage C, under the document's lock: installs a
+    /// read-back-verified [`BuiltCut`] as this document's new generation. `old_generation` is
+    /// the host's store as it stands. The old generation's records typed since the build's last
+    /// catch-up ([`BuiltCut::covered_old_records`]) are re-sealed into
+    /// [`CutStaged::delta_records`], which the host writes at `gen + 1` in the switch's
+    /// transaction and replayed onto a copy of the build's document, which replaces the live graph
+    /// and text roots (never a load of the new generation under the lock); the
+    /// replaced state moves into `built`, for the host to drop off the edit path; and the switch
+    /// window opens (`MPCE-E584` until [`Engine::generation_switched`]).
+    ///
+    /// Refuses, in this order, nothing taken from `built`: `MPCE-E990`, `MPCE-E1013`,
+    /// `MPCE-E580`, `MPCE-E1018` (as [`Engine::adopt_cut`]), `MPCE-E188` (another generation's
+    /// build, or one already staged), `MPCE-E568` (a purge since the build), `MPCE-E584` (a
+    /// switch open), `MPCE-E563` (a catch-up record isn't the one the host's store took),
+    /// `MPCE-E1085` (more than [`crate::history::SMALL_DELTA_THRESHOLD`] records since the last
+    /// catch-up: run another), `MPCE-E1086` (records to apply and more than
+    /// [`crate::history::SWAP_STAGE_C_MAX_ABOVE_S`] changes above S: counted on
+    /// `Meter::cut_swap_deferrals`), the delta's re-seal and replay refusals (`MPCE-E1084` for a
+    /// replay refusal, or for a caught-up document with S behind its head: a fault), then the
+    /// re-seal's refusals as [`Engine::adopt_cut`]'s.
+    fn stage_cut(
+        &mut self,
+        built: &mut BuiltCut,
+        old_generation: &dyn RecordSource,
+    ) -> Result<CutStaged, Refusal>;
+
     /// Purge: an attributed change
     /// by `by` that deletes what is live of `spans` and erases their content everywhere this
     /// engine keeps or sends it. The host authorises it.
     ///
+    /// - **Any number of pieces:** `spans` may name any number of pieces. Runs that overlap or
+    ///   continue each other are joined first; what is left is one change while one record holds it
+    ///   (`Limits::record_bytes`), and several, each valid alone, only past that. All of them are
+    ///   planned and checked before the first is taken.
+    /// - **The one size limit:** a purge whose rewrite of the checkpoint (record 1, where all text
+    ///   lives until the store format splits text into parts) would be over `record_bytes` is
+    ///   refused before anything is taken, `MPCE-E980` bound `checkpoint`. With
+    ///   `unstable-multi-writer` (an unstable feature, off by default), a replica near that bound
+    ///   keeps the purged text in its stored checkpoint until that format: its owed rewrite
+    ///   ([`Engine::rewrite_after`]) is refused `MPCE-E980` bound `checkpoint`, remedy
+    ///   `Remedy::NotKnownHere`. That state is visible to its host, never silent: the refusal,
+    ///   asked again, says the same.
     /// - **Several roots, one action:** each span carries its root; the purge is **one change
-    ///   and one record**, with one purge event (one seq) per root, roots in byte order. It
+    ///   and one record** (see above), with a purge event (one seq) per root, and per 65,536 runs of
+    ///   it (`Limits::events_per_update` at its floor), roots in byte order. It
     ///   advances the head as a write across the same roots does.
     /// - **All or nothing:** every root is checked first; any refusal refuses the whole call,
     ///   nothing written, no seq consumed, the replica unchanged.
     /// - **`records` is the host's store**, holding exactly the records this document took:
     ///   the records to rewrite are read back through it (`MPCE-E561` if it can't give one or
     ///   the door refuses it, `MPCE-E563` if it gives another record).
-    /// - **Returns** `Purged { change, rewrite, switch }`: `change.record` is the purge's record
+    /// - **Returns** a `Purged`: `changes()`, all of which the host stores and sends, in order, then
+    ///   `rewrite` and `switch`. The first change's `record` is the purge's record
     ///   (index n = `records.len()`); `rewrite` is every earlier record that held erased content,
-    ///   with its new bytes, in index order, then the compaction marker at n + 1 (no position, no
+    ///   with its new bytes, in index order, then the compaction marker after the last change's
+    ///   record, at n + 1 for one change (no position, no
     ///   seq, never a change); in a stamped-log store a sealed one, listing each rewritten
     ///   record's new MAC tag, and several consecutive markers when one would pass the record
     ///   limit. `switch` is the purge's switch token.
+    /// - **The host stores all records of the result, or none:** a marker that is missing at the
+    ///   very end cannot be told from a purge that needed one fewer.
     /// - **The new generation, then the switch.** The host writes the purge as a new generation G'
     ///   of its store, never over the old one G: [`Engine::purge_generation`] builds G' record by
     ///   record (each record G' copies is read back through the door, so a damaged record of G is
@@ -1176,7 +1251,10 @@ pub trait Engine: ReadText + Sized + Send {
     /// document holds; a store behind the document is compared by its last record's checksum only,
     /// and a last record the store can't give by the length alone: the two stated weaker checks. A
     /// last record that fails its own checksum is `MPCE-E561`, one whose MAC fails `MPCE-E575`
-    /// (`MPCE-E567` for a checkpoint record): a store fault is never named E1018. Nothing is taken
+    /// (`MPCE-E567` for a checkpoint record): a store fault is never named E1018.
+    /// A whole last record that another document wrote under higher limits, over one in force here, is
+    /// `MPCE-E1083`, as a load answers: reopen with the limit named raised.
+    /// Nothing is taken
     /// and the edit stays the caller's: reload, then make it again.
     fn purge(
         &mut self,
@@ -1200,7 +1278,12 @@ pub trait Engine: ReadText + Sized + Send {
     /// The purged content leaves memory when the change is applied; this call only rewrites the bytes. It
     /// refuses with `MPCE-E561` (a record the source can't give, or the door refuses) or
     /// `MPCE-E563` (another record at that index, or a source that doesn't hold exactly the
-    /// records taken); the rewrite stays pending. **On a refusal the host discards this
+    /// records taken), or `MPCE-E980` bound `checkpoint` where its rewrite of this replica's
+    /// checkpoint (record 1) would be over `record_bytes`, remedy `Remedy::NotKnownHere` (nothing
+    /// erased, no route named: a cut can't be adopted while the rewrite is pending, `MPCE-E568`);
+    /// the rewrite stays pending. Until the store format splits text into parts, a replica near
+    /// that bound keeps the purged text in its stored checkpoint, and that state is visible to
+    /// its host, never silent: the refusal, asked again, says the same. **On a refusal the host discards this
     /// replica and reloads it from the purged primary's records**, which load to the same
     /// state with the content absent.
     ///
@@ -1212,7 +1295,10 @@ pub trait Engine: ReadText + Sized + Send {
     /// document holds; a store behind the document is compared by its last record's checksum only,
     /// and a last record the store can't give by the length alone: the two stated weaker checks. A
     /// last record that fails its own checksum is `MPCE-E561`, one whose MAC fails `MPCE-E575`
-    /// (`MPCE-E567` for a checkpoint record): a store fault is never named E1018. Nothing is taken
+    /// (`MPCE-E567` for a checkpoint record): a store fault is never named E1018.
+    /// A whole last record that another document wrote under higher limits, over one in force here, is
+    /// `MPCE-E1083`, as a load answers: reopen with the limit named raised.
+    /// Nothing is taken
     /// and the edit stays the caller's: reload, then make it again.
     fn rewrite_after(&mut self, records: &dyn RecordSource) -> Result<Rewritten, Refusal>;
 
@@ -1354,8 +1440,15 @@ pub trait Engine: ReadText + Sized + Send {
     /// document holds; a store behind the document is compared by its last record's checksum only,
     /// and a last record the store can't give by the length alone: the two stated weaker checks. A
     /// last record that fails its own checksum is `MPCE-E561`, one whose MAC fails `MPCE-E575`
-    /// (`MPCE-E567` for a checkpoint record): a store fault is never named E1018. Nothing is taken
+    /// (`MPCE-E567` for a checkpoint record): a store fault is never named E1018.
+    /// A whole last record that another document wrote under higher limits, over one in force here, is
+    /// `MPCE-E1083`, as a load answers: reopen with the limit named raised.
+    /// Nothing is taken
     /// and the edit stays the caller's: reload, then make it again.
+    ///
+    /// The unit of S is a run: an edit of many places is written as several, and S may stand
+    /// between two of them. An edit is kept, shown and undone whole, wherever S stands. The history
+    /// and cuts go by whole records, so no entry and no undo is ever split by it.
     ///
     /// Feature `unstable-multi-writer`: Unstable and not covered by any compatibility promise. Not
     /// for updates from parties you don't trust: its admission cost isn't bounded in this release.

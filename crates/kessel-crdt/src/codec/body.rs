@@ -41,12 +41,12 @@ const M_GROUP: u8 = 0x01;
 const M_META: u8 = 0x02;
 const M_ALL: u8 = 0x03;
 
-const MIN_ROOT_BYTES: usize = 2; // len 1 + 1 byte
+pub(crate) const MIN_ROOT_BYTES: usize = 2; // len 1 + 1 byte
 const MIN_RUN_BYTES: usize = 9; // agent, seq, lamport, 0 parents, 1 segment + a 4-byte insert
-const MIN_PARENT_BYTES: usize = 2; // agent, seq
+pub(crate) const MIN_PARENT_BYTES: usize = 2; // agent, seq
 const MIN_SEGMENT_BYTES: usize = 1; // a merge's tag alone (others: 4 or more; the vector is charged to the budget either way)
-const MIN_PROV_BYTES: usize = 2; // tag, len
-const MIN_PIECE_BYTES: usize = 2; // tag, len
+pub(crate) const MIN_PROV_BYTES: usize = 2; // tag, len
+pub(crate) const MIN_PIECE_BYTES: usize = 2; // tag, len
 const MIN_TARGET_BYTES: usize = 3; // agent, seq, len
 
 /// The left origin of an insert: the start of the root or an element.

@@ -70,6 +70,9 @@ assert_eq!(doc.text("t").expect("the text"), "hello");
   `unstable-multi-writer` feature (see Features).
 - **One door for bytes.** Every input arrives as `Untrusted` and passes the codec's checks
   before anything is applied; every output is the engine's own canonical encoding.
+  The frames a change sends to peers (`Change::parts`) carry no checksum: whatever carries them to
+  another party has to make sure they arrive undamaged. In single-replica mode (the default) there
+  is nobody to send to, and `Change::parts` is always `MPCE-E1008`.
 - **Bounded work.** Decoding is bounded by `Limits` that the host chooses, and
   an update that would exceed them is refused whole. Two of its fields are not enforced, and a
   document's own edits can take it past its content budget (see Limits).

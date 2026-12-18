@@ -397,6 +397,43 @@ pub fn update_and_open_stamped_log_record(
     )
 }
 
+/// The record alone, for a change nobody is sent: byte for byte the record
+/// [`update_and_log_record`] gives (`stable`: [`update_and_open_stamped_log_record`]'s, its checksum
+/// the seal's), with no update written. Its sections are read back against `body` as a built
+/// update's are, by the streaming verify only: `Err` for a body it doesn't take (a run's `meta`,
+/// provenance, a structured segment), and the caller encodes the record in full ([`record`]).
+#[doc(hidden)]
+pub fn log_record_alone(
+    body: &Body,
+    at: ApplyPos,
+    stable: Option<crate::codec::format::RecordIndex>,
+    epoch: Epoch,
+    limits: &Limits,
+) -> Result<Canonical, DecodeRefusal> {
+    let no_meta = crate::codec::body::RunMeta::default();
+    if body.runs.iter().any(|r| r.meta != no_meta) {
+        return Err(DecodeRefusal::UnknownField { at: 0 });
+    }
+    let mut sections = Writer::with_capacity(PAIRED_SECTIONS);
+    write_body(&mut sections, body, BodyKind::Update);
+    let secs = sections.out;
+    if !frame::walk_sections(&secs, body, limits) {
+        return Err(DecodeRefusal::NonCanonical { at: 0 });
+    }
+    let crc_at = match stable {
+        Some(_) => Crc::AtSeal,
+        None => Crc::Now,
+    };
+    let runs = body.runs.len();
+    let part = Writer::with_capacity(runs.saturating_add(PAIRED_FRAMING));
+    let how = RecordAs {
+        stamp: stable,
+        crc_at,
+        drop_meta: false,
+    };
+    record_of(&secs, runs, at, epoch, limits, how, part).map(Canonical::new)
+}
+
 /// How one paired encoding goes.
 struct PairedAs {
     origin: BodyOrigin,
@@ -446,8 +483,6 @@ fn paired(
     let mut sections = Writer::with_capacity(PAIRED_SECTIONS);
     write_body(&mut sections, body, BodyKind::Update);
     let sec_len = sections.out.len();
-    // the update. The sections go once it holds them, before the decode-back and the record: the
-    // record copies them out of the update, so neither moment holds a third copy
     let mut upd = Writer::with_capacity(sec_len.saturating_add(PAIRED_FRAMING));
     frame::write_frame_into(&mut upd, frame::Kind::Update, &sections.out);
     drop(sections);
@@ -462,9 +497,42 @@ fn paired(
     }
     let secs = upd.get(hdr..).unwrap_or_default();
     decode_back(&upd, body, limits, origin)?;
+    let how = RecordAs {
+        stamp,
+        crc_at,
+        drop_meta,
+    };
+    let rec = record_of(secs, body.runs.len(), at, epoch, limits, how, part)?;
+    Ok((Canonical::new(upd), Canonical::new(rec)))
+}
+
+/// How [`record_of`] writes a record.
+struct RecordAs {
+    /// A stamped log record naming this S record.
+    stamp: Option<crate::codec::format::RecordIndex>,
+    crc_at: Crc,
+    drop_meta: bool,
+}
+
+/// The log record holding `secs`, an update's sections of `runs` runs without meta, checked by
+/// structure. `part`: a scratch writer.
+fn record_of(
+    secs: &[u8],
+    runs: usize,
+    at: ApplyPos,
+    epoch: Epoch,
+    limits: &Limits,
+    how: RecordAs,
+    mut part: Writer,
+) -> Result<Vec<u8>, DecodeRefusal> {
+    let RecordAs {
+        stamp,
+        crc_at,
+        drop_meta,
+    } = how;
+    let sec_len = secs.len();
     // the record: its position, the sections, and a meta section of one zero flag per run, written
     // straight into it (its payload's length is the sum of its parts' lengths, checked below)
-    let runs = body.runs.len();
     let kind = if stamp.is_some() {
         KIND_STAMPED_LOG
     } else {
@@ -545,18 +613,21 @@ fn paired(
     part.varint(payload.len() as u64);
     let lp_ok = frame_len.saturating_add(part.out.len()) == payload_at
         && rec.out.get(frame_len..payload_at) == Some(&part.out[..]);
-    let ok = rec.out.len() <= limits.record_bytes
-        && rec.out.get(..4) == Some(&header.magic[..])
+    let ok = rec.out.get(..4) == Some(&header.magic[..])
         && rec.out.get(frame_len.saturating_sub(1)) == Some(&kind)
         && lp_ok
         && pos_ok
         && tail_ok
         && payload.len() == pos_len.saturating_add(sec_len).saturating_add(tail_len)
         && rec.out.get(covered..) == Some(&crc.to_le_bytes()[..]);
+    // a record over `record_bytes` is the size's refusal, as `record` gives it
+    if rec.out.len() > limits.record_bytes {
+        return Err(DecodeRefusal::FrameTooLarge);
+    }
     if !ok {
         return Err(DecodeRefusal::NonCanonical { at: 0 });
     }
-    Ok((Canonical::new(upd), Canonical::new(rec.out)))
+    Ok(rec.out)
 }
 
 /// The update's decode-back, as [`BodyOrigin`] rules.

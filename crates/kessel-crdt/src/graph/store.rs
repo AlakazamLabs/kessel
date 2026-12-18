@@ -158,9 +158,57 @@ pub(crate) struct AgentLog {
     /// are in S, so in the past of every event admitted since. Boxed, and only once the agent
     /// compacts: the agent map's slots stay small ([`AgentLog::prefix`] reads it).
     pub(crate) pfx: Option<Box<super::compact::Prefix>>,
+    /// The starts of this agent's held changes that another agent's change names as a parent
+    /// (any event of the change, interior or last): the d walk's jump on f's
+    /// flag alone (`causal.rs`) stops above the nearest one. Derived from the held changes alone:
+    /// rebuilt on load, pruned with the compacted prefix, never stored or sent. Boxed and `None`
+    /// until the first mark, so a line no other agent names costs nothing on the heap.
+    pub(crate) ext_child: Option<Box<crate::cmap::ChunkMap<u64, ()>>>,
 }
 
 impl AgentLog {
+    /// The heap bytes of `ext_child` (its box and its nodes).
+    pub(crate) fn ext_child_bytes(&self) -> usize {
+        self.ext_child.as_deref().map_or(0, |m| {
+            std::mem::size_of::<crate::cmap::ChunkMap<u64, ()>>() + m.heap_bytes()
+        })
+    }
+
+    /// Mark the change starting at `start` as named by another agent (once): O(log marks) in any
+    /// order. A peer picks the order its changes name this line's, so no order may cost more.
+    pub(crate) fn mark_ext_child(&mut self, start: u64) {
+        let m = self.ext_child.get_or_insert_with(Box::default);
+        if !m.contains_key(&start) {
+            m.insert(start, ());
+        }
+    }
+
+    /// The highest marked start strictly below `start`.
+    pub(crate) fn ext_child_below(&self, start: u64) -> Option<u64> {
+        let m = self.ext_child.as_deref()?;
+        m.floor(&start.checked_sub(1)?).map(|(s, ())| s)
+    }
+
+    /// Whether the change starting at `start` is marked.
+    pub(crate) fn has_ext_child(&self, start: u64) -> bool {
+        self.ext_child
+            .as_deref()
+            .is_some_and(|m| m.contains_key(&start))
+    }
+
+    /// Drop the marks below `next` (compaction); the heap bytes freed.
+    pub(crate) fn prune_ext_child(&mut self, next: u64) -> usize {
+        let before = self.ext_child_bytes();
+        if let Some(m) = self.ext_child.as_deref() {
+            if m.iter().next().is_some_and(|(s, ())| *s < next) {
+                let kept = m.range_from(&next).map(|(s, ())| (*s, ())).collect();
+                let kept = crate::cmap::ChunkMap::from_sorted(kept);
+                self.ext_child = (kept.len() > 0).then(|| Box::new(kept));
+            }
+        }
+        before.saturating_sub(self.ext_child_bytes())
+    }
+
     /// The next seq: one past the last held.
     pub(crate) fn next_seq(&self) -> u64 {
         self.entries.last().map_or(self.prefix().next, Entry::end)
@@ -296,6 +344,8 @@ pub(crate) struct Graph {
     /// holds them too.
     pub(crate) deferred_units: DeferredUnits,
     pub(crate) ckpt_compaction: DeferredUnits,
+    /// The Swap stages deferred for changes above S (`MPCE-E1086`): `Meter::cut_swap_deferrals`.
+    pub(crate) swap_deferrals: DeferredUnits,
 }
 
 /// Work units added through `&self`.
@@ -357,6 +407,7 @@ impl Graph {
             hits: crate::meter::FastPathHits::default(),
             deferred_units: DeferredUnits::default(),
             ckpt_compaction: DeferredUnits::default(),
+            swap_deferrals: DeferredUnits::default(),
         }
     }
 
@@ -417,6 +468,7 @@ impl Graph {
             hits,
             deferred_units,
             ckpt_compaction,
+            swap_deferrals,
         } = live;
         if !false {
             self.work_total = *work_total;
@@ -435,6 +487,7 @@ impl Graph {
         self.hits = *hits;
         self.deferred_units = deferred_units.clone();
         self.ckpt_compaction = ckpt_compaction.clone();
+        self.swap_deferrals = swap_deferrals.clone();
         // each agent's meters, by agent: an agent the compacted state holds is one the
         // live graph holds (the same changes)
         for (a, l) in agents.iter() {
@@ -484,6 +537,7 @@ impl Graph {
             hits: self.hits,
             deferred_units: self.deferred_units.clone(),
             ckpt_compaction: self.ckpt_compaction.clone(),
+            swap_deferrals: self.swap_deferrals.clone(),
         }
     }
 
@@ -701,6 +755,13 @@ impl Graph {
     /// has updated the frontier.
     pub(crate) fn push_entry(&mut self, agent: u64, e: Entry) {
         let (len, start) = (e.len, e.start);
+        // the parents on other agents' lines: their changes get a mark (`AgentLog::ext_child`)
+        let ext_parents: Vec<RawId> = e
+            .parents
+            .iter()
+            .filter(|p| p.agent != agent)
+            .copied()
+            .collect();
         let floor_before = self.floor.heap_bytes();
         let revived = if self.agents.contains_key(&agent) {
             None
@@ -761,6 +822,27 @@ impl Graph {
         self.ckpt_change_bytes = self.ckpt_change_bytes.saturating_add(entry_bytes);
         self.max_agent = self.max_agent.max(agent);
         self.ckpt_prefix_pairs = self.ckpt_prefix_pairs.saturating_add(prefix_grew);
+        for p in ext_parents {
+            self.mark_ext_child(p);
+        }
+    }
+
+    /// Another agent's change names `p`: mark the held change holding it (a parent in a compacted
+    /// prefix is in S and gets none), with its heap bytes.
+    fn mark_ext_child(&mut self, p: RawId) {
+        let Some(log) = self.agents.get_mut(&p.agent) else {
+            return;
+        };
+        let Some(start) = log.entry_of(p.seq).map(|e| e.start) else {
+            return;
+        };
+        let before = log.ext_child_bytes();
+        log.mark_ext_child(start);
+        let after = log.ext_child_bytes();
+        self.heap = self
+            .heap
+            .saturating_add(after as u64)
+            .saturating_sub(before as u64);
     }
 
     /// A change at position `at` names `p` as a parent: if `p` is the last event of its change

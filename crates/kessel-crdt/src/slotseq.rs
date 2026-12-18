@@ -536,6 +536,30 @@ impl SlotSeq {
         out
     }
 
+    /// `cut_state_digest`'s slot order (every build; `engine_cut_digest.rs`): what
+    /// `SlotSeq::observe` reads, handed to `f` slot by slot in list order, nothing collected.
+    pub(crate) fn for_each_slot<E>(
+        &self,
+        mut f: impl FnMut(RawId, RawId, bool) -> Result<(), E>,
+    ) -> Result<(), E> {
+        // the guard written out (`digest_fields!`'s form, lib.rs): read is `order`; every other
+        // field is set aside by name
+        let SlotSeq { order: _, label: _ } = self;
+        for (_, e) in self.order.iter() {
+            digest_fields!(
+                e,
+                SlotEnt {
+                    read: [id, elem, shown, tok],
+                    excluded: [placed]
+                }
+            );
+            if e.tok == Tok::Slot {
+                f(e.id, e.elem, e.shown)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Heap bytes (the two trees' exact counters).
     pub(crate) fn heap_bytes(&self) -> u64 {
         (self.order.heap_bytes() + self.label.heap_bytes()) as u64
@@ -559,6 +583,14 @@ impl TourBuilder {
             out: SlotSeq::default(),
             step,
             k: 0,
+        }
+    }
+
+    /// The tour's slots to come, ascending by ID: the label tree is filled in its own order, so
+    /// its leaves come out full.
+    pub(crate) fn slots(&mut self, ids: impl Iterator<Item = RawId>) {
+        for s in ids {
+            self.out.label.insert(s, Labs::default());
         }
     }
 

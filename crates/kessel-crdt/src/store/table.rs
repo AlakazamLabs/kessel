@@ -192,6 +192,16 @@ impl RecordTable {
         })
     }
 
+    /// A forward walk over the kinds of records asked for in ascending order ([`KindWalk`]).
+    pub(crate) fn kind_walk(&self) -> KindWalk<'_> {
+        KindWalk {
+            t: self,
+            other: 0,
+            log: 0,
+            last: None,
+        }
+    }
+
     fn position(&self, at: u64) -> ApplyPos {
         ApplyPos::from_stored(if self.planted(TablePlant::WrongLogPosition) {
             at + 1
@@ -277,14 +287,70 @@ impl RecordTable {
 
     /// `adopt_cut`'s one call: the records before `n` replaced by `first` (the
     /// cut's own entries), the records from `n` on keeping their entries, renumbered after them.
-    /// O(records kept).
+    /// O(records kept). The replaced table comes back.
     #[allow(dead_code)]
-    pub(crate) fn replace_prefix(&mut self, n: usize, first: Vec<Kept>) {
+    pub(crate) fn replace_prefix(&mut self, n: usize, first: Vec<Kept>) -> RecordTable {
         let keep: Vec<Kept> = (n..self.len()).filter_map(|j| self.kept(j)).collect();
         let mut out = RecordTable::default();
         for k in first.into_iter().chain(keep) {
             out.push(k);
         }
-        *self = out;
+        // the replaced table goes back to the caller, which decides where it is dropped
+        std::mem::replace(self, out)
     }
+}
+
+/// [`RecordTable::kind`] for records asked for in ascending order (a compaction marker's list),
+/// as ONE forward walk over the table's kinds and log runs instead of two binary searches a
+/// record. Each answer is `kind(j)`'s. A record asked for below the one before it (never in a
+/// decoded marker, whose list is strictly ascending) is looked up as `kind` does, and the walk
+/// goes on from where it was. A cursor that would move more than [`WALK_STEPS`] entries
+/// moves by a binary search instead, so a sparse list costs no more than the lookups.
+pub(crate) struct KindWalk<'a> {
+    t: &'a RecordTable,
+    /// The first entry of `others` not below the last record asked for.
+    other: usize,
+    /// The first log run not ending at or below the last record asked for.
+    log: usize,
+    last: Option<u64>,
+}
+
+/// Entries a [`KindWalk`] cursor steps over one by one before it searches.
+const WALK_STEPS: usize = 8;
+
+impl KindWalk<'_> {
+    /// Record `j`'s kind: [`RecordTable::kind`]'s answer.
+    pub(crate) fn kind(&mut self, j: usize) -> Option<KeptKind> {
+        let t = self.t;
+        let w = j as u64;
+        if self.last.is_some_and(|l| w < l) {
+            return t.kind(j);
+        }
+        self.last = Some(w);
+        if j >= t.len() {
+            return None;
+        }
+        self.other = forward(&t.others, self.other, |x| x.0 < w);
+        if let Some(x) = t.others.get(self.other).filter(|x| x.0 == w) {
+            return Some(x.1);
+        }
+        self.log = forward(&t.logs, self.log, |r| r.j + r.n <= w);
+        let r = t.logs.get(self.log)?;
+        (r.j <= w).then(|| KeptKind::Log {
+            at: t.position(r.at + (w - r.j)),
+        })
+    }
+}
+
+/// The first index from `from` on whose entry fails `below` (`below` holds for a prefix of `v`):
+/// stepped over one by one up to [`WALK_STEPS`] entries, else a binary search.
+fn forward<T>(v: &ChunkVec<T>, from: usize, below: impl Fn(&T) -> bool) -> usize {
+    let mut i = from;
+    for _ in 0..WALK_STEPS {
+        match v.get(i) {
+            Some(x) if below(x) => i += 1,
+            _ => return i,
+        }
+    }
+    v.partition_point(below).max(i)
 }

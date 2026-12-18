@@ -14,7 +14,7 @@ const KEY: DigestKey = DigestKey::from_bytes([0x5A; 32]);
 /// A refused load: its code, the record it names, and the valid prefix.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refused {
-    /// `MPCE-E560`…`E565`, `E571`, `E572`, `E575`…`E579`, or another code (a bug: a keyless load
+    /// `MPCE-E560`…`E565`, `E571`, `E572`, `E575`…`E579`, `E1083`, or another code (a bug: a keyless load
     /// refuses only with those).
     pub code: &'static str,
     /// The record named.
@@ -27,6 +27,8 @@ fn code(r: &Refusal) -> &'static str {
     match r {
         Refusal::StoreNewer { .. } | Refusal::StoreNewerFeatures { .. } => "MPCE-E560",
         Refusal::StoreCorrupt { .. } => "MPCE-E561",
+        // a whole record over the default limits: no input a fuzzer makes is that long
+        Refusal::StoreRecordOverLimit { .. } => "MPCE-E1083",
         Refusal::StoreTorn { .. } => "MPCE-E562",
         Refusal::LoadCheck { .. } => "MPCE-E563",
         Refusal::WrongEngine => "MPCE-E564",
