@@ -17,7 +17,16 @@
 //! generation's records can't be read with the new one: [`TextDoc::open_single_writer`] refuses
 //! records of two generations mixed (`MPCE-E563 load_check`), which is why [`Save::Replace`] is
 //! written as a new file.
-//!
+#![cfg_attr(
+    feature = "unstable-history-archive",
+    doc = "",
+    doc = "**A store that keeps a history archive** (feature `unstable-history-archive`; another host",
+    doc = "started it) is never cut here, because this layer has no way to hand out the records a cut",
+    doc = "drops: no save starts a new generation, and the store, with the memory it takes and the time",
+    doc = "an open takes, grows with every change. No limit on its length stops it, until a host cuts it",
+    doc = "through the full API ([`TextDoc::into_parts`]) with its archive at hand.",
+    doc = "[`TextDoc::cut_held_for_archive`] says when a cut is due and held back."
+)]
 //! **No keys, no document.** A saved document can't be reopened without its [`Keys`], and
 //! nothing recovers it. The keys protect integrity (a store's records can't be changed or
 //! reordered unnoticed), not secrecy: the records are not encrypted.
@@ -57,9 +66,10 @@
 //! that save and the release, a change can't be stored (`MPCE-E584 purge_switch_pending`, nothing
 //! taken). A host that writes each save before its next edit never meets that refusal.
 //!
-//! **Memory between saves.** Between saves it can use much more memory than the default path,
-//! which compacts as it goes. When you save, the library frees that memory; the process hands it
-//! back to the OS when the allocator releases it.
+//! **Memory between saves.** Opt-easy holds every change since the last save in memory, so its
+//! memory grows with the number of edits since the last save. Between saves it can use much more
+//! memory than the default path, which compacts as it goes. When you save, the library frees that
+//! memory; the process hands it back to the OS when the allocator releases it.
 //!
 //! The records live in memory and are lost at drop unless the host writes them somewhere:
 //! [`TextDoc::save`] says what to write, and [`write_records`] / [`read_records`] are a file format
@@ -891,6 +901,9 @@ impl TextDoc {
     ) -> Result<TextDoc, Refusal> {
         let (doc, report) =
             Doc::load(schema(), keys.config(), &Recs(&records)).map_err(|f| f.refusal)?;
+        // the records the load took, no more: an archiving store that ends inside a purge's `0x09`
+        // parts holds more, and a write after those would be `MPCE-E1018`
+        records.truncate(usize::try_from(report.records).unwrap_or(usize::MAX));
         if let Some(s) = report.stable_record {
             records.push(s.into_vec());
         }
@@ -1171,6 +1184,24 @@ impl TextDoc {
         self.generation
     }
 
+    /// Whether a cut is due and held back because the store keeps a history archive: `true` from
+    /// the change that reaches the cadence on, `false` before it, and always `false` for a store
+    /// that keeps no archive. The changes are counted from the open, so it starts at `false` again
+    /// in a reopened document.
+    ///
+    /// `true` means: cut the document through the full API, with its archive at hand.
+    ///
+    /// This layer never cuts such a store: a cut drops records that belong in the archive, and a
+    /// [`Save`] has no place for them. Nothing is lost or refused while this is `true`; the store
+    /// keeps growing. To cut it: [`TextDoc::into_parts`], then the full API's cut, whose
+    /// `archive_segment()` the host appends to the archive before it switches, then
+    /// [`TextDoc::open_single_writer`] on the new generation's records.
+    #[cfg(feature = "unstable-history-archive")]
+    #[must_use]
+    pub fn cut_held_for_archive(&self) -> bool {
+        self.doc.has_archive() && self.cut_due()
+    }
+
     /// Store the pending change, ignoring any pause (the host's "write everything now", at
     /// close), then cut if a cut is due, then say what changed since the last save:
     /// [`Save::Append`] in the same generation, else (the first save, or the save that cut)
@@ -1183,6 +1214,10 @@ impl TextDoc {
     /// the Replace is durable. While it is out, this is `MPCE-E584`, nothing stored and nothing
     /// cut. Between saves the records since the last cut stay in memory, uncut: a host that saves
     /// rarely holds more of them.
+    ///
+    /// The changes that make a cut due are counted from the open: a document always closed before
+    /// it takes that many is not cut here, and its store grows. A host can cut it through the full
+    /// API ([`TextDoc::into_parts`]).
     ///
     /// ```
     /// use kessel_crdt::easy::{Save, TextDoc};
@@ -1504,14 +1539,26 @@ impl TextDoc {
         Ok(())
     }
 
+    /// Whether the records since the last cut have reached the cadence.
+    fn cut_due(&self) -> bool {
+        self.tail >= cadence_t(self.doc.meter().events)
+    }
+
     /// The cut, if one is due (the records since the last cut have reached the cadence): a fork at
     /// the current version, its cut, then the adopt; the new generation becomes the records, and
     /// the adopt's switch, now out, comes back for the save to hand out in its Replace. `Ok(None)`
-    /// when none is due; an `Err` when the cut failed (the old generation stays, nothing is
-    /// replaced, and the next save tries again). Outside the tests only [`TextDoc::save`] and
-    /// [`TextDoc::save_at`] call it, and each hands the switch out.
+    /// when none is due, or the store keeps a history archive (never cut here); an `Err` when the
+    /// cut failed (the old generation stays, nothing is replaced, and the next save tries again).
+    /// Outside the tests only [`TextDoc::save`] and [`TextDoc::save_at`] call it, and each hands the
+    /// switch out.
     fn cut_if_due(&mut self) -> Result<Option<SwitchPending>, Refusal> {
-        if self.tail < cadence_t(self.doc.meter().events) {
+        if !self.cut_due() {
+            return Ok(None);
+        }
+        // the store keeps a history archive, as its own record 0 says: the cut's record 0 would name
+        // the records it drops, and nothing here hands those to the host
+        #[cfg(feature = "unstable-history-archive")]
+        if self.doc.has_archive() {
             return Ok(None);
         }
         let src = Recs(&self.records);

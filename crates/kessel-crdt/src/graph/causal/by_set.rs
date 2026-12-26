@@ -136,6 +136,7 @@ impl<'a> View<'a> {
         head: Option<&Head>,
         in_s: &dyn Fn(RawId) -> bool,
     ) -> Option<bool> {
+        bench_count!(CausalWalkReachesBySet, 1u64);
         if !self.graph.has(t) {
             return self.walk_once(run, from, t, head, &|x| self.graph.has(x));
         }

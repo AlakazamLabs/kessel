@@ -1,5 +1,3 @@
-//! Lists of values (the reference model): insert, delete, set.
-//!
 //! A list is the movable list's composition ([`crate::mlist`]) with only these three ops: the
 //! order layer holds one slot per element (its insert, never moved), the register layer holds
 //! each element's insert, sets and deletes, and the view shows an element iff no delete of it

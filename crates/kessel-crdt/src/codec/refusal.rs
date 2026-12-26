@@ -27,6 +27,17 @@ pub enum DecodeRefusal {
         /// Byte offset of the tag.
         at: usize,
     },
+    /// `MPCE-E165` `unknown_field`, at a field the detail names: a value of it this build doesn't
+    /// know (a newer writer's), told apart from damage by the name. Only the archive feature's
+    /// records raise it: a purge in progress's version (`purge pending version`) and a flag bit
+    /// (`purge pending flag`).
+    #[cfg(feature = "unstable-history-archive")]
+    UnknownValue {
+        /// Byte offset of the field.
+        at: usize,
+        /// The field, by its name in the format register.
+        field: &'static str,
+    },
     /// `MPCE-E166` `count_over_bound`: a count over the bytes remaining or over a
     /// [`crate::codec::Limits`] bound, refused before allocating.
     CountOverBound {
@@ -76,6 +87,8 @@ impl DecodeRefusal {
             DecodeRefusal::NonCanonical { .. } => "MPCE-E163",
             DecodeRefusal::TrailingBytes { .. } => "MPCE-E164",
             DecodeRefusal::UnknownField { .. } => "MPCE-E165",
+            #[cfg(feature = "unstable-history-archive")]
+            DecodeRefusal::UnknownValue { .. } => "MPCE-E165",
             DecodeRefusal::CountOverBound { .. } => "MPCE-E166",
             DecodeRefusal::TooDeep => "MPCE-E167",
             DecodeRefusal::Amplification => "MPCE-E168",
@@ -100,6 +113,10 @@ impl core::fmt::Display for DecodeRefusal {
                 write!(f, "{code} trailing_bytes: {count} after the last field")
             }
             DecodeRefusal::UnknownField { at } => write!(f, "{code} unknown_field at byte {at}"),
+            #[cfg(feature = "unstable-history-archive")]
+            DecodeRefusal::UnknownValue { at, field } => {
+                write!(f, "{code} unknown_field: {field} at byte {at}")
+            }
             DecodeRefusal::CountOverBound { bound } => {
                 write!(f, "{code} count_over_bound: {bound}")
             }

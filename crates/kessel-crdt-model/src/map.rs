@@ -76,6 +76,7 @@ impl From<RegError> for KError {
     }
 }
 
+/// a key's winner as a cell
 #[derive(Clone, PartialEq, Eq, Debug, Hash)]
 pub struct Cell {
     pub key: String,

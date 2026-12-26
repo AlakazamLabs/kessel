@@ -19,10 +19,14 @@
 //! `kessel-crdt`'s. There is no slack: a part is its index and whole sections, record 1 its
 //! sections; nothing is padded or reserved on disk.
 
+#[cfg(feature = "unstable-history-archive")]
+use crate::codec::body::Segment;
 use crate::codec::body::{event_id, js_run, write_id};
 use crate::codec::checkpoint::{write_checkpoint_at, Placement};
 use crate::codec::cursor::{Budget, Reader, Writer};
 use crate::codec::id::{Epoch, EventId};
+#[cfg(feature = "unstable-history-archive")]
+use crate::codec::structured::{cover_len, value_of, ElemOpKind};
 use crate::codec::structured::{
     read_value, write_value, ContentValue, MAX_LIST_KEY_BYTES, MAX_MAP_KEY_BYTES,
 };
@@ -775,6 +779,58 @@ fn nested_len(m: &NestedMap) -> (usize, usize) {
 fn inner_len(k: &InnerKey) -> (usize, usize) {
     let (n, c) = keyw_len(&k.keyw);
     (id_len(&k.nested).saturating_add(n), c)
+}
+
+/// At least what the list or map op `seg` adds to its root's section, whenever that is written: by
+/// the sizes above, every ID of its rows at `id` bytes, a run's length at `len` and its lamport at
+/// `lamport`. An op writes the rows of the one element or key it names and no other's, and S moving
+/// writes none, so the sum over the ops bounds what the sections grow by.
+/// - A new slot (an insert, a move): a run ([`run_len`]) and the rest of the run it parts, which
+///   has no parent. Where it goes on a run instead, a byte of that run's length at most.
+/// - An insert: its element's row. A move or a set: the write that row names when it wins, and a
+///   set's value.
+/// - A move, a delete, an undel, a drop, and a write that restores one: a `hist` row each.
+/// - A map write: its key's row, a nested root's ID before it; a new nested root: its own row too.
+///
+/// 0 for any other op. A tree's isn't here: its rows change without an op of theirs (S moves, a
+/// second writer comes), so whoever sums counts its section otherwise.
+#[cfg(feature = "unstable-history-archive")]
+pub(crate) fn op_adds(seg: &Segment, id: usize, len: usize, lamport: usize) -> usize {
+    let sum = |terms: &[usize]| terms.iter().fold(0usize, |n, t| n.saturating_add(*t));
+    let ids = |n: usize| id.saturating_mul(n);
+    let slot = sum(&[ids(5), len, len, 2]);
+    let hist = sum(&[ids(2), 1]);
+    let wins = sum(&[id, lamport]);
+    let value = value_of(seg).map_or(0, value_len);
+    let (rows, restores) = match seg {
+        Segment::ListInsert(x) => {
+            let elem = sum(&[id, 1, lp_len(x.key.len()), lamport]);
+            (sum(&[slot, elem]), x.restores)
+        }
+        Segment::ListMove(x) => (sum(&[slot, hist, wins]), x.restores),
+        Segment::ListSet(x) => (wins, x.restores),
+        Segment::ListElem(x) => {
+            // a delete and a drop carry no set, and their row no count of one
+            let cover = if x.kind == ElemOpKind::Undel {
+                cover_len(&x.cover)
+            } else {
+                0
+            };
+            (sum(&[hist, lamport, cover]), x.restores)
+        }
+        Segment::Map(x) => {
+            let key = lp_len(x.key.len());
+            // the flags, and a delete's count
+            let row = sum(&[key, id, lamport, 1, usize::from(x.value.is_none())]);
+            let back = x.restores.map_or(0, |_| id);
+            let nested = x.nested.map_or(0, |_| id);
+            let root = if x.new_root { sum(&[id, key]) } else { 0 };
+            return sum(&[row, back, nested, root, value]);
+        }
+        _ => return 0,
+    };
+    let back = restores.map_or(0, |_| sum(&[ids(3), 1]));
+    sum(&[rows, value, back])
 }
 
 /// The (structure, content) bytes of entry `i` of a section's first (`second == false`) or

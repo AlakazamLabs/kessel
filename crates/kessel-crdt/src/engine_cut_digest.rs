@@ -169,10 +169,16 @@ impl Doc {
             config: _,
             resident: _,
             live: _,
+            // the purge rule E964's holders: local host protocol state
+            fork_holders: _,
+            parent_holds: _,
             list_walk: _,
             refusals: _,
             // the open purge or cut window's id: local host protocol state
             switch: _,
+            // the purge-start counter (archive build): local host protocol state, shared by copies
+            #[cfg(feature = "unstable-history-archive")]
+                purge_gen: _,
             // local fault state, never replicated and never stored. Both its states are named,
             // not `_` (the poisoned flag's one-writer scan reads a line `poisoned: _` as a
             // struct literal setting the flag)

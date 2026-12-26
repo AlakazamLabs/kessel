@@ -494,6 +494,61 @@ pub(crate) fn store_gen_tag<K: MacKeyed + ?Sized>(key: &K, record0: &[u8], at: u
 
 pub(crate) const GEN_TAG: u64 = 1;
 
+/// Digest domain separator: the history archive's anchor (frozen format bytes; fed raw, as
+/// the other labels under the store's MAC key).
+#[cfg(feature = "unstable-history-archive")]
+pub(crate) const DIGEST_DOMAIN_ARCHIVE_ANCHOR: &[u8] = b"kessel-crdt/archive-anchor/v1";
+/// Digest domain separator: a history archive record's own MAC, one for every subtype (frozen
+/// format bytes; fed raw, as [`DIGEST_DOMAIN_ARCHIVE_ANCHOR`]).
+#[cfg(feature = "unstable-history-archive")]
+pub(crate) const DIGEST_DOMAIN_ARCHIVE_RECORD: &[u8] = b"kessel-crdt/archive-record/v1";
+
+#[cfg(feature = "unstable-history-archive")]
+fn first16(m: Hmac<Sha256>) -> [u8; 16] {
+    let full: [u8; 32] = m.finalize().into_bytes().into();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&full[..16]);
+    out
+}
+
+/// A history archive record's own MAC (`rmac_i`): HMAC-SHA-256 under the store's MAC key over
+/// `kessel-crdt/archive-record/v1` (raw), the store's key check, secret check and nonce, then the
+/// record's bytes from its magic up to the MAC (`covered`: its index is inside); truncated to its
+/// first 16 bytes. It names no other record, so rewriting one leaves its neighbours' MACs alone.
+#[cfg(feature = "unstable-history-archive")]
+pub(crate) fn archive_record_mac<K: MacKeyed + ?Sized>(
+    key: &K,
+    key_check: &[u8; 32],
+    secret_check: &[u8; 32],
+    nonce: &[u8; 16],
+    covered: &[u8],
+) -> [u8; 16] {
+    let mut m = key.hmac();
+    m.update(DIGEST_DOMAIN_ARCHIVE_RECORD);
+    m.update(key_check);
+    m.update(secret_check);
+    m.update(nonce);
+    m.update(covered);
+    first16(m)
+}
+
+/// One step of the archive's running anchor chain (`chain_i`): HMAC-SHA-256 under the store's MAC
+/// key over `kessel-crdt/archive-anchor/v1` (raw), the chain before record `i` (16 zero bytes
+/// before the first) and that record's MAC; truncated to its first 16 bytes. The anchor is the
+/// last record's, so a cut steps it once per record it adds and reads no archive.
+#[cfg(feature = "unstable-history-archive")]
+pub(crate) fn archive_chain_next<K: MacKeyed + ?Sized>(
+    key: &K,
+    prev: &[u8; 16],
+    record_mac: &[u8; 16],
+) -> [u8; 16] {
+    let mut m = key.hmac();
+    m.update(DIGEST_DOMAIN_ARCHIVE_ANCHOR);
+    m.update(prev);
+    m.update(record_mac);
+    first16(m)
+}
+
 /// Link `j ≥ 1` from link `j − 1`: HMAC-SHA-256 under the store's MAC key over `prev` and `j` as a
 /// u64, little-endian. It depends on record 0 and the index only, never on another record.
 pub(crate) fn store_link_next<K: MacKeyed + ?Sized>(key: &K, prev: &[u8; 32], j: u64) -> [u8; 32] {

@@ -1409,7 +1409,7 @@ fn write_content(w: &mut Writer, b: &Body) {
 
 /// The content section's payload length, as [`write_content`] writes it (its size pass: O(pieces),
 /// nothing allocated).
-fn content_len(b: &Body) -> usize {
+pub(crate) fn content_len(b: &Body) -> usize {
     use crate::codec::encode::{lp_len, vlen};
     let mut n = 0usize;
     for run in &b.runs {

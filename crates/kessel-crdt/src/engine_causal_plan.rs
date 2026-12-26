@@ -957,6 +957,7 @@ impl CausalPlan {
         head: Option<&Head>,
         w: u64,
     ) -> Result<Option<bool>, WalkStop> {
+        bench_count!(CausalWalkPlanReaches, 1u64);
         let mut cache = self.reach.borrow_mut();
         if let std::collections::btree_map::Entry::Vacant(v) = cache.entry(k) {
             let key = self.keys.get(k).ok_or(WalkStop::OffView)?;

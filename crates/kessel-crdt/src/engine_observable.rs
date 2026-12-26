@@ -75,9 +75,29 @@
 //!   `Engine::generation_switched` releases it. Set aside as local host protocol state, never
 //!   replicated and never stored: while it is held the head-changing calls refuse E584, and a
 //!   refused call changes no state.
+//! - The purge rule's fork holds (`MPCE-E964`'s `forks`): `Doc.fork_holders`, the counter each
+//!   attached fork of this document (and each snapshot or fork taken from one before it was
+//!   detached) holds a clone of, and `Doc.parent_holds`, the clones this fork keeps on its
+//!   ancestors until `Engine::into_independent`. Set aside as local host protocol state, like
+//!   `Doc.live`: which live in-memory copies hold a purge back, never replicated and never stored.
+//! - The purge-start counter (archive build only; `MPCE-E1081`): `Doc.purge_gen`,
+//!   one more at every archive purge's Step (a), shared for good with the document's twins and its
+//!   forks at its version (detached or not), read only by `PlacedCut::append_piece`. Set aside as
+//!   local host protocol state, never replicated and never stored.
 //! - The last record's seal: `Store.tail`, the
 //!   16-byte MAC tag and the checksum of the last record this store took, as the host's store holds
 //!   it, for the stale-store check. Host storage, derived from the records: set aside, in no digest.
+//! - The purges in progress (archive build only): `Store.pending_purges`, the
+//!   0x09 records' targets and epochs as the host's store holds them. Host storage, derived from
+//!   the records: set aside, in no digest (their targets are also held in `Store.pending`).
+//!   `Store.purges_taken`, the purges its records since the checkpoint hold, each with its position:
+//!   derived from the records too, and set aside with them.
+//! - Record 1's ceiling (archive build only): `Store.ckpt_ceiling`, its size with the room its purges
+//!   may need, measured by the load or the adoption, and `Store.ckpt_grown`, the most that what was
+//!   taken since can add to it. Host storage, derived from the records: set aside,
+//!   in no digest.
+//!   `Store.log_over`, the last log record a load found over its limit with that room, and the
+//!   largest such size: from the records too, and set aside with it.
 //! - Plants and test switches: `Doc.mutant`, `Doc.smutant`, `Doc.shortcut`, `Graph.plants`,
 //!   `Graph.mutant`, `Graph.dhat_undercount`, `Graph.plant_hits`, `RootText.plain_fugue`, `RootText.per_char`,
 //!   `RootText.hidden_twin`, `Doc._ballast`,
@@ -187,10 +207,20 @@ impl Doc {
             Doc {
                 read: [schema, texts, structs, store, ops],
                 excluded: [
-                    config, resident, live, list_walk, refusals,
+                    config,
+                    resident,
+                    live,
+                    fork_holders,
+                    parent_holds,
+                    list_walk,
+                    refusals,
                     // the open purge or cut window's id: local host protocol state, never replicated
                     // and never stored
                     switch,
+                    // the purge-start counter (archive build): local host protocol state, never
+                    // replicated and never stored
+                    #[cfg(feature = "unstable-history-archive")]
+                    purge_gen,
                     // local fault state, never replicated and never stored.
                     // Kept last, with no comma: the poisoned flag's one-writer
                     // scan (line4_rows_tests::poisoned_writers) reads a line `poisoned,` as a

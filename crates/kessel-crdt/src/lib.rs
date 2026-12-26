@@ -240,6 +240,10 @@ macro_rules! shortcut_disagreed {
 
 pub mod admit;
 pub mod api;
+/// The history archive (feature `unstable-history-archive`): what each cut drops, kept on disk in
+/// order, and replay to any kept version. Unstable and not covered by any compatibility promise.
+#[cfg(feature = "unstable-history-archive")]
+pub mod archive;
 pub mod audit;
 pub mod change;
 pub mod engine;
@@ -356,3 +360,24 @@ pub struct CheckUpdateNeedsTheFeature;
 /// ```
 #[cfg(all(doctest, feature = "unstable-multi-writer"))]
 pub struct CheckUpdateNeedsTheFeature;
+
+/// A doctest only (`cargo test --doc`, feature `unstable-history-archive`): a cut's pieces can't
+/// be reached without `SealedCut::place`, which checks the archive first, so this fails to compile
+/// (no such associated item). Its twin below appends them through `PlacedCut` and compiles.
+///
+/// ```compile_fail
+/// let pieces = kessel_crdt::archive::SealedCut::pieces;
+/// let _ = pieces;
+/// ```
+#[cfg(all(doctest, feature = "unstable-history-archive"))]
+pub struct PiecesNeedPlace;
+
+/// A doctest only: the twin of [`PiecesNeedPlace`], so a typo can't make that one pass.
+///
+/// ```
+/// let place = kessel_crdt::archive::SealedCut::place;
+/// let pieces = kessel_crdt::archive::PlacedCut::append_piece;
+/// let _ = (place, pieces);
+/// ```
+#[cfg(all(doctest, feature = "unstable-history-archive"))]
+pub struct PiecesThroughPlace;

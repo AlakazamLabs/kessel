@@ -4,6 +4,117 @@ Every 0.0.x may still break the API; each one lists its API and refusal-code cha
 Stores written by 0.0.1 stay readable by every later 0.0.x. Any change to that is listed under
 Breaking, with how to migrate.
 
+## 0.0.8
+
+### Breaking
+
+- **SnapshotsLive gains forks and is non_exhaustive; match it with { live, .. }.** The refusal is
+  `Refusal::SnapshotsLive` (`MPCE-E964`: a purge while something still holds the text). `live`
+  counts the document's read snapshots, as before; `forks: u32` counts its attached forks, and the
+  snapshots and forks taken from them (see the next entry). To migrate: where you match
+  `SnapshotsLive { live }`, match `SnapshotsLive { live, .. }`. Code outside the crate can no longer
+  build the variant.
+- **A purge is refused while a fork of the document is live** (`MPCE-E964`, `forks` above 0), as it
+  already was while a read snapshot is. A fork keeps the text the purge erases, and until now a
+  forgotten one kept it with no sign. `Engine::fork` attaches the fork, at the current version or
+  an earlier one, to the document it was made from and to every document that one is still attached
+  to. A snapshot or a fork taken from an attached fork holds the same documents, also after that
+  fork is gone. A refused purge changes nothing. A cut in progress (`Engine::prepare_cut`) holds no
+  purge back, and forks don't count toward `Config::max_snapshots` or `Meter::snapshots`. With
+  `unstable-multi-writer`, `apply` of an update that holds a purge is refused the same way, with
+  nothing applied: keep the update and apply it again once the forks are released.
+  To migrate: before a purge, drop each fork you no longer need, and pass each one you keep through
+  `Engine::into_independent` (see Added). A host that keeps no fork across a purge is not affected.
+- **`Engine` has a new required method, `into_independent` (see Added),** with no default body. Only
+  code that implements `Engine` for a type of its own must change: add the method. Code that calls
+  the engine doesn't.
+
+### Added
+
+- **`unstable-history-archive`, a feature that is off by default: a document can keep its old
+  history in a separate archive.** Without it, a cut drops the records it no longer needs. With it,
+  a host can keep them and read them later; each is checked with the document's store secret when it
+  is read. They are not encrypted. Unstable: its
+  API and its formats may change in any release. What a host can do with it:
+  - **Start an archive.** Turn on `Config::with_history_archive`, and the document's next cut starts
+    one. `archive_segment()` on the cut gives the records to keep. The host stores them, through its
+    own `archive::ArchiveStore`, before it switches to the new store.
+  - **Open and read it.** `HistoryArchive::open_store` checks the archive against the live store and
+    clears what an unfinished cut left. `HistoryArchive::read` then gives the document as it was at
+    any kept position (`ArchiveRead::replay_to`) and the changes in order
+    (`ArchiveRead::changes_since`). `archive::NamedVersion` is a 16-byte pointer to one position.
+  - **Erase text for good, from both.** A plain `purge` can't reach the archive, so on such a
+    document it is refused (`MPCE-E1080`). `HistoryArchive::start_purge` hides the text from every
+    read at once; it is still stored. (With `unstable-multi-writer`, a purge that came from another
+    device is started with `HistoryArchive::start_rewrite_after`.)
+    `HistoryArchive::prepare_pending_purge` starts the job that rewrites both stores, and
+    `HistoryArchive::stage_purge` gives the switch to the new live store. A purge that was
+    interrupted stays hidden, and goes on when it is prepared again.
+
+    Report the text as erased only when all of this is done:
+    - the switch, and the archive's rewritten records and seal with it
+      (`ArchiveStore::purge_segments`), are durable;
+    - after `Engine::generation_switched`, the old live store and every record you staged for the
+      purge are deleted;
+    - the deleted bytes are really gone from your storage. Many databases leave deleted rows in
+      their files until the space is cleared or the file is rewritten;
+    - your own copies are gone too: exports, old versions, backups.
+
+    While a purge is in progress, don't copy the store's files: the copy still holds the text.
+
+  Before you turn it on:
+  - It can't be turned off for a document. Once a document's store keeps an archive, 0.0.7 and
+    earlier refuse to open it (`MPCE-E560`), and so does a build without the feature.
+  - No promise across versions yet. A store that starts an archive in 0.0.8 may not open in a later
+    release if the archive's format changes.
+  - One writer for both. The lock that keeps a second writer off the live store must cover its
+    archive too: never let two processes write to one archive.
+  - Such a document needs room for later purges, so it reaches `Limits::record_bytes` with less
+    text: a cut without that room is refused (`MPCE-E1010`), and `Meter::checkpoint_bytes_bound`
+    counts the room. `Config::with_history_archive` gives the sizes. If you raise the limit, keep it
+    raised: under a lower one the document still opens and takes edits, but a purge may have to wait
+    until the limit is raised again (`MPCE-E1089`).
+  - The feature has refusal codes of its own. The default build never gives them, and
+    `Refusal::next_step` and `ArchiveRefusal::next_step` say what to do for each.
+- **`Engine::into_independent(self) -> Self`, also on `engine::Doc`: detaches a fork from the
+  documents it was made from,** so it no longer holds their purges back. From then on it is a
+  document of its own: a purge of the first document doesn't reach it, and the text stays in it
+  until it is purged there too. A snapshot or a fork taken from it before the call keeps holding
+  those documents until it is dropped or, for a fork, detached itself.
+
+### Changed
+
+- `MPCE-E563` `load_check` now also refuses a checkpoint whose graph section version needs required
+  bit 4 under a header without it: when a store is opened, and when a record is read back from the
+  host's store later, as a purge or a reseal does. No released version writes such a store.
+- With `opt-easy` and `unstable-history-archive` together, `easy::TextDoc::open_single_writer` cuts
+  its records back to the ones the load took (`LoadReport::records`). A store that ends inside the
+  records of an unfinished purge start opens, takes writes and saves without them: the first save is
+  a `Save::Replace` of the whole store.
+- With the same two features, a save never cuts a store that keeps a history archive, so the archive
+  stays whole and the store grows until a host cuts it through the full API;
+  `easy::TextDoc::cut_held_for_archive` says when a cut is due and held back.
+- The texts of `Refusal::next_step` changed for these codes. The codes, and when they are given, are
+  as before except where Breaking says so. The texts are for people: no code may match on them,
+  match on `Refusal::code`.
+  - `MPCE-E188`: the check, cut or build was made from another replica or from an earlier state of
+    this one. Drop it and make a new one from this document.
+  - `MPCE-E568`: a purge landed since the cut was prepared, or its rewrite isn't started or done.
+    Do that rewrite first, also for a purge that came from another device, then prepare again.
+  - `MPCE-E964`: it names the forks too, and says what to do with a purge that came from another
+    device.
+  - `MPCE-E1010`: if other replicas haven't caught up yet, cut again once they have, since that can
+    be enough. Otherwise raise the limit named, as before.
+  - `MPCE-E1084`, when the staged records did not load (`CutReadbackReason::Load`): it no longer
+    says never to retry, because a failed read of the host's own store shows up here too. Check your
+    store first, and retry once it reads cleanly. If the store is sound, report it as a fault and
+    don't retry again. The other two reasons keep their text.
+- `Meter::steady_bytes` counts what tracks a document's forks: 16 bytes more for each document on a
+  64-bit machine, and 8 more on a fork for each document it holds.
+
+In the default build there is no store-format change and no new refusal code. Stores written by
+earlier versions open as before.
+
 ## 0.0.7
 
 ### Breaking

@@ -5,6 +5,8 @@
 //! touches them: it writes `Engine::checkpoint_cut()`'s bytes and loads stores. Hidden from the
 //! public API; it may change at any release.
 
+#[cfg(feature = "unstable-history-archive")]
+pub mod ceiling;
 pub mod ckpt;
 pub mod ckpt_stream;
 pub mod ckpt_write;
@@ -40,5 +42,9 @@ pub fn whole_record_over_limit(entry: &[u8], limits: &crate::codec::Limits) -> b
     let Ok(f) = crate::codec::record::read_frame(entry, &mut r, 0, &room, false) else {
         return false;
     };
+    #[cfg(feature = "unstable-history-archive")]
+    if f.kind == crate::codec::record::KIND_ARCHIVE {
+        return false;
+    }
     f.body_start.saturating_add(f.len).saturating_add(4) == entry.len()
 }

@@ -89,6 +89,16 @@ use crate::rope::PlannedInsert;
 #[cfg(feature = "unstable-multi-writer")]
 use crate::{LimitsHint, VvPart};
 
+/// Steps (b) and (c) of an archiving purge, the live half: the purged generation, its read-back,
+/// catch-up and install (`HistoryArchive::stage_purge`).
+#[cfg(feature = "unstable-history-archive")]
+#[path = "engine_archive_finish.rs"]
+pub(crate) mod archive_finish;
+/// Step (a) of an archiving purge: `HistoryArchive::start_purge` and `start_rewrite_after`.
+#[cfg(feature = "unstable-history-archive")]
+#[path = "engine_archive_start.rs"]
+pub(crate) mod archive_start;
+
 #[path = "engine_causal_plan.rs"]
 pub(crate) mod causal_plan;
 
@@ -952,6 +962,14 @@ pub struct Doc {
     resident: bool,
     /// One clone per live snapshot (`Meter::snapshots`, the purge rule E964).
     live: Arc<()>,
+    /// One clone per holder through a fork (the purge rule E964's `forks`): each live fork of
+    /// this document not yet detached (`Engine::into_independent`), and each snapshot or fork
+    /// taken from such a fork before it was detached, at any depth. A `twin()` alone takes none
+    /// (`prepare_cut`'s job, a Swap's scratch copy).
+    fork_holders: Arc<()>,
+    /// The `fork_holders` this fork holds: its parent's, then each one the parent held, until
+    /// `Engine::into_independent` clears them. Empty on a document that is no attached fork.
+    parent_holds: Vec<Arc<()>>,
     /// The list placement walk of the update being applied (its steps and cap; see
     /// `lists::PlaceWalk`): reset by `apply`, uncapped elsewhere.
     list_walk: crate::lists::PlaceWalk,
@@ -968,6 +986,17 @@ pub struct Doc {
     /// non-empty rewrite's or an adopted cut's new generation) until `Engine::generation_switched`
     /// releases it. Not state: no digest, twin or meter reads it.
     switch: Option<u64>,
+    /// The purge-start counter (feature `unstable-history-archive`): one more at every archive
+    /// purge's Step (a) (`HistoryArchive::start_purge`, `HistoryArchive::start_rewrite_after`),
+    /// shared for good with every copy that shares this document's store: its twins and its forks
+    /// at its version (`Arc::clone`), attached or detached (`Engine::into_independent` keeps it).
+    /// A cut placed through one sees a purge started on another: they are one store and one
+    /// archive to a host that goes on with a detached copy. A fresh one at a new document, a load
+    /// and a fork at an earlier version (a store of its own). `PlacedCut::append_piece` holds it
+    /// against the value `SealedCut::place` read (`MPCE-E1081`). Not state: no digest, twin or
+    /// store reads it.
+    #[cfg(feature = "unstable-history-archive")]
+    purge_gen: Arc<std::sync::atomic::AtomicU64>,
 }
 
 // A host shares a document across threads (a session lock, snapshot jobs off it):
@@ -1004,6 +1033,9 @@ struct SnapState {
     structs: Structs,
     graph: Graph,
     _live: Arc<()>,
+    /// The document's own `parent_holds`: a snapshot of an attached fork holds its ancestors too
+    /// (E964), and keeps holding them after the fork is dropped or detached.
+    _parent_holds: Vec<Arc<()>>,
 }
 
 impl std::fmt::Debug for Snapshot {
@@ -1160,6 +1192,39 @@ impl Doc {
 
     fn live_snapshots(&self) -> u32 {
         u32::try_from(Arc::strong_count(&self.live).saturating_sub(1)).unwrap_or(u32::MAX)
+    }
+
+    /// The holders through forks (E964's `forks`; `Doc::fork_holders`). Never part of the
+    /// snapshot cap or `Meter::snapshots`, which read `Doc::live_snapshots` alone.
+    fn attached_forks(&self) -> u32 {
+        // planted (tests only, never shipped): the fork half of E964 is not counted, so a purge
+        // runs beside an attached fork, as before forks held
+        if false {
+            return 0;
+        }
+        u32::try_from(Arc::strong_count(&self.fork_holders).saturating_sub(1)).unwrap_or(u32::MAX)
+    }
+
+    /// The purge rule `MPCE-E964`: refused while a read snapshot of this document or a holder
+    /// through an attached fork is live. Nothing is changed.
+    fn holders_released(&self) -> R<()> {
+        let (live, forks) = (self.live_snapshots(), self.attached_forks());
+        if live.saturating_add(forks) > 0 {
+            return Err(Refusal::SnapshotsLive { live, forks });
+        }
+        Ok(())
+    }
+
+    /// A new fork of `parent` (`Engine::fork`, both paths): it holds `parent` and every ancestor
+    /// `parent` still holds (E964) until it is dropped or detached.
+    fn held_by(mut self, parent: &Doc) -> Doc {
+        self.parent_holds = parent
+            .parent_holds
+            .iter()
+            .cloned()
+            .chain(std::iter::once(parent.fork_holders.clone()))
+            .collect();
+        self
     }
 }
 
@@ -1698,10 +1763,7 @@ fn check_part_cap(limits: &Limits) -> R<()> {
     if floor().is_none() {
         return Ok(());
     }
-    let part = limits
-        .checkpoint_part_bytes
-        .max(min_part_bytes())
-        .min(limits.record_bytes);
+    let part = part_bytes(limits);
     let entry = crate::codec::engine_internal::ckpt::checkpoint_entry_part_bytes(limits);
     if part < entry {
         return Err(Refusal::PartCapBelowEntry {
@@ -3230,6 +3292,7 @@ impl Doc {
         in_s: &dyn Fn(RawId) -> bool,
     ) -> R<bool> {
         span!(CuRefInPast);
+        bench_count!(CausalWalkRefInPast, 1u64);
         if t.agent == run.agent.get() {
             count!(CountRefSameAgent, 1);
             return Ok(t.seq < seq);
@@ -3656,6 +3719,7 @@ impl Doc {
         lamport_here: u64,
         holds: &std::cell::Cell<Option<bool>>,
     ) -> R<bool> {
+        bench_count!(CausalWalkUnreadRefInPast, 1u64);
         if false {
             return Ok(lamport_here > 0);
         }
@@ -4599,6 +4663,18 @@ impl Doc {
             let in_frame = |id: RawId| frame_in_s(&frame, id);
             let final_s = |id: RawId| self.store.graph.in_stable(id);
             let in_s: &dyn Fn(RawId) -> bool = if false { &final_s } else { &in_frame };
+            // planted (tests only, never shipped): the replay asks the causal-past walk whether each
+            // run's agent line holds, as step 7 does when its shortcut misses, and drops the answer
+            // (the single-writer walk row must fail on it)
+            if false {
+                let view = crate::graph::causal::View::of(&self.store.graph);
+                for r in &runs {
+                    if let Some(pred) = r.seq.get().checked_sub(1) {
+                        let parents: Vec<RawId> = r.parents.iter().map(|p| raw(*p)).collect();
+                        let _ = view.reaches(RawId::new(r.agent.get(), pred), &parents);
+                    }
+                }
+            }
             // under a test-only plant the replay judges causally, as the admission surface does
             // (the causal reach row must fail on it)
             let causal = false;
@@ -4807,7 +4883,30 @@ impl Doc {
             .map_err(|_| bug("the S record is taken once S moved"))
     }
 
-    /// `Meter::checkpoint_bytes_bound`, O(roots): an upper
+    /// `Meter::checkpoint_bytes_bound`: on a store that keeps a history archive, the ceiling of
+    /// record 1 measured at the last cut or load and the most that what was taken since can add
+    /// (`store::purge_room::Grown`): it falls only where the ceiling is measured anew, so the
+    /// counters, which a delete lowers, have no say. Elsewhere the bound from the counters.
+    fn checkpoint_bound(&self) -> u64 {
+        #[cfg(feature = "unstable-history-archive")]
+        if let Some(b) = self.ceiling_bound() {
+            return b;
+        }
+        self.counted_bound()
+    }
+
+    /// [`Doc::checkpoint_bound`] from the last measured ceiling, `None` where none is.
+    #[cfg(feature = "unstable-history-archive")]
+    fn ceiling_bound(&self) -> Option<u64> {
+        let roots = self.texts.roots.len() as u64;
+        let named = |(&i, _): (&usize, &crate::lists::SRoot)| self.texts.names.get(i);
+        let names = self.structs.roots.iter().filter_map(named);
+        let part = part_bytes(&self.config.limits) as u64;
+        let s = store::purge_room::Sections::named(names.map(String::as_str), part);
+        self.store.ceiling_bound(CKPT_PREFIX_MAX, roots, s)
+    }
+
+    /// The checkpoint's bound from the document's counters, O(roots): an upper
     /// bound on record 1's bytes, from counters kept as the document changes. Each term is the
     /// largest its part can encode to:
     /// - the record's frame ([`CKPT_RECORD_FRAME`]), and the head: the section tags and lengths,
@@ -4818,12 +4917,16 @@ impl Doc {
     ///   placement, right origin, provenance) at the widest agent and seq, its length, two flag
     ///   bytes and its text's length prefix; then the live text's bytes.
     ///
+    /// On a store that keeps a history archive, or starts one at its next cut, each root is counted at
+    /// its ceiling, the most purges can ever make of it, by the code every writer of record 1 asks
+    /// (`store::purge_room`), since that is what `MPCE-E1010` holds against the limit there.
+    ///
     /// In single-replica mode with every change in S the writers compact (see
     /// [`Doc::sr_compacted`]), so the bound is the compacted form's: no listed change, every
     /// agent's prefix at the varint widths the counters allow (`Graph::ckpt_prefix_pairs`), one ID
     /// per run and one more per run holding a provenance root, and at most the ID index's runs (no
     /// hidden span adds one there).
-    fn checkpoint_bound(&self) -> u64 {
+    fn counted_bound(&self) -> u64 {
         let g = &self.store.graph;
         let vb = crate::graph::metering::varint_bytes;
         // every seq is below its agent's event count, so below `events`
@@ -4860,6 +4963,32 @@ impl Doc {
                 CKPT_ROOT_HEAD + name.len() as u64 + runs(rt).saturating_mul(per_run) + prov
             })
             .sum();
+        // a store that keeps a history archive, or starts one at its next cut: the roots at their
+        // ceilings, their texts in them (`store::purge_room`)
+        #[cfg(feature = "unstable-history-archive")]
+        let (roots, text) = if self.needs_purge_room(true) {
+            let most = |(rt, name): (&RootText, &String)| {
+                let runs = runs(rt);
+                let most = store::purge_room::root_at_most(&store::purge_room::RootCounts {
+                    runs,
+                    // no live character count is kept: a character is a byte or more
+                    live: rt.len_bytes(),
+                    bytes: rt.len_bytes(),
+                    id,
+                    len: vb(g.events),
+                    placed: !compacted,
+                    prov_runs: if compacted { rt.prov_runs() } else { runs },
+                });
+                CKPT_ROOT_HEAD
+                    .saturating_add(name.len() as u64)
+                    .saturating_add(most)
+            };
+            let names = self.texts.names.iter();
+            let roots = self.texts.roots.iter().zip(names).map(most);
+            (roots.fold(0, u64::saturating_add), 0)
+        } else {
+            (roots, text)
+        };
         // test-only bug: the compacted form's prefixes and runs left out, so the
         // bound reads under record 1 (the debug rows' upper-bound assert catches it)
         let under = compacted && false;
@@ -5005,10 +5134,14 @@ impl Doc {
             ops: OpLog::default(),
             resident,
             live: Arc::new(()),
+            fork_holders: Arc::new(()),
+            parent_holds: Vec::new(),
             list_walk: crate::lists::PlaceWalk::default(),
             refusals: crate::graph::CompactedRefusals::default(),
             poisoned: None,
             switch: None,
+            #[cfg(feature = "unstable-history-archive")]
+            purge_gen: Arc::default(),
         };
         Ok(doc)
     }
@@ -5523,10 +5656,14 @@ impl Doc {
                     .iter()
                     .any(|s| matches!(s, Segment::TextPurge(_)))
             });
-        if purges && self.live_snapshots() > 0 {
-            return Err(Refusal::SnapshotsLive {
-                live: self.live_snapshots(),
-            });
+        if purges {
+            self.holders_released()?;
+            // a cut placed before now appends no piece from here on (MPCE-E1081): it would hold what
+            // this purge erases
+            #[cfg(feature = "unstable-history-archive")]
+            if self.keeps_archive() {
+                self.purge_started();
+            };
         }
         if token.plan.is_noop() {
             self.store.graph.apply_plan(&token.update, &token.plan)?;
@@ -6657,6 +6794,7 @@ impl Engine for Doc {
                 structs: self.structs.clone(),
                 graph: self.store.graph.fork(),
                 _live: self.live.clone(),
+                _parent_holds: self.parent_holds.clone(),
             }),
         })
     }
@@ -6687,7 +6825,15 @@ impl Engine for Doc {
             }
         };
         f.sr_check_kids_at_rest("fork");
-        Ok(f)
+        // the purge rule E964: a fork holds this document and every ancestor it still holds, until
+        // it is dropped or detached (`Engine::into_independent`). Attached here, on both paths,
+        // never in `twin()`: an in-flight `CutJob` holds nothing
+        Ok(f.held_by(self))
+    }
+
+    fn into_independent(mut self) -> Self {
+        self.parent_holds.clear();
+        self
     }
 
     fn edit_as(
@@ -6938,6 +7084,15 @@ impl Engine for Doc {
 
     fn checkpoint_header(&self) -> Result<Canonical, Refusal> {
         self.alive()?;
+        // the history archive (feature only): this header is record 0 of a
+        // store built from this document's checkpoint, a new generation of its store; on a store
+        // that keeps an archive, or with the option on (before the first cut too), a generation
+        // comes only from the archiving cut, so it is MPCE-E1049, asked first, before anything is
+        // made. A twin (`fork(None)`) shares the store and the config: refused too
+        #[cfg(feature = "unstable-history-archive")]
+        if self.keeps_archive() || self.config.history_archive {
+            return Err(Refusal::ArchivingCutRequired);
+        }
         // the tag needs the store's MAC key: MPCE-E566 with no store secret, as `checkpoint`
         if !self.store.has_mac_key() {
             return Err(Refusal::StoreSecretMissing);
@@ -6992,6 +7147,14 @@ impl Engine for Doc {
 
     fn checkpoint_cut(&self, records: &dyn RecordSource) -> Result<Vec<Canonical>, Refusal> {
         self.alive()?;
+        // the history archive (feature only): this cut's new store
+        // holds no change below its base and it hands the host no `Cut`, so no segment to keep;
+        // on a store that keeps an archive, or with the option on (before the first cut too), it
+        // is MPCE-E1049, asked first, before anything is made: nothing written
+        #[cfg(feature = "unstable-history-archive")]
+        if self.keeps_archive() || self.config.history_archive {
+            return Err(Refusal::ArchivingCutRequired);
+        }
         // single-replica mode: S at the head first (MPCE-E1013, as `cut`)
         self.sr_s_at_head()?;
         let recs = self.checkpoint_records(records, true)?;
@@ -7014,25 +7177,20 @@ impl Engine for Doc {
 
     fn cut(&self, records: &dyn RecordSource) -> Result<Cut, Refusal> {
         self.alive()?;
+        // MPCE-E1081: a purge in progress (record kind 0x09) holds cuts until its switch
+        #[cfg(feature = "unstable-history-archive")]
+        self.purge_not_in_progress()?;
         self.sr_s_at_head()?;
+        // the history archive: what this cut drops is sealed first, since the new record 0 names
+        // it and every record of the cut is sealed over that record 0
+        #[cfg(feature = "unstable-history-archive")]
+        let archive_segment = self.seal_archive_segment(records)?;
         let units0 = self.store.graph.ckpt_compaction.get();
-        let (text, sealed, owed) = if self.structs.is_empty() {
-            // a text-only document: the streamed writer, no body built (the streaming cut)
-            let v = self.ckpt_version(true);
-            let (open, text, owed) = self.checkpoint_streamed(records, false, v)?;
-            (text, self.seal_open(vec![open], true)?, owed)
-        } else {
-            let (c, owed) = self.checkpoint_body_at(records, false, self.ckpt_version(true))?;
-            let (c, roots) = self.with_sections(c)?;
-            // what the index needs of the text part, so the body isn't held a second time
-            let text = store::CutText {
-                at: c.at,
-                root_names: c.roots.iter().map(|r| r.name.clone()).collect(),
-                changes: c.changes.len() as u64,
-                doc_bytes: c.doc_bytes,
-            };
-            (text, self.checkpoint_records_with(c, roots, true)?, owed)
-        };
+        let made = self.cut_checkpoint(records);
+        // MPCE-E1010 names the larger of the two checkpoints an archiving cut asks room for
+        #[cfg(feature = "unstable-history-archive")]
+        let made = made.map_err(|e| self.archived_too(e, archive_segment.as_ref()));
+        let (text, sealed, owed) = made?;
         let h = self.cut_header();
         let header = encode::record(
             &Record::new(self.store.epoch(), RecordBody::Header(h.clone())),
@@ -7040,6 +7198,8 @@ impl Engine for Doc {
         )
         .map_err(Refusal::Decode)?;
         let mut cut = self.store.make_cut(text, h, header, sealed, owed)?;
+        #[cfg(feature = "unstable-history-archive")]
+        self.keep_archived(&mut cut, archive_segment)?;
         cut.compaction_units = self
             .store
             .graph
@@ -7058,6 +7218,9 @@ impl Engine for Doc {
         // compacts the copy to the current S (`Doc::swap_pre_encode_mw`, the target-S
         // compaction), so MPCE-E1087 is no longer returned
         self.alive()?;
+        // MPCE-E1081: a purge in progress (record kind 0x09) holds cuts until its switch
+        #[cfg(feature = "unstable-history-archive")]
+        self.purge_not_in_progress()?;
         self.switch_held()?;
         self.sr_s_at_head()?;
         if !self.store.has_mac_key() {
@@ -7077,6 +7240,9 @@ impl Engine for Doc {
         old_generation: &dyn RecordSource,
     ) -> Result<CutAdopted, Refusal> {
         self.alive()?;
+        // MPCE-E1081: a purge in progress (record kind 0x09) holds cuts until its switch
+        #[cfg(feature = "unstable-history-archive")]
+        self.purge_not_in_progress()?;
         self.sr_s_at_head()?;
         // the old generation is the host's store as it stands: MPCE-E580 if it lacks the S record
         // set_stable returned, before the store's length check (nothing taken)
@@ -7111,6 +7277,9 @@ impl Engine for Doc {
         // adopt_cut's order, nothing taken from `built` on any refusal
         swph_scope!("stage_cut");
         self.alive()?;
+        // MPCE-E1081: a purge in progress (record kind 0x09) holds cuts until its switch
+        #[cfg(feature = "unstable-history-archive")]
+        self.purge_not_in_progress()?;
         swph!("sr_s_at_head", self.sr_s_at_head()?);
         swph!("s_record_held", self.store.s_record_held(old_generation)?);
         swph!("head_held", self.store.head_held(old_generation)?);
@@ -7269,6 +7438,14 @@ impl Engine for Doc {
         records: &dyn RecordSource,
     ) -> Result<Purged, Refusal> {
         self.alive()?;
+        // the history archive (feature only): purging the live store alone would leave the
+        // content in the archive, so on a store that keeps one the plain purge is MPCE-E1080
+        // (`HistoryArchive::start_purge` reaches both), asked first, before the take: nothing
+        // erased, nothing written
+        #[cfg(feature = "unstable-history-archive")]
+        if self.keeps_archive() {
+            return Err(Refusal::ArchivingPurgeRequired);
+        }
         // MPCE-E580 before the store's in-step check: the host's store lacks the S record (nothing taken)
         self.store.s_record_held(records)?;
         // MPCE-E1018: another writer changed the host's store (nothing taken)
@@ -7276,105 +7453,16 @@ impl Engine for Doc {
         self.sr_store_current(records)?;
         // MPCE-E584: the purge window (nothing taken)
         self.switch_held()?;
-        let live = self.live_snapshots();
-        if live > 0 {
-            return Err(Refusal::SnapshotsLive { live });
-        }
+        // MPCE-E964: read snapshots, or holders through attached forks, are live (nothing taken)
+        self.holders_released()?;
         for s in spans {
             self.texts.get(&s.root)?;
         }
-        let before = self.texts_before();
-        let units0 = self.store.graph.work_total;
         let taken0 = self.store.index().len();
-        let own = self.config.limits;
-        let sr = self.config.single_replica;
-        // single-replica mode: nobody to send parts to
-        let cut = |b: &Body, key: &crate::graph::pset::PSetKey| {
-            if sr {
-                return Ok(Vec::new());
-            }
-            cut_parts_keyed(&b.roots, b.runs.clone(), &own, key)
-        };
-        let author = self.author_limits();
-        let st = match self.store.purge_with(by, spans, &author, &cut, records) {
-            Ok(st) => st,
-            Err(e) => {
-                // a refusal after the take is a commit failure: it goes through `Doc::committed`,
-                // the flag's one writer (not under a test-only plant)
-                let taken = self.store.index().len() != taken0;
-                if taken && !false {
-                    return self.committed(|_| Err(e));
-                }
-                // its rewrite of record 1 past `record_bytes` (nothing taken): the next step says
-                // a cut first only if a cut makes room (the one function `rewrite_after` asks too)
-                let targets = store::purge::targets_of_spans(spans);
-                return Err(self.with_remedy(e, records, &targets));
-            }
-        };
-        // the commit: the store has taken the purge, so nothing below refuses (only an invariant
-        // failure, MPCE-E990, can: see `Doc::committed`)
-        let changes = self.committed(|d| {
-            let mut before = before;
-            let mut changes = Vec::with_capacity(st.changes.len());
-            for c in st.changes {
-                let body = c.body;
-                if body.runs.is_empty() {
-                    return Err(bug("a purge's run"));
-                }
-                let runs: Vec<&EventRun> = body.runs.iter().collect();
-                let t = d.integrate_all(&body.roots, &runs)?;
-                let applied = d.applied_of(t, &before)?;
-                before = d.texts_before();
-                let mut ids = Vec::new();
-                let mut merges = Vec::new();
-                for run in &body.runs {
-                    let len = run.len().ok_or(bug("purge run length"))?;
-                    let start = EventId {
-                        agent: run.agent,
-                        seq: run.seq,
-                    };
-                    let id = ChangeId {
-                        agent: run.agent,
-                        run: IdRun { start, len },
-                    };
-                    if run.segments.iter().all(Segment::is_merge) {
-                        merges.push(id);
-                    }
-                    ids.push(id);
-                }
-                changes.push(Change {
-                    ids,
-                    at: c.at,
-                    split_parts: c.parts,
-                    solo: d.config.single_replica,
-                    update: c.update,
-                    record: Some(c.record),
-                    stable_record: None,
-                    applied,
-                    group: None,
-                    work_units: c.units,
-                    merges,
-                    peer_signals: Vec::new(),
-                });
-            }
-            let stable = d.sr_step(records)?;
-            let last = changes.last_mut().ok_or(bug("a purge's change"))?;
-            last.stable_record = stable;
-            Ok(changes)
-        })?;
-        // what the appends didn't take (the integration, S's step) is the last change's
-        let spent = self.store.graph.work_total.saturating_sub(units0);
-        let mut changes = changes;
-        let counted = changes
-            .iter()
-            .map(|c| c.work_units)
-            .fold(0, u64::saturating_add);
-        if let Some(last) = changes.last_mut() {
-            last.work_units += spent.saturating_sub(counted);
-        }
+        let (changes, rewrite) = self.purge_take(by, spans, records, None)?;
         Ok(Purged {
             changes,
-            rewrite: st.rewrite,
+            rewrite,
             switch: self.open_switch(),
             old_len: taken0 as u64,
         })
@@ -7382,6 +7470,13 @@ impl Engine for Doc {
 
     fn rewrite_after(&mut self, records: &dyn RecordSource) -> Result<Rewritten, Refusal> {
         self.alive()?;
+        // the history archive (feature only): a relayed purge's rewrite of the live store alone
+        // would leave the content in the archive, so on a store that keeps one it is MPCE-E1080,
+        // as the plain purge (`HistoryArchive::start_rewrite_after` reaches both): nothing taken
+        #[cfg(feature = "unstable-history-archive")]
+        if self.keeps_archive() {
+            return Err(Refusal::ArchivingPurgeRequired);
+        }
         // MPCE-E580 before the store's in-step check: the host's store lacks the S record (nothing taken)
         self.store.s_record_held(records)?;
         // MPCE-E1018: another writer changed the host's store (nothing taken)
@@ -7621,9 +7716,11 @@ impl Doc {
     /// The document's own allocations beside its roots and its store, by part, each exact (the meter
     /// split): the text roots' names and kinds (each a shared `Arc`: its two
     /// counts and the vector; the vector's capacity; each name's string by capacity), the schema
-    /// (`Schema::heap_bytes`) and the snapshot counter (an `Arc<()>`: its two counts). Part of
-    /// `Meter::steady_bytes`.
-    pub(crate) fn own_parts(&self) -> [(&'static str, u64); 4] {
+    /// (`Schema::heap_bytes`), the snapshot and fork-holder counters (each an `Arc<()>`: its two
+    /// counts), the holds this fork keeps on its ancestors (the vector's capacity) and, in the
+    /// archive build, the purge-start counter (an `Arc<AtomicU64>`: its two counts and the
+    /// counter; 0 in other builds). Part of `Meter::steady_bytes`.
+    pub(crate) fn own_parts(&self) -> [(&'static str, u64); 7] {
         let arc = (2 * std::mem::size_of::<usize>()) as u64;
         let names = arc
             + (std::mem::size_of::<Vec<String>>()
@@ -7634,11 +7731,21 @@ impl Doc {
             + (std::mem::size_of::<Vec<RootKind>>()
                 + self.texts.kinds.capacity() * std::mem::size_of::<RootKind>())
                 as u64;
+        #[cfg(feature = "unstable-history-archive")]
+        let purge_gen = arc + std::mem::size_of::<std::sync::atomic::AtomicU64>() as u64;
+        #[cfg(not(feature = "unstable-history-archive"))]
+        let purge_gen = 0;
         [
             ("texts.names", names),
             ("texts.kinds", kinds),
             ("schema", self.schema.heap_bytes()),
             ("live", arc),
+            ("fork_holders", arc),
+            (
+                "parent_holds",
+                (self.parent_holds.capacity() * std::mem::size_of::<Arc<()>>()) as u64,
+            ),
+            ("purge_gen", purge_gen),
         ]
     }
 }
@@ -9108,6 +9215,263 @@ impl Doc {
         self.store.checkpoint_at().unwrap_or(ApplyPos::ZERO)
     }
 
+    /// [`Engine::purge`]'s take, after its checks: the store takes the purge's records, then the
+    /// document integrates them (its commit). `archiving`: `None` for `Engine::purge`; for Step
+    /// (a) of an archiving purge (`HistoryArchive::start_purge`) its own check of the targets
+    /// (its purge in progress sized, `MPCE-E980`), which the store asks right after its one
+    /// definite `MPCE-E661` and before anything changes; the store then rewrites no earlier
+    /// record, and the targets stay pending (`Store::purge_pending_with`), so the rewrite comes
+    /// back empty. The changes, and the records to rewrite.
+    fn purge_take(
+        &mut self,
+        by: AgentId,
+        spans: &[PurgeSpan],
+        records: &dyn RecordSource,
+        archiving: Option<&mut store::purge::BeforeTake<'_>>,
+    ) -> R<(Vec<Change>, store::Rewrites)> {
+        let before = self.texts_before();
+        let units0 = self.store.graph.work_total;
+        let taken0 = self.store.index().len();
+        let own = self.config.limits;
+        let sr = self.config.single_replica;
+        // single-replica mode: nobody to send parts to
+        let cut = |b: &Body, key: &crate::graph::pset::PSetKey| {
+            if sr {
+                return Ok(Vec::new());
+            }
+            cut_parts_keyed(&b.roots, b.runs.clone(), &own, key)
+        };
+        let author = self.author_limits();
+        #[cfg(feature = "unstable-history-archive")]
+        let taken = if let Some(check) = archiving {
+            self.store
+                .purge_pending_with(by, spans, &author, &cut, records, check)
+        } else {
+            self.store.purge_with(by, spans, &author, &cut, records)
+        };
+        #[cfg(not(feature = "unstable-history-archive"))]
+        let taken = {
+            let _ = archiving;
+            self.store.purge_with(by, spans, &author, &cut, records)
+        };
+        let st = match taken {
+            Ok(st) => st,
+            Err(e) => {
+                // a refusal after the take is a commit failure: it goes through `Doc::committed`,
+                // the flag's one writer (not under a test-only plant)
+                let taken = self.store.index().len() != taken0;
+                if taken && !false {
+                    return self.committed(|_| Err(e));
+                }
+                // its rewrite of record 1 past `record_bytes` (nothing taken): the next step says
+                // a cut first only if a cut makes room (the one function `rewrite_after` asks too)
+                let targets = store::purge::targets_of_spans(spans);
+                return Err(self.with_remedy(e, records, &targets));
+            }
+        };
+        // the commit: the store has taken the purge, so nothing below refuses (only an invariant
+        // failure, MPCE-E990, can: see `Doc::committed`)
+        let changes = self.committed(|d| {
+            let mut before = before;
+            let mut changes = Vec::with_capacity(st.changes.len());
+            for c in st.changes {
+                let body = c.body;
+                if body.runs.is_empty() {
+                    return Err(bug("a purge's run"));
+                }
+                let runs: Vec<&EventRun> = body.runs.iter().collect();
+                let t = d.integrate_all(&body.roots, &runs)?;
+                let applied = d.applied_of(t, &before)?;
+                before = d.texts_before();
+                let mut ids = Vec::new();
+                let mut merges = Vec::new();
+                for run in &body.runs {
+                    let len = run.len().ok_or(bug("purge run length"))?;
+                    let start = EventId {
+                        agent: run.agent,
+                        seq: run.seq,
+                    };
+                    let id = ChangeId {
+                        agent: run.agent,
+                        run: IdRun { start, len },
+                    };
+                    if run.segments.iter().all(Segment::is_merge) {
+                        merges.push(id);
+                    }
+                    ids.push(id);
+                }
+                changes.push(Change {
+                    ids,
+                    at: c.at,
+                    split_parts: c.parts,
+                    solo: d.config.single_replica,
+                    update: c.update,
+                    record: Some(c.record),
+                    stable_record: None,
+                    applied,
+                    group: None,
+                    work_units: c.units,
+                    merges,
+                    peer_signals: Vec::new(),
+                });
+            }
+            let stable = d.sr_step(records)?;
+            let last = changes.last_mut().ok_or(bug("a purge's change"))?;
+            last.stable_record = stable;
+            Ok(changes)
+        })?;
+        // what the appends didn't take (the integration, S's step) is the last change's
+        let spent = self.store.graph.work_total.saturating_sub(units0);
+        let mut changes = changes;
+        let counted = changes
+            .iter()
+            .map(|c| c.work_units)
+            .fold(0, u64::saturating_add);
+        if let Some(last) = changes.last_mut() {
+            last.work_units += spent.saturating_sub(counted);
+        }
+        Ok((changes, st.rewrite))
+    }
+
+    /// Whether this document's store keeps a history archive: required bit 6 in its header
+    /// (feature `unstable-history-archive` only).
+    #[cfg(feature = "unstable-history-archive")]
+    fn keeps_archive(&self) -> bool {
+        self.store.header().required & crate::codec::format::FEATURE_REQUIRED_HISTORY_ARCHIVE != 0
+    }
+
+    /// `MPCE-E1081 archive_purge_in_progress`: a cut, a Swap (`cut`, `prepare_cut`, `adopt_cut`,
+    /// `stage_cut`) or an archive append while a purge in progress (record kind `0x09`) is
+    /// active. Retryable; asked before anything is made, so nothing is cut or archived.
+    /// `MPCE-E568` first, while a relayed purge is applied and nothing names it yet: the same content
+    /// would be cut or archived.
+    #[cfg(feature = "unstable-history-archive")]
+    fn purge_not_in_progress(&self) -> R<()> {
+        self.unnamed_purge_held()?;
+        if self.store.pending_purges().is_empty() {
+            Ok(())
+        } else {
+            Err(Refusal::ArchivePurgeInProgress)
+        }
+    }
+
+    /// `MPCE-E568` while this archiving store holds an applied purge that no purge in progress
+    /// names (`HistoryArchive::start_rewrite_after` names it).
+    #[cfg(feature = "unstable-history-archive")]
+    pub(crate) fn unnamed_purge_held(&self) -> R<()> {
+        if self.keeps_archive() {
+            self.store.purges_named()?;
+        }
+        Ok(())
+    }
+
+    /// Whether this store keeps a history archive: its record 0 sets required bit 6
+    /// (`FEATURE_REQUIRED_HISTORY_ARCHIVE`; feature `unstable-history-archive`). When `false`, a
+    /// purge is `Engine::purge`; when `true`, it is `HistoryArchive::start_purge` (the plain purge
+    /// is `MPCE-E1080`).
+    #[cfg(feature = "unstable-history-archive")]
+    #[must_use]
+    pub fn has_archive(&self) -> bool {
+        self.keeps_archive()
+    }
+
+    /// The purges in progress (record kind `0x09`, `PurgePending`) in ascending
+    /// `target_purge_epoch`: each from its Step (a) (`HistoryArchive::start_purge`), or restored
+    /// by `Doc::load`, until its switch. Ids only (feature `unstable-history-archive`).
+    #[cfg(feature = "unstable-history-archive")]
+    #[must_use]
+    pub fn pending_purges(&self) -> &[crate::archive::PendingPurge] {
+        self.store.pending_purges()
+    }
+
+    /// Whether a purge is in progress (`!self.pending_purges().is_empty()`). While `true`, a cut,
+    /// a Swap and an archive append are `MPCE-E1081`, and a host must not copy the store's raw
+    /// records for a backup: earlier records still hold the purged content.
+    ///
+    /// It is `false` too while a relayed purge that `Engine::apply` took hasn't been named by
+    /// `HistoryArchive::start_rewrite_after`, with its content still in the stored records. So
+    /// `false` alone doesn't mean the raw records are safe to copy, or that a purge is finished:
+    /// `HistoryArchive::prepare_pending_purge` tells the two apart (`MPCE-E568` in that state,
+    /// `None` with nothing left). Feature `unstable-history-archive`.
+    #[cfg(feature = "unstable-history-archive")]
+    #[must_use]
+    pub fn has_pending_purge(&self) -> bool {
+        !self.store.pending_purges().is_empty()
+    }
+
+    /// The archive's `purge_epoch` the live record 0 names (header extension tag 2): how many
+    /// archive purges this store has finished; 0 with no anchor. What `SealedCut::place` holds a
+    /// cut's own anchor against (`MPCE-E1081`). Feature `unstable-history-archive`.
+    #[cfg(feature = "unstable-history-archive")]
+    pub(crate) fn archive_purge_epoch(&self) -> u64 {
+        crate::archive::live_anchor(self.store.header())
+            .ok()
+            .flatten()
+            .map_or(0, |a| a.purge_epoch)
+    }
+
+    /// The live record 0 and the host's config, as `SealedCut::place` reads them (the store's
+    /// lineage, its MAC key and limits). Feature `unstable-history-archive`.
+    #[cfg(feature = "unstable-history-archive")]
+    pub(crate) fn archive_place_parts(&self) -> (&crate::codec::format::StoreHeader, &Config) {
+        (self.store.header(), &self.config)
+    }
+
+    /// The purge-start counter (`Doc.purge_gen`), shared with this document's twins and forks at
+    /// its version, detached or not: `SealedCut::place` keeps it for `PlacedCut::append_piece`.
+    #[cfg(feature = "unstable-history-archive")]
+    pub(crate) fn purge_gen(&self) -> &Arc<std::sync::atomic::AtomicU64> {
+        &self.purge_gen
+    }
+
+    /// One more purge started (Step (a)): every cut placed before now is refused at its next
+    /// piece (`PlacedCut::append_piece`, `MPCE-E1081`). Asked before anything changes, so a
+    /// refusal past it costs a placed cut a retry, never a write.
+    #[cfg(feature = "unstable-history-archive")]
+    pub(crate) fn purge_started(&self) {
+        self.purge_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    /// A cut's dropped records sealed for the history archive, and their anchor kept for the
+    /// cut's record 0 ([`Doc::ckpt_header`]): on a store that keeps an archive, and on one that
+    /// starts here ([`Config::with_history_archive`]). Reads no archive: the place and the chain
+    /// come from this store's own record 0.
+    #[cfg(feature = "unstable-history-archive")]
+    fn seal_archive_segment(
+        &self,
+        records: &dyn RecordSource,
+    ) -> Result<Option<crate::archive::SealedCut>, Refusal> {
+        let sealed = if self.config.history_archive || self.keeps_archive() {
+            let dropped = self.store.own_records(records)?;
+            let at = self.store.graph.applied;
+            let cut = crate::archive::seal_dropped(&self.config, dropped, at)?;
+            crate::archive::may_follow(self.store.header(), &cut.anchor())?;
+            Some(cut)
+        } else {
+            None
+        };
+        *self
+            .store
+            .cut_anchor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            sealed.as_ref().map(crate::archive::SealedCut::anchor);
+        Ok(sealed)
+    }
+
+    /// A history read below the history's base (`change_at`, `changes_since` and `replay_shapes`
+    /// only; the sync diff sites keep `MPCE-E262`, their remedy a state transfer): on a store that
+    /// keeps a history archive, `MPCE-E1041`, since its older history is read through the archive;
+    /// otherwise `Ok`, and the caller answers `MPCE-E262`.
+    #[cfg(feature = "unstable-history-archive")]
+    fn below_archived_base(&self) -> R<()> {
+        if self.keeps_archive() {
+            return Err(Refusal::ArchiveMissing);
+        }
+        Ok(())
+    }
+
     /// A document at the history's base (the checkpoint's state, its text and structured roots,
     /// or empty), for a replay.
     fn base_scratch(&self, src: &dyn RecordSource) -> R<Doc> {
@@ -9150,6 +9514,8 @@ impl Doc {
         f: &mut dyn FnMut(ChangeShape) -> bool,
     ) -> R<()> {
         if since < self.history_base() {
+            #[cfg(feature = "unstable-history-archive")]
+            self.below_archived_base()?;
             return Err(Refusal::HistoryCompacted);
         }
         let mut d = self.base_scratch(src)?;
@@ -9245,6 +9611,8 @@ impl History for Doc {
         self.alive()?;
         let base = self.history_base();
         if at <= base.get() {
+            #[cfg(feature = "unstable-history-archive")]
+            self.below_archived_base()?;
             return Err(Refusal::HistoryCompacted);
         }
         if at > self.store.graph.applied.get() {
@@ -9275,6 +9643,8 @@ impl History for Doc {
         // from before the cut, refused whatever `max` asks (an empty answer would claim nothing
         // changed)
         if since < self.history_base() {
+            #[cfg(feature = "unstable-history-archive")]
+            self.below_archived_base()?;
             return Err(Refusal::HistoryCompacted);
         }
         let mut out = Vec::new();
@@ -10051,6 +10421,10 @@ impl Doc {
         } = job;
         swph_scope!("build");
         cancel.poll()?;
+        // what the cut owes from the old generation, read once; then the source goes, before any
+        // compaction or encoding (a host read snapshot closes here)
+        #[cfg(feature = "unstable-history-archive")]
+        let archive_segment = d.seal_archive_segment(&old)?;
         // the read polls the cancel; a cancel drops `old` on the way out
         let (owed, _) = swph!(
             "all_owed",
@@ -10078,8 +10452,13 @@ impl Doc {
             None => (None, 0),
         };
         let src = w.as_ref().unwrap_or(&d);
-        let mut cut = swph!("encode", d.swap_encode(src, owed, cancel)?);
+        let encoded = swph!("encode", d.swap_encode(src, owed, cancel));
+        #[cfg(feature = "unstable-history-archive")]
+        let encoded = encoded.map_err(|e| d.archived_too(e, archive_segment.as_ref()));
+        let mut cut = encoded?;
         cut.compaction_units = units;
+        #[cfg(feature = "unstable-history-archive")]
+        d.keep_archived(&mut cut, archive_segment)?;
         cancel.poll()?;
         let pre_cut_digest = swph!(
             "cut_state_digest",
@@ -10464,6 +10843,18 @@ impl Doc {
         let taken = swph_acc!("replay.take", self.store.swap_take(at, sealed, src));
         self.store.graph.compaction = on;
         let rec = taken?;
+        self.replay_taken_record(at, rec, src, rf)
+    }
+
+    /// [`Doc::replay_one_record`]'s second half: `rec`, which this document's store has just taken
+    /// as record `at`, applied to the document.
+    fn replay_taken_record(
+        &mut self,
+        at: u64,
+        rec: Record,
+        src: &dyn RecordSource,
+        rf: &mut ReplayFrame<'_>,
+    ) -> R<()> {
         let named = match &rec.body {
             RecordBody::Stable { .. } => {
                 for (s, advanced) in self.store.take_s_advances() {
@@ -10544,7 +10935,8 @@ impl Doc {
         let v = self.ckpt_version(true);
         let (text, sealed) = if self.structs.is_empty() {
             // a text-only document: the streamed writer, as `cut` takes there
-            let (open, text) = w.stream_open(&owed, v, Some(cancel))?;
+            let streamed = w.stream_open(&owed, v, Some(cancel));
+            let (open, text) = streamed.map_err(|e| self.with_purge_room(e, w, &owed, v, true))?;
             (text, self.seal_open(vec![open], true)?)
         } else {
             let c = w.checkpoint_body_of_c(&owed, v, Some(cancel))?;
@@ -10833,6 +11225,104 @@ impl Doc {
         }
     }
 
+    /// THE ONE DECISION whether a checkpoint's record 1 is written with room for every later purge
+    /// (`store::purge_room`): where it becomes record 1 of a store that keeps a history archive.
+    /// - A cut's (`cut`): on such a store, and at the cut that starts the archive
+    ///   ([`Config::with_history_archive`]).
+    /// - Any other (`checkpoint`, `checkpoint_parts`): on such a store, and only while it is that
+    ///   store's own record 1 ([`Store::ckpt_is_own_record1`]: right after a cut, nothing written
+    ///   past it). In every other state it is sealed over a header no store gets
+    ///   (`checkpoint_header` is `MPCE-E1049`), so no archiving store opens with it and it isn't
+    ///   asked.
+    #[cfg(feature = "unstable-history-archive")]
+    fn needs_purge_room(&self, cut: bool) -> bool {
+        if cut {
+            return self.keeps_archive() || self.config.history_archive;
+        }
+        self.keeps_archive() && self.store.ckpt_is_own_record1()
+    }
+
+    /// The streamed writer's refusal `e` for the checkpoint of `w` (this document or its working
+    /// copy): `MPCE-E1010` for `record_bytes` names the size with the room for purges, where the
+    /// store needs it ([`Doc::needs_purge_room`]). Any other, and every one elsewhere, as it was.
+    fn with_purge_room(
+        &self,
+        e: Refusal,
+        w: &Doc,
+        owed: &SettledDigests,
+        v: GraphVersion,
+        cut: bool,
+    ) -> Refusal {
+        #[cfg(feature = "unstable-history-archive")]
+        if self.needs_purge_room(cut) {
+            let feed = BodyFeed::new(w, owed, v);
+            return store::purge_room::sized_feed(
+                e,
+                self.store.epoch(),
+                &feed,
+                &self.config.limits,
+            );
+        }
+        let _ = (w, owed, v, cut);
+        e
+    }
+
+    /// An archiving cut's `MPCE-E1010`, naming the checkpoint `archived` holds when that one needs
+    /// more: a host that raises the limit to the size named isn't refused again for the other.
+    #[cfg(feature = "unstable-history-archive")]
+    fn archived_too(&self, e: Refusal, archived: Option<&crate::archive::SealedCut>) -> Refusal {
+        let old = archived.and_then(crate::archive::SealedCut::checkpoint_ceiling);
+        store::purge_room::at_least(e, old, &self.config.limits)
+    }
+
+    /// `cut` takes the pieces it archives, the one way an archiving cut gets them (`cut` and the
+    /// Swap's build): its new record 1 and the checkpoint the pieces hold must each have room for
+    /// every later purge, else `MPCE-E1010` with nothing written and this store as it was (one that
+    /// keeps no archive yet still keeps none).
+    #[cfg(feature = "unstable-history-archive")]
+    fn keep_archived(&self, cut: &mut Cut, archived: Option<crate::archive::SealedCut>) -> R<()> {
+        if let Some(a) = &archived {
+            let record1 = cut.records.get(1).ok_or(Refusal::Invariant {
+                name: "a cut has a checkpoint",
+            })?;
+            cut.ckpt_ceiling = Some(store::purge_room::of_cut(
+                record1.as_bytes(),
+                a.checkpoint_ceiling(),
+                &self.config.limits,
+            )?);
+        }
+        // single-replica mode cuts with every change in S, so its checkpoint lists none
+        let part = part_bytes(&self.config.limits) as u64;
+        cut.ckpt_grown = self.store.grown_at_cut(self.config.single_replica, part);
+        cut.archive_segment = archived;
+        Ok(())
+    }
+
+    /// A cut's record 1 and its parts, sealed, with what its index needs of them and the digests it
+    /// owed: the one source of `Engine::cut`'s checkpoint bytes.
+    fn cut_checkpoint(
+        &self,
+        records: &dyn RecordSource,
+    ) -> R<(store::CutText, Vec<Canonical>, SettledDigests)> {
+        if self.structs.is_empty() {
+            // a text-only document: the streamed writer, no body built (the streaming cut)
+            let v = self.ckpt_version(true);
+            let (open, text, owed) = self.checkpoint_streamed(records, false, v, true)?;
+            Ok((text, self.seal_open(vec![open], true)?, owed))
+        } else {
+            let (c, owed) = self.checkpoint_body_at(records, false, self.ckpt_version(true))?;
+            let (c, roots) = self.with_sections(c)?;
+            // what the index needs of the text part, so the body isn't held a second time
+            let text = store::CutText {
+                at: c.at,
+                root_names: c.roots.iter().map(|r| r.name.clone()).collect(),
+                changes: c.changes.len() as u64,
+                doc_bytes: c.doc_bytes,
+            };
+            Ok((text, self.checkpoint_records_with(c, roots, true)?, owed))
+        }
+    }
+
     /// Record 1 of a text-only document's checkpoint (no structured roots), by the STREAMED writer
     /// and its verify (the streaming cut): the owed
     /// digests read from `records` as [`Doc::checkpoint_body`] reads them, single-replica mode's
@@ -10843,6 +11333,7 @@ impl Doc {
         records: &dyn RecordSource,
         exact: bool,
         v: GraphVersion,
+        cut: bool,
     ) -> R<(Canonical, store::CutText, SettledDigests)> {
         let (owed, read) = self.store.all_owed(records, exact)?;
         let g = &self.store.graph;
@@ -10853,9 +11344,12 @@ impl Doc {
         let (open, text) = match self.sr_compacted(records, &owed, None)? {
             Some((w, units)) => {
                 g.ckpt_compaction.add(units);
-                w.stream_open(&owed, v, None)?
+                w.stream_open(&owed, v, None)
+                    .map_err(|e| self.with_purge_room(e, &w, &owed, v, cut))?
             }
-            None => self.stream_open(&owed, v, None)?,
+            None => self
+                .stream_open(&owed, v, None)
+                .map_err(|e| self.with_purge_room(e, self, &owed, v, cut))?,
         };
         Ok((open, text, owed))
     }
@@ -10885,10 +11379,7 @@ impl Doc {
         use crate::codec::engine_internal::ckpt_write::{checked, record, StreamError};
         self.ckpt_holds_its_version(v)?;
         let l = self.config.limits;
-        let part = l
-            .checkpoint_part_bytes
-            .max(min_part_bytes())
-            .min(l.record_bytes);
+        let part = part_bytes(&l);
         let lp = ckpt_write_limits(&l, part);
         let epoch = self.store.epoch();
         let feed = BodyFeed::new(self, owed, v).cancelled_by(cancel);
@@ -10975,6 +11466,19 @@ impl Doc {
             0
         };
         let h = h.with_required(required | floor);
+        // the history archive: a cut's new record 0 names the archive with what the cut drops in
+        // it (required bit 6 and tag 2, together from the store's first archive record on); an
+        // uncut checkpoint names what this store's own record 0 does
+        #[cfg(feature = "unstable-history-archive")]
+        let h = match *self
+            .store
+            .cut_anchor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            Some(a) if cut => crate::archive::naming(h, &a),
+            _ => h,
+        };
         if !cut && self.store.ckpt_is_own_record1() {
             return h;
         }
@@ -10991,12 +11495,29 @@ impl Doc {
         // a text-only document: the streamed writer (the streaming cut); structured roots take
         // the struct writer whole (its scope)
         let v = self.ckpt_version(cut);
-        if self.structs.is_empty() {
-            let (open, _, _) = self.checkpoint_streamed(records, true, v)?;
-            return self.seal_open(vec![open], cut);
+        let recs = if self.structs.is_empty() {
+            let (open, _, _) = self.checkpoint_streamed(records, true, v, cut)?;
+            self.seal_open(vec![open], cut)?
+        } else {
+            let (text, roots) = self.with_sections(self.checkpoint_body_at(records, true, v)?.0)?;
+            self.checkpoint_records_with(text, roots, cut)?
+        };
+        // a store that keeps an archive opens on it only with its room for purges (MPCE-E1010)
+        #[cfg(feature = "unstable-history-archive")]
+        self.record1_has_room(&recs, cut)?;
+        Ok(recs)
+    }
+
+    /// Record 1, the first of a checkpoint's records `recs`, has room for every later purge where
+    /// the store they open needs it ([`Doc::needs_purge_room`]): `MPCE-E1010` otherwise.
+    #[cfg(feature = "unstable-history-archive")]
+    fn record1_has_room(&self, recs: &[Canonical], cut: bool) -> R<()> {
+        if self.needs_purge_room(cut) {
+            for r in recs.iter().take(1) {
+                store::purge_room::has_room(r.as_bytes(), &self.config.limits)?;
+            }
         }
-        let (text, roots) = self.with_sections(self.checkpoint_body_at(records, true, v)?.0)?;
-        self.checkpoint_records_with(text, roots, cut)
+        Ok(())
     }
 
     /// `e` with its remedy when it is a purge's `MPCE-E980` bound `checkpoint` (nothing taken): the
@@ -11058,13 +11579,15 @@ impl Doc {
     fn cut_record1(&self, records: &dyn RecordSource) -> Option<Canonical> {
         let v = self.ckpt_version(true);
         let sealed = if self.structs.is_empty() {
-            let (open, _, _) = self.checkpoint_streamed(records, false, v).ok()?;
+            let (open, _, _) = self.checkpoint_streamed(records, false, v, true).ok()?;
             self.seal_open(vec![open], true).ok()?
         } else {
             let (c, _) = self.checkpoint_body_at(records, false, v).ok()?;
             let (c, roots) = self.with_sections(c).ok()?;
             self.checkpoint_records_with(c, roots, true).ok()?
         };
+        #[cfg(feature = "unstable-history-archive")]
+        self.record1_has_room(&sealed, true).ok()?;
         sealed.into_iter().next()
     }
 
@@ -11089,19 +11612,23 @@ impl Doc {
         cut: bool,
     ) -> R<Vec<Canonical>> {
         let l = self.config.limits;
-        let part = l
-            .checkpoint_part_bytes
-            .max(min_part_bytes())
-            .min(l.record_bytes);
+        let part = part_bytes(&l);
+        // what purges can make of its text roots, for the size a refusal names (the body is moved)
+        #[cfg(feature = "unstable-history-archive")]
+        let may_hold = self
+            .needs_purge_room(cut)
+            .then(|| store::purge_room::may_hold(&text));
         // over a limit in force, typed
         let piece = largest_piece(&text);
         let lp = ckpt_write_limits(&l, part);
         let epoch = self.store.epoch();
         use crate::codec::engine_internal::ckpt::checkpoint_records_sized;
         let open = checkpoint_records_sized(text, roots, epoch, &lp, self.ckpt_version(cut));
-        let open = open.map_err(|(e, bytes)| checkpoint_over_limit(e, bytes, piece, &l))?;
+        let open = open.map_err(|(e, bytes)| checkpoint_over_limit(e, bytes, piece, &l));
+        #[cfg(feature = "unstable-history-archive")]
+        let open = open.map_err(|e| store::purge_room::sized(e, epoch, may_hold, &l));
         // sealed, one MAC per record, under this store's key
-        self.seal_open(open, cut)
+        self.seal_open(open?, cut)
     }
 
     /// The structured roots a checkpoint's records describe (record 1 `first` with its epoch,
@@ -11203,6 +11730,13 @@ pub(crate) fn structured_checkpoints() -> bool {
 
 pub(crate) fn min_part_bytes() -> usize {
     1 << 20
+}
+
+/// The part size a checkpoint is cut at under `limits`: `checkpoint_part_bytes`, at least
+/// [`min_part_bytes`], at most `record_bytes`.
+pub(crate) fn part_bytes(limits: &Limits) -> usize {
+    let part = limits.checkpoint_part_bytes.max(min_part_bytes());
+    part.min(limits.record_bytes)
 }
 
 /// A checkpoint's division into records is framing, checked and never
@@ -11654,19 +12188,9 @@ fn o3_skipped(pass: O3Pass) -> bool {
     }
 }
 
-/// The skipped passes and (test builds) the bulk build's test-only bug, named, for the
-/// cross-check's message.
+/// No test-only bug is on outside a test build: the cross-check's message names none.
 fn o3_plants_named() -> String {
-    let names: Vec<String> = [
-        (O3Pass::Join, "planted-o3-skip-join"),
-        (O3Pass::Pred, "planted-o3-skip-pred"),
-        (O3Pass::Head, "planted-o3-skip-head"),
-    ]
-    .iter()
-    .filter(|(p, _)| o3_skipped(*p))
-    .map(|(_, n)| (*n).to_owned())
-    .collect();
-    names.join(",")
+    String::new()
 }
 
 /// Whether any test-only bug a load can meet is on (test builds: the in-stream passes', the bulk build's,
@@ -12772,8 +13296,10 @@ impl Doc {
         )))
     }
 
-    /// `fork(None)`: a writable twin at this document's state, **sharing its store** (the same
-    /// records index and graph, copy on write; no store of its own, so no nonce).
+    /// The engine's twin (under `fork(None)`, `prepare_cut`, the Swap): fresh `live` and
+    /// `fork_holders`, no `parent_holds`, so a twin alone holds no purge back (E964;
+    /// `Engine::fork` attaches the hold). A writable twin at this document's state, **sharing its
+    /// store** (the same records index and graph, copy on write; no store of its own, so no nonce).
     fn twin(&self) -> Doc {
         Doc {
             schema: self.schema.clone(),
@@ -12784,10 +13310,15 @@ impl Doc {
             ops: self.ops.clone(),
             resident: self.resident,
             live: Arc::new(()),
+            fork_holders: Arc::new(()),
+            parent_holds: Vec::new(),
             list_walk: crate::lists::PlaceWalk::default(),
             refusals: self.refusals.clone(),
             poisoned: None,
             switch: None,
+            // a twin (and a fork at this version, detached or not) shares the purge-start counter
+            #[cfg(feature = "unstable-history-archive")]
+            purge_gen: Arc::clone(&self.purge_gen),
         }
     }
 
@@ -12809,11 +13340,16 @@ impl Doc {
             ops: self.ops.clone(),
             resident: self.resident,
             live: Arc::new(()),
+            fork_holders: Arc::new(()),
+            parent_holds: Vec::new(),
             list_walk: crate::lists::PlaceWalk::default(),
             refusals: self.refusals.clone(),
             // a Swap build's document commits nothing (`Doc::committed`), so is never poisoned
             poisoned: None,
             switch: self.switch,
+            // the same document: the same purge-start counter
+            #[cfg(feature = "unstable-history-archive")]
+            purge_gen: Arc::clone(&self.purge_gen),
         }
     }
 
@@ -12915,7 +13451,17 @@ impl Doc {
             Checkpoint::new(g.applied, Vec::new(), changes, roots, bytes).with_graph_version(v);
         let header = self.store.header().clone();
         let required = header.required | crate::codec::format::CHECKPOINT_FLOOR;
+        // the history archive (feature only, the fork row): a fork at an
+        // earlier version is a new lineage whose history starts at its checkpoint, so its record 0
+        // drops required bit 6 and the anchor
+        #[cfg(feature = "unstable-history-archive")]
+        let required = required & !crate::codec::format::FEATURE_REQUIRED_HISTORY_ARCHIVE;
         let header = header.with_required(required);
+        #[cfg(feature = "unstable-history-archive")]
+        let header = {
+            let ext = crate::archive::without_anchor(&header);
+            header.with_ext(ext)
+        };
         let header = if header.required & crate::codec::format::FEATURE_REQUIRED_STAMPED_LOG != 0 {
             header.with_nonce(nonce)
         } else {
@@ -12963,11 +13509,23 @@ impl Doc {
             ops,
             resident,
             live: Arc::new(()),
+            fork_holders: Arc::new(()),
+            parent_holds: Vec::new(),
             list_walk: crate::lists::PlaceWalk::default(),
             refusals: self.refusals.clone(),
             poisoned: None,
             switch: None,
+            // a store of its own: a counter of its own
+            #[cfg(feature = "unstable-history-archive")]
+            purge_gen: Arc::default(),
         };
+        // the history archive (feature only): a fork at an earlier version
+        // is a store of its own, so it starts unarchived by config too (its record 0 drops bit 6,
+        // above); a fork wanting an archive turns the option on itself and starts at its own next cut
+        #[cfg(feature = "unstable-history-archive")]
+        {
+            f.config.history_archive = false;
+        }
         if let Some(cp) = live {
             let (stored, _) = f.checkpoint_body_at(&store::MemSource(Vec::new()), false, v)?;
             let mut store = new_store();

@@ -12,6 +12,8 @@ on them.
   decodes it.
 - Stored history is checked when it loads: a store opened under the wrong secret is refused, with
   the code `MPCE-E571`.
+- Stores written by an earlier version stay readable: see
+  [Stores across versions](#stores-across-versions).
 
 In this release each document has one replica; you bring storage and transport.
 
@@ -260,8 +262,9 @@ kessel-crdt has three runtime dependencies: `hmac` 0.12.1, `sha2` 0.10 and `zero
 
 ## Features
 
-The published crate has three features, `opt-easy`, `unstable-multi-writer` and
-`unstable-verify-shortcuts`, all off by default. docs.rs shows the default build plus `opt-easy`.
+The published crate has four features, `opt-easy`, `unstable-multi-writer`,
+`unstable-history-archive` and `unstable-verify-shortcuts`, all off by default. docs.rs shows the
+default build plus `opt-easy`.
 The fuzz hooks compile only under cargo-fuzz's `cfg(fuzzing)`; they are not part of the API.
 
 `opt-easy` (off by default) adds the easy path, `easy`: one text document with one writer, its keys
@@ -270,10 +273,11 @@ the library to make the keys and lay out the records for you; use the default pa
 else. It is covered by the same 0.0.x rules as the default build: any break is listed in the
 CHANGELOG with how to migrate. The library gives each save's records and a file format for them
 (`easy::write_records`, `easy::read_records`); the host writes the file and makes it durable.
-Between saves it can use much more memory than the default path, which compacts as it goes. When
-you save, the library frees that memory; the process hands it back to the OS when the allocator
-releases it. It is the only feature that adds a dependency (`getrandom`, for the keys); without it
-the crate doesn't depend on it.
+Opt-easy holds every change since the last save in memory, so its memory grows with the number of
+edits since the last save. Between saves it can use much more memory than the default path, which
+compacts as it goes. When you save, the library frees that memory; the process hands it back to the
+OS when the allocator releases it. It is the only feature that adds a dependency (`getrandom`, for
+the keys); without it the crate doesn't depend on it.
 
 `unstable-multi-writer` (off by default) opens merging between replicas: `Engine::check_update`,
 `Engine::check_update_parts`, `Engine::apply`, `Engine::apply_without_hunks`, `admit::Admission`,
@@ -285,6 +289,11 @@ the crate doesn't depend on it.
 compatibility promise; stores written with it on carry no format promise. Its admission cost isn't
 bounded, so it isn't for updates from parties you don't trust. Merging between replicas isn't
 finished.
+
+`unstable-history-archive` (off by default) keeps the records a cut drops in a separate archive, so
+a host can read a document as it was at an earlier position, and erase text for good from both
+stores. Unstable: its API and its formats may change in any release. Once a document's store keeps an
+archive, a build without the feature refuses to open it (`MPCE-E560`).
 
 `unstable-verify-shortcuts` (off by default): For testing only: checks the engine's internal
 shortcuts against the slow path, and is much slower. Unstable; no API or format promise.

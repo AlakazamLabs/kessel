@@ -140,7 +140,7 @@
 //!
 //! | Code | When |
 //! |---|---|
-//! | `E560 store_newer` | a record's format isn't this build's (`StoreNewer`), or the header sets a required feature bit this build doesn't know (`StoreNewerFeatures`, with the unknown bits) |
+//! | `E560 store_newer` | a record's format isn't this build's (`StoreNewer`), or the header sets a required feature bit this build doesn't know (`StoreNewerFeatures`, with the unknown bits), or, with the archive feature, a record whose MAC verifies holds a version or flag bit this build doesn't know (`StoreNewerField`, the field named) |
 //! | `E561 store_corrupt` | an entry fails the door (checksum, structure, magic, an unknown kind), holds no record or more than one, or can't be read |
 //! | `E1083 store_record_over_limit` | a whole, undamaged record (its header's length the entry's, its checksum right) over a limit in force: `record_bytes`, or `string_bytes_per_op` |
 //! | `E562 store_torn` | the **last** entry is cut short (or empty): a crash mid-append |
@@ -200,9 +200,13 @@ use crate::graph::{ContentDigest, DecodedUpdate, Graph, RawId, SettledDigests};
 use crate::history::RecordSource;
 use crate::refusal::Refusal;
 
+#[cfg(feature = "unstable-history-archive")]
+pub(crate) mod archive_finish;
 #[cfg(fuzzing)]
 pub mod fuzzing;
 pub(crate) mod purge;
+#[cfg(feature = "unstable-history-archive")]
+pub(crate) mod purge_room;
 mod table;
 use table::RecordTable;
 
@@ -641,7 +645,7 @@ pub(crate) fn log_body(body: RecordBody) -> Option<Body> {
 }
 
 /// Whether `header` is a stamped-log store's (required bit 3).
-fn is_stamped(header: &StoreHeader) -> bool {
+pub(crate) fn is_stamped(header: &StoreHeader) -> bool {
     header.required & FEATURE_REQUIRED_STAMPED_LOG != 0
 }
 
@@ -964,6 +968,36 @@ pub(crate) struct Store {
     /// checkpoint's entry keeps none either. A purge reads those records instead
     /// ([`Store::unindexed`]: O(records)).
     bare_logs: usize,
+    /// The archive anchor the last cut made writes into its record 0: set by every
+    /// `Doc::cut` (`None` without an archive), read by the header its records are sealed over.
+    #[cfg(feature = "unstable-history-archive")]
+    pub(crate) cut_anchor: std::sync::Mutex<Option<crate::codec::AnchorExt>>,
+    /// The purges in progress this store's records hold (record kind `0x09`, an archiving store
+    /// only): each from its Step (a), or its record taken by a load,
+    /// until its switch, in ascending `target_purge_epoch`. Their targets are in [`Store::pending`]
+    /// too, so every record read back is erased of them before its content is used.
+    #[cfg(feature = "unstable-history-archive")]
+    pending_purges: Vec<crate::archive::PendingPurge>,
+    /// The purges this store took since its checkpoint, in order (an archiving store only), each
+    /// with the position of its change record: what tells a purge no `0x09` names from a finished
+    /// one (`Store::hide_unnamed_purges`), and where the archive anchor's `purge_at` goes
+    /// (`Store::head_purge_at`).
+    #[cfg(feature = "unstable-history-archive")]
+    purges_taken: Vec<archive_finish::TakenPurge>,
+    /// The most bytes purges can make of record 1, its ceiling ([`purge_room`]), on a store that
+    /// keeps an archive: measured when it was loaded or adopted. `None` without an archive.
+    #[cfg(feature = "unstable-history-archive")]
+    ckpt_ceiling: Option<u64>,
+    /// The live log records that need more than `limits.record_bytes` for their purges: only a store
+    /// written under a higher limit and opened under a lower one has any, since a writer keeps that
+    /// room (`log_record_fits`). Noted by the load, never by an edit; the job of a purge asks it
+    /// (`Store::purge_needs`).
+    #[cfg(feature = "unstable-history-archive")]
+    log_over: Option<archive_finish::LogOver>,
+    /// What was taken since that ceiling was measured, as the most it can add to it: what
+    /// `Meter::checkpoint_bytes_bound` counts there.
+    #[cfg(feature = "unstable-history-archive")]
+    ckpt_grown: purge_room::Grown,
     limits: Limits,
     /// A load's raise of the per-record walk ceiling, in walk units, already clamped at
     /// [`crate::erase::LOAD_WALK_RAISE_MAX`]; `None`: the ceiling function alone.
@@ -1231,6 +1265,12 @@ thread_local! {
 fn mac_key_of(key: &DigestKey, secret: Option<&StoreSecret>) -> Option<MacKey> {
     let planted = false;
     secret.map(|s| checkpoint_mac_key_of(key, s, planted))
+}
+
+/// [`mac_key_of`] for the history archive, whose links are keyed under the same MAC key.
+#[cfg(feature = "unstable-history-archive")]
+pub(crate) fn archive_mac_key(key: &DigestKey, secret: Option<&StoreSecret>) -> Option<MacKey> {
+    mac_key_of(key, secret)
 }
 
 /// Whether `entry` (encoded checkpoint record `j`) carries its MAC under `mac_key`, over `link`
@@ -1588,6 +1628,137 @@ pub(crate) fn found_version(entry: &[u8]) -> Result<Option<GraphVersion>, Refusa
     crate::codec::engine_internal::ckpt::graph_version_of(entry).map_err(Refusal::Decode)
 }
 
+/// The graph section's version a decoded checkpoint record 1 holds (`None`: no graph section, as in
+/// a checkpoint part and every other record).
+fn version_in(body: &RecordBody) -> Option<GraphVersion> {
+    match body {
+        RecordBody::Checkpoint(c) => Some(c.graph_version),
+        RecordBody::CheckpointHead(h) => Some(h.graph.version),
+        RecordBody::StructuredCheckpoint(c) => Some(c.text.graph_version),
+        _ => None,
+    }
+}
+
+/// THE RULE held against stored bytes, in every build: record `i`'s refusal (`MPCE-E563`) when its
+/// graph section `found` is version 2 or later and the header it stands under (`required`, its
+/// required bits) lacks `CHECKPOINT_FLOOR`. A load asks it of record 1, [`Store::check_read`] of
+/// every record read back after it (a purge's and a reseal's among them), and the history archive's
+/// purge of a record it seals again, so a store's bytes are refused before they can reach the
+/// writers' `assert_graph_version_rule`. No writer of a released version made such a store.
+pub(crate) fn version_unannounced(
+    required: u64,
+    found: Option<GraphVersion>,
+    i: u64,
+) -> Option<Refusal> {
+    if false {
+        return None;
+    }
+    (found.is_some_and(GraphVersion::has_floor) && required & CHECKPOINT_FLOOR == 0)
+        .then(|| check(i))
+}
+
+/// A sealed compaction marker's tag of one record it lists ([`mac_tag`]).
+#[cfg(feature = "unstable-history-archive")]
+pub(crate) type MacTag = [u8; crate::codec::RECORD_MAC_BYTES];
+
+/// Whether `entry`, a record of a generation as stored (`rec` its decode), carries the MAC
+/// [`reseal_archived`] gives `rec` where it stands (`found`, `link`): a checkpoint's over `link`,
+/// a stamped log, S or sealed marker record's over [`chained`]`(link)`; any other record carries
+/// none. An archive reader's mask asks it of each record it erases before sealing it again, so a
+/// damaged record is never sealed as good.
+#[cfg(feature = "unstable-history-archive")]
+pub(crate) fn reseal_archived_ok(
+    key: &MacKey,
+    rec: &Record,
+    entry: &[u8],
+    found: Option<GraphVersion>,
+    link: Option<[u8; 32]>,
+) -> bool {
+    #[cfg(fuzzing)]
+    if MAC_SKIPPED.with(|c| c.get()) {
+        return true;
+    }
+    let checkpoint = found.is_some()
+        || matches!(
+            rec.body,
+            RecordBody::Checkpoint(_)
+                | RecordBody::StructuredCheckpoint(_)
+                | RecordBody::CheckpointPart(_)
+        );
+    let stamped = matches!(
+        rec.body,
+        RecordBody::StampedLog { .. }
+            | RecordBody::Stable { .. }
+            | RecordBody::Compaction { macs: Some(_), .. }
+    );
+    if checkpoint {
+        let link = link.as_ref();
+        Record::checkpoint_mac_split(entry)
+            .is_some_and(|(covered, mac)| checkpoint_mac_linked_ok(key, covered, link, mac))
+    } else if stamped {
+        Record::record_mac_split(entry)
+            .is_some_and(|(covered, mac)| record_mac_ok(key, covered, chained(link).as_ref(), mac))
+    } else {
+        true
+    }
+}
+
+/// An archived store record encoded and sealed again where it stands in its generation, as the
+/// store's own writers seal it: a checkpoint at the graph section's version `found` it was stored
+/// at (THE RULE, under the generation's header bits `required`), its MAC over `link`
+/// (`link_{j−1}`; none in a generation that isn't a stamped-log store's); a stamped log, an S
+/// record or a sealed compaction marker over [`chained`]`(link)`, as every record MAC is; any other
+/// record as encoded. Its new tag when it has one. The history archive's purge (`archive_purge.rs`).
+#[cfg(feature = "unstable-history-archive")]
+pub(crate) fn reseal_archived(
+    key: &MacKey,
+    limits: &Limits,
+    required: u64,
+    rec: &Record,
+    found: Option<GraphVersion>,
+    link: Option<[u8; 32]>,
+) -> Result<(Canonical, Option<MacTag>), Refusal> {
+    use crate::codec::engine_internal::ckpt::record_at;
+    const NO_ROOM: Refusal = Refusal::Invariant {
+        name: "an archived record without room for its MAC",
+    };
+    let open = match found {
+        Some(v) => record_at(rec, limits, v),
+        None => encode::record(rec, limits),
+    }
+    .map_err(Refusal::Decode)?;
+    let checkpoint = found.is_some()
+        || matches!(
+            rec.body,
+            RecordBody::Checkpoint(_)
+                | RecordBody::StructuredCheckpoint(_)
+                | RecordBody::CheckpointPart(_)
+        );
+    let stamped = matches!(
+        rec.body,
+        RecordBody::StampedLog { .. }
+            | RecordBody::Stable { .. }
+            | RecordBody::Compaction { macs: Some(_), .. }
+    );
+    let sealed = if checkpoint {
+        #[cfg(debug_assertions)]
+        assert_graph_version_rule(required, open.as_bytes());
+        #[cfg(not(debug_assertions))]
+        let _ = required;
+        let (covered, _) = Record::checkpoint_mac_split(open.as_bytes()).ok_or(NO_ROOM)?;
+        let mac = checkpoint_mac_linked(key, covered, link.as_ref());
+        Record::seal_encoded(open, &mac).ok_or(NO_ROOM)?
+    } else if stamped {
+        let (covered, _) = Record::record_mac_split(open.as_bytes()).ok_or(NO_ROOM)?;
+        let mac = record_mac(key, covered, chained(link).as_ref());
+        Record::seal_record_encoded(open, &mac).ok_or(NO_ROOM)?
+    } else {
+        open
+    };
+    let tag = mac_tag(Some(kind_of(rec)), sealed.as_bytes());
+    Ok((sealed, tag))
+}
+
 /// THE RULE, held in test and debug builds at every writer that seals a
 /// checkpoint record (the checkpoint writers' seal, a purge's or a reseal's rewrite): a graph
 /// section is written at version 2 ONLY under a header carrying `CHECKPOINT_FLOOR` (`required`,
@@ -1640,6 +1811,18 @@ impl Store {
             index_commit: [0; 32],
             names: RootNames::default(),
             bare_logs: 0,
+            #[cfg(feature = "unstable-history-archive")]
+            cut_anchor: std::sync::Mutex::default(),
+            #[cfg(feature = "unstable-history-archive")]
+            pending_purges: Vec::new(),
+            #[cfg(feature = "unstable-history-archive")]
+            purges_taken: Vec::new(),
+            #[cfg(feature = "unstable-history-archive")]
+            ckpt_ceiling: None,
+            #[cfg(feature = "unstable-history-archive")]
+            log_over: None,
+            #[cfg(feature = "unstable-history-archive")]
+            ckpt_grown: purge_room::Grown::default(),
             limits,
             load_raise: None,
             write_mutant: Mutant::NONE,
@@ -1821,6 +2004,24 @@ impl Store {
             undo: _,
             // one own append's body, handed back inside it, in no digest
             own_body: _,
+            // a cut's scratch, in no digest: every cut sets it before its record 0 reads it, and
+            // nothing else does
+            #[cfg(feature = "unstable-history-archive")]
+                cut_anchor: _,
+            // host storage: the purges in progress its records hold (their targets in `pending`)
+            #[cfg(feature = "unstable-history-archive")]
+                pending_purges: _,
+            // host storage: the purges its records since the checkpoint hold (ids and positions)
+            #[cfg(feature = "unstable-history-archive")]
+                purges_taken: _,
+            // host storage: record 1's size with the room its purges may need, measured once
+            #[cfg(feature = "unstable-history-archive")]
+                ckpt_ceiling: _,
+            // host storage: the log records that need more than the limit for their purges, as loaded
+            #[cfg(feature = "unstable-history-archive")]
+                log_over: _,
+            #[cfg(feature = "unstable-history-archive")]
+                ckpt_grown: _,
             // E1018: the last record's seal, what the records hold, in no digest
             tail: _,
         } = self;
@@ -2131,6 +2332,12 @@ impl Store {
             compaction_units: 0,
             compacted: None,
             retired: None,
+            #[cfg(feature = "unstable-history-archive")]
+            archive_segment: None,
+            #[cfg(feature = "unstable-history-archive")]
+            ckpt_ceiling: None,
+            #[cfg(feature = "unstable-history-archive")]
+            ckpt_grown: purge_room::Grown::default(),
         })
     }
 
@@ -2209,7 +2416,8 @@ impl Store {
     /// The Swap's catch-up step on the staged generation's store
     /// (`self`, its chain and secret): old record `j` read from `old` and re-sealed as record `at`
     /// of the new generation, as [`Store::reseal_kept`] does, but off the edit path: its MAC is
-    /// verified under the OLD chain (`old_chain`, the build's copy: `MPCE-E575`); it is no
+    /// verified under the OLD chain (`old_chain`, the build's copy: `MPCE-E575`); an archive's
+    /// record or a purge in progress is the load's `MPCE-E577`, judged first; it is no
     /// Log/Stable record (`MPCE-E568`: a purge since the build); and its checksum and kind are
     /// RETURNED, for the Stage C check against the live index (`MPCE-E563`), as this store's index
     /// doesn't hold them. `links` is the new chain, stepped forward to `link_{at−1}`. The old
@@ -2222,6 +2430,23 @@ impl Store {
         links: Option<&mut Links>,
         at: u64,
         s_map: &dyn Fn(u64) -> Option<u64>,
+    ) -> Result<SwapResealed, Refusal> {
+        self.reseal_taken(old, old_chain, j, links, at, s_map, false)
+    }
+
+    /// [`Store::swap_reseal`]'s body. With `pending_ok` (an archiving purge's catch-up alone,
+    /// `Store::purge_reseal`) a purge in progress (record kind `0x09`) is taken too: verified and
+    /// sealed as the other chained records are, its body as it was.
+    #[allow(clippy::too_many_arguments)]
+    fn reseal_taken(
+        &self,
+        old: &dyn RecordSource,
+        old_chain: OldChainWalk<'_>,
+        j: u64,
+        links: Option<&mut Links>,
+        at: u64,
+        s_map: &dyn Fn(u64) -> Option<u64>,
+        pending_ok: bool,
     ) -> Result<SwapResealed, Refusal> {
         let record = RecordIndex(j);
         let entry =
@@ -2236,14 +2461,31 @@ impl Store {
             (Some(r), None) => r,
             _ => return Err(Refusal::StoreCorrupt { record }),
         };
+        // E577, the load's one refusal for this shape: an archive's record or a purge in
+        // progress is never a live store's record (the load refuses one so), so one read here is a
+        // source changed since the load. Refused before its kind is judged or its MAC checked
+        #[cfg(feature = "unstable-history-archive")]
+        let pending = pending_ok && matches!(rec.body, RecordBody::PurgePending(_));
+        #[cfg(not(feature = "unstable-history-archive"))]
+        let pending = pending_ok;
+        #[cfg(feature = "unstable-history-archive")]
+        if !pending
+            && matches!(
+                rec.body,
+                RecordBody::Archive(_) | RecordBody::PurgePending(_)
+            )
+        {
+            return Err(Refusal::RecordKindMismatch { record });
+        }
         let kind = kind_of(&rec);
-        if !matches!(kind, KeptKind::Log { .. } | KeptKind::Stable) {
+        if !pending && !matches!(kind, KeptKind::Log { .. } | KeptKind::Stable) {
             return Err(Refusal::CutPurgePending);
         }
-        let sealed = matches!(
-            rec.body,
-            RecordBody::StampedLog { .. } | RecordBody::Stable { .. }
-        );
+        let sealed = pending
+            || matches!(
+                rec.body,
+                RecordBody::StampedLog { .. } | RecordBody::Stable { .. }
+            );
         if (matches!(rec.body, RecordBody::Log { .. }) && self.stamped())
             || (sealed && !self.stamped())
         {
@@ -2415,6 +2657,9 @@ impl Store {
         {
             return Err(Refusal::CutPurgePending);
         }
+        // MPCE-E1010: the new record 1 with the room its purges may need, as the cut measured it
+        #[cfg(feature = "unstable-history-archive")]
+        purge_room::fits(cut.ckpt_ceiling, &self.limits)?;
         Ok(n)
     }
 
@@ -2484,6 +2729,13 @@ impl Store {
         new.forked = self.forked.take();
         new.load_raise = self.load_raise;
         new.write_mutant = std::mem::replace(&mut self.write_mutant, Mutant::NONE);
+        #[cfg(feature = "unstable-history-archive")]
+        {
+            new.cut_anchor = std::mem::take(&mut self.cut_anchor);
+            // measured at the build, and what this store took since, as an adoption has them
+            new.ckpt_ceiling = cut.ckpt_ceiling;
+            new.ckpt_grown = self.ckpt_grown.since(&cut.ckpt_grown);
+        }
         new.graph.carry_live(&self.graph);
         new.sync_pset_key();
         // the last record's seal as the live store holds it, no longer a load's
@@ -2578,8 +2830,17 @@ impl Store {
         self.settled_through = self.settled_through.max(cut.at);
         self.runs_settled = self.runs_settled.max(cut.runs_taken);
         self.header = std::mem::replace(&mut cut.header, StoreHeader::new());
+        // the purges before the cut are finished (`adopt_cut_checks`) and their records dropped
+        #[cfg(feature = "unstable-history-archive")]
+        self.purges_taken.clear();
         self.sync_pset_key();
         self.ckpt_records = cut.ckpt_records;
+        #[cfg(feature = "unstable-history-archive")]
+        {
+            self.ckpt_ceiling = cut.ckpt_ceiling;
+            self.log_over = self.log_over.and_then(|o| o.after_cut(n64, base64));
+            self.ckpt_grown = self.ckpt_grown.since(&cut.ckpt_grown);
+        }
         // the records the cut replaces held `before`; its checkpoint holds
         // `held` (live text and list and map values: deleted text below the cut goes)
         let (before, held) = cut.doc_bytes;
@@ -2640,7 +2901,8 @@ impl Store {
     /// of the new one (`links`: its chain, stepped forward to `link_{at−1}`: one HMAC per record kept,
     /// as records are re-sealed in order). In order:
     /// 1. through the door (`MPCE-E561` when `old` can't give it or the door refuses it);
-    /// 2. its kind against the header's bit 3 (`MPCE-E577`);
+    /// 2. its kind against the header's bit 3, and never an archive's record or a purge in progress
+    ///    (`MPCE-E577`, as the load);
     /// 3. a stamped log or S record: its MAC under the OLD chain at its OLD index, the chain the host's
     ///    records are sealed under (`MPCE-E575` at `j`), BEFORE anything is re-sealed: so a record
     ///    the host's store changed is never laundered into a valid MAC. A checksum isn't a MAC: a
@@ -2666,6 +2928,16 @@ impl Store {
             (Some(r), None) => r,
             _ => return Err(Refusal::StoreCorrupt { record }),
         };
+        // E577, the load's one refusal for this shape: an archive's record or a purge in
+        // progress is never a live store's record (the load refuses one so), so one read here is a
+        // source changed since the load. Refused before its kind is judged or its MAC checked
+        #[cfg(feature = "unstable-history-archive")]
+        if matches!(
+            rec.body,
+            RecordBody::Archive(_) | RecordBody::PurgePending(_)
+        ) {
+            return Err(Refusal::RecordKindMismatch { record });
+        }
         let sealed = matches!(
             rec.body,
             RecordBody::StampedLog { .. }
@@ -2925,7 +3197,8 @@ impl Store {
     ) -> Result<(Record, Option<OwnStore>), Refusal> {
         bench_tag!("Store::read_checkpoint");
         let record = RecordIndex(j as u64);
-        let rec = lp!(RpCkptDecode, self.read(src, j))?;
+        // as stored: its callers erase the pending targets themselves (`Doc::base_checkpoint`)
+        let rec = lp!(RpCkptDecode, self.read_raw(src, j))?;
         let entry = src.read(record).ok_or(Refusal::StoreCorrupt { record })?;
         lp_count!(CMacRec1, u8::from(j == 1));
         let proof = lp!(RpCkptMac, self.verify_mac(record, &entry))?;
@@ -2957,6 +3230,24 @@ impl Store {
                     // host storage: test builds' copy of the index
                     names,     // host storage: the index's interned root names
                     bare_logs, // host storage: how many leading log records keep no insert list
+                    // host storage: the archive anchor of the cut being made
+                    #[cfg(feature = "unstable-history-archive")]
+                    cut_anchor,
+                    // host storage: the purges in progress its records hold (record kind 0x09)
+                    #[cfg(feature = "unstable-history-archive")]
+                    pending_purges,
+                    // host storage: the purges its records since the checkpoint hold
+                    #[cfg(feature = "unstable-history-archive")]
+                    purges_taken,
+                    // host storage: record 1's size with the room its purges may need, measured once
+                    #[cfg(feature = "unstable-history-archive")]
+                    ckpt_ceiling,
+                    // host storage: the log records that need more than the limit for their purges, as loaded
+                    #[cfg(feature = "unstable-history-archive")]
+                    log_over,
+                    // host storage: what its records can have added to that size since, a sum for the meter
+                    #[cfg(feature = "unstable-history-archive")]
+                    ckpt_grown,
                     limits, // host storage: the limits a record is checked against (configuration, no state)
                     // neither: test builds' count of the raw walk units the store's checks walked (a meter)
                     load_raise, // host storage: the host's raise of a record's walk ceiling (configuration)
@@ -3020,6 +3311,24 @@ impl Store {
             names: _,
             // host storage: how many leading log records keep no insert list
             bare_logs: _,
+            // host storage: the archive anchor of the cut being made
+            #[cfg(feature = "unstable-history-archive")]
+                cut_anchor: _,
+            // host storage: the purges in progress its records hold (their targets are in
+            // `pending`, which masks every read back)
+            #[cfg(feature = "unstable-history-archive")]
+                pending_purges: _,
+            // host storage: the purges its records since the checkpoint hold (ids and positions)
+            #[cfg(feature = "unstable-history-archive")]
+                purges_taken: _,
+            // host storage: record 1's size with the room its purges may need, measured once
+            #[cfg(feature = "unstable-history-archive")]
+                ckpt_ceiling: _,
+            // host storage: the log records that need more than the limit for their purges, as loaded
+            #[cfg(feature = "unstable-history-archive")]
+                log_over: _,
+            #[cfg(feature = "unstable-history-archive")]
+                ckpt_grown: _,
             // host storage: the limits a record is checked against (configuration, no state)
             limits: _,
             // host storage: the host's raise of a record's walk ceiling (configuration)
@@ -3117,6 +3426,19 @@ impl Store {
         encode::record(&rec, &self.limits).map_err(Refusal::Decode)
     }
 
+    /// Every record of this generation, read back from the host's store `src` (a cut drops them
+    /// all): each must be the one this store holds at its place, else `MPCE-E563` naming it.
+    #[cfg(feature = "unstable-history-archive")]
+    pub(crate) fn own_records(&self, src: &dyn RecordSource) -> Result<Vec<Vec<u8>>, Refusal> {
+        (0..self.index.len())
+            .map(|j| {
+                src.read(RecordIndex(j as u64))
+                    .filter(|r| self.index.crc(j) == Some(crc_of(r)))
+                    .ok_or_else(|| check(j as u64))
+            })
+            .collect()
+    }
+
     /// A checkpoint's record 0 header: `h`
     /// with the cut generation's tag (header extension 1, `graph::digest::store_gen_tag`) over
     /// this store's record 0 and `at`, in place of an earlier generation's, every other extension
@@ -3198,9 +3520,39 @@ impl Store {
 
     /// Record `j` read back through the host's store: through the door, and the record this
     /// store took (its checksum and kind). `E561` when the source can't give it or the door
-    /// refuses it; `E563` when it is another record (the host's store moved).
+    /// refuses it; `E563` when it is another record (the host's store moved). While an archiving
+    /// purge is in progress (Step (a) done), the record as read is
+    /// masked: its targets' content and digests erased ([`Store::masked`]); the stored bytes are
+    /// never rewritten here.
     pub(crate) fn read(&self, src: &dyn RecordSource, j: usize) -> Result<Record, Refusal> {
+        self.read_raw(src, j).map(|r| self.masked(r))
+    }
+
+    /// [`Store::read`] with no mask: the record exactly as stored, for the checks that judge the
+    /// stored bytes themselves (whether a target was inserted, whether its content is still
+    /// unerased, a checkpoint's MAC).
+    pub(crate) fn read_raw(&self, src: &dyn RecordSource, j: usize) -> Result<Record, Refusal> {
         self.read_sized(src, j).map(|(r, _)| r)
+    }
+
+    /// The targets every read masks: on a store that keeps an archive,
+    /// those of every purge applied and not finished, the purges in progress (`0x09`) and the ones
+    /// nothing names yet; `None` with none, so any other store reads exactly as before.
+    pub(crate) fn read_mask(&self) -> Option<&purge::Targets> {
+        #[cfg(feature = "unstable-history-archive")]
+        if self.keeps_archive() && !self.pending.is_empty() {
+            return Some(&self.pending);
+        }
+        None
+    }
+
+    /// `rec` as [`Store::read`] and [`Store::read_kept`] hand it out: masked by
+    /// [`Store::read_mask`] (`store/purge.rs`'s canonical rewriter, in memory only), else as it is.
+    pub(crate) fn masked(&self, mut rec: Record) -> Record {
+        if let Some(mask) = self.read_mask().filter(|_| !READ_UNMASKED) {
+            purge::erase_record(&mut rec, mask);
+        }
+        rec
     }
 
     pub(crate) fn read_sized(
@@ -3252,7 +3604,7 @@ impl Store {
     }
 
     /// Entry `j` as read: through the door ([`Store::decode_entry`]), and the record this store
-    /// took.
+    /// took, its graph section at a version its header announces ([`version_unannounced`]).
     fn check_read(&self, j: usize, entry: &[u8]) -> Result<Record, Refusal> {
         let record = RecordIndex(j as u64);
         let kind = match (self.index.crc(j), self.index.kind(j)) {
@@ -3271,6 +3623,12 @@ impl Store {
         if !took || kind_of(&rec) != kind {
             return Err(Refusal::LoadCheck { record });
         }
+        // THE RULE, as the load asked it: the stored checksum is no MAC, so a source that changed
+        // since could hand back another checkpoint under the same one
+        let found = version_in(&rec.body);
+        if let Some(r) = version_unannounced(self.header.required, found, record.0) {
+            return Err(r);
+        }
         Ok(rec)
     }
 
@@ -3283,13 +3641,21 @@ impl Store {
     pub(crate) fn encode_records(&self, src: &dyn RecordSource) -> Result<Vec<Canonical>, Refusal> {
         bench_tag!("Store::encode_records");
         let reseal = self.loaded_links.is_some();
+        // a purge in progress: every earlier record masked, its targets'
+        // content and digests erased in the copy only (the stored bytes stay as they are until
+        // Step (b)), and each `0x09` kept as it is, so a copy still knows the purge must finish
+        let mask = self.read_mask();
+        let mut masked_any = false;
         let mut out = Vec::with_capacity(self.index.len());
         for j in 0..self.index.len() {
             if j == 0 {
                 out.push(self.header_record()?);
                 continue;
             }
-            let (rec, entry) = self.read_entry(src, j)?;
+            let (mut rec, entry) = self.read_entry(src, j)?;
+            // (the rewriter erases log and checkpoint content only: a `0x09` comes out unchanged)
+            let masked = mask.is_some_and(|m| !purge::erase_record(&mut rec, m).is_empty());
+            masked_any |= masked;
             let sealed = matches!(
                 rec.body,
                 RecordBody::Checkpoint(_)
@@ -3298,16 +3664,27 @@ impl Store {
                     | RecordBody::StampedLog { .. }
                     | RecordBody::Stable { .. }
             );
-            if reseal && sealed {
+            // a masked record is sealed again as record `j` (its link depends on record 0 only,
+            // so no other record's MAC moves), as a purge's rewrite seals one
+            if (reseal && sealed) || masked {
                 // a checkpoint keeps the graph section's version it was stored at (THE RULE)
-                out.push(self.seal_at_found(&rec, j as u64, &entry)?);
+                let sealed = self.seal_at_found(&rec, j as u64, &entry)?;
+                // a checkpoint of a store that keeps an archive, its epoch perhaps longer now, still
+                // has room for every later purge (MPCE-E1010)
+                #[cfg(feature = "unstable-history-archive")]
+                if rec.body.checkpoint().is_some() && purge_room::asked(&self.header) {
+                    purge_room::has_room(sealed.as_bytes(), &self.limits)?;
+                }
+                out.push(sealed);
                 continue;
             }
-            // a sealed compaction marker is rebuilt in the new chain too;
-            // a test-only plant re-encodes it as read, its MAC and tags
-            // still the old chain's, as before the fix
+            // a sealed compaction marker is rebuilt in the new chain too,
+            // and after a masked record (its tags are the masked records'); a test-only plant
+            // re-encodes it as read on a restamp, its MAC and tags still the old chain's, as
+            // before the fix
             let sealed_marker = matches!(rec.body, RecordBody::Compaction { macs: Some(_), .. });
-            if reseal && sealed_marker && !false {
+            let unsealed_plant = false;
+            if sealed_marker && ((reseal && !unsealed_plant) || masked_any) {
                 out.push(self.resealed_marker(&rec, &out)?);
                 continue;
             }
@@ -3545,6 +3922,13 @@ impl Store {
                 record: RecordIndex(i),
             });
         }
+        // THE RULE, read back: a checkpoint whose graph section is version 2 or later needs its
+        // header's `CHECKPOINT_FLOOR`, before anything of the record is taken
+        if mode == Mode::Load {
+            if let Some(r) = version_unannounced(self.header.required, version_in(&rec.body), i) {
+                return Err(r);
+            }
+        }
         match &rec.body {
             RecordBody::Header(_) => {
                 return Err(check(i)); // the header is record 0 only
@@ -3572,12 +3956,22 @@ impl Store {
                     // a load reads the records the index doesn't cover)
                     let reads: Option<&dyn RecordSource> =
                         if mode == Mode::Load { Some(src) } else { None };
-                    if !purge::all_inserted(self, Some(&rec), &targets, reads)
-                        .map_err(|_| check(i))?
+                    #[cfg(feature = "unstable-history-archive")]
+                    let taken_before = self.text_note.taken_before;
+                    #[cfg(not(feature = "unstable-history-archive"))]
+                    let taken_before = false;
+                    if !taken_before
+                        && !purge::all_inserted(self, Some(&rec), &targets, reads)
+                            .map_err(|_| check(i))?
                     {
                         return Err(fail());
                     }
-                    if mode == Mode::Load && !mutant.is(StoreMutant::SkipPurgeCheck) {
+                    #[cfg(feature = "unstable-history-archive")]
+                    let finished = !self.keeps_archive()
+                        || (at <= self.finished_through() && !FINISHED_UNCHECKED);
+                    #[cfg(not(feature = "unstable-history-archive"))]
+                    let finished = true;
+                    if mode == Mode::Load && finished && !mutant.is(StoreMutant::SkipPurgeCheck) {
                         let mut note = std::mem::take(&mut self.text_note);
                         let unerased =
                             purge::any_unerased(self, src, Some(&rec), &targets, &mut note);
@@ -3596,6 +3990,8 @@ impl Store {
                 lp!(StTakeLog, self.admit_log(i, at, body, bytes, mutant, mode))?;
                 if !targets.is_empty() {
                     self.last_purge = at;
+                    #[cfg(feature = "unstable-history-archive")]
+                    self.note_purge(at, &targets);
                 }
                 if !targets.is_empty() && mode == Mode::Write {
                     changed = true;
@@ -3614,6 +4010,10 @@ impl Store {
                             }
                         }
                     }
+                    // on an archiving store, what a finished purge erased isn't pending again:
+                    // neither store holds it, and a load says the same
+                    #[cfg(feature = "unstable-history-archive")]
+                    let targets = self.unfinished(targets);
                     for (root, runs) in targets {
                         purge::add_runs(self.pending.entry(root).or_default(), runs);
                     }
@@ -3770,6 +4170,10 @@ impl Store {
                 self.s_record = i;
                 self.s_frontier.clone_from(frontier);
             }
+            // a purge in progress (record kind 0x09): kept; its parts' order and epochs are the
+            // load's to check, and its writer's (`Doc::start_archiving_purge`)
+            #[cfg(feature = "unstable-history-archive")]
+            RecordBody::PurgePending(_) => {}
             #[allow(unreachable_patterns)]
             _ => return Err(check(i)),
         }
@@ -3808,6 +4212,9 @@ impl Store {
             loaded,
         });
         self.doc_bytes = self.doc_bytes.saturating_add(added);
+        // record 1's room: what this record can add to the ceiling measured, for the meter
+        #[cfg(feature = "unstable-history-archive")]
+        self.note_grown(i, &rec);
         if matches!(mode, Mode::Load)
             && matches!(
                 rec.body,
@@ -3837,6 +4244,10 @@ impl Store {
         std::mem::take(&mut self.ckpt_decoded)
     }
 
+    /// Record `j` for a load's replay: the first pass's decode when it
+    /// kept it, once, checked to be the record this store took exactly as [`Store::read`] checks a
+    /// read back, but with no second decode ([`Store::recheck_kept`]); else [`Store::read`]. Masked
+    /// as [`Store::read`] is while a purge is in progress.
     pub(crate) fn read_kept(
         &mut self,
         src: &dyn RecordSource,
@@ -3845,7 +4256,7 @@ impl Store {
         match self.replay_decoded.take(j as u64) {
             Some(rec) => {
                 self.recheck_kept(src, j, &rec)?;
-                Ok(rec)
+                Ok(self.masked(rec))
             }
             None => self.read(src, j),
         }
@@ -4496,6 +4907,18 @@ impl Store {
             index_commit: self.index_commit,
             names: self.names.clone(),
             bare_logs: self.bare_logs,
+            #[cfg(feature = "unstable-history-archive")]
+            cut_anchor: std::sync::Mutex::default(),
+            #[cfg(feature = "unstable-history-archive")]
+            pending_purges: self.pending_purges.clone(),
+            #[cfg(feature = "unstable-history-archive")]
+            purges_taken: self.purges_taken.clone(),
+            #[cfg(feature = "unstable-history-archive")]
+            ckpt_ceiling: self.ckpt_ceiling,
+            #[cfg(feature = "unstable-history-archive")]
+            log_over: self.log_over,
+            #[cfg(feature = "unstable-history-archive")]
+            ckpt_grown: self.ckpt_grown,
             limits: self.limits,
             load_raise: None,
             write_mutant: self.write_mutant,
@@ -4556,6 +4979,19 @@ impl Store {
             index_commit: self.index_commit,
             names: self.names.clone(),
             bare_logs: self.bare_logs,
+            // a Swap build's document is no archive store's: no anchor to carry
+            #[cfg(feature = "unstable-history-archive")]
+            cut_anchor: std::sync::Mutex::default(),
+            #[cfg(feature = "unstable-history-archive")]
+            pending_purges: self.pending_purges.clone(),
+            #[cfg(feature = "unstable-history-archive")]
+            purges_taken: self.purges_taken.clone(),
+            #[cfg(feature = "unstable-history-archive")]
+            ckpt_ceiling: self.ckpt_ceiling,
+            #[cfg(feature = "unstable-history-archive")]
+            log_over: self.log_over,
+            #[cfg(feature = "unstable-history-archive")]
+            ckpt_grown: self.ckpt_grown,
             limits: self.limits,
             load_raise: self.load_raise,
             write_mutant: self.write_mutant,
@@ -4594,6 +5030,76 @@ impl Store {
     /// read back must still have erased before its content is used).
     pub(crate) fn pending(&self) -> &purge::Targets {
         &self.pending
+    }
+
+    /// The purges in progress this store's records hold (record kind `0x09`), in ascending
+    /// `target_purge_epoch` (`Doc::pending_purges`).
+    #[cfg(feature = "unstable-history-archive")]
+    pub(crate) fn pending_purges(&self) -> &[crate::archive::PendingPurge] {
+        &self.pending_purges
+    }
+
+    /// The next purge's `target_purge_epoch`: one past the last purge in
+    /// progress, else one past record 0's anchor (`purge_epoch`; 0 with none).
+    #[cfg(feature = "unstable-history-archive")]
+    pub(crate) fn next_purge_epoch(&self) -> u64 {
+        let anchored = crate::archive::live_anchor(&self.header)
+            .ok()
+            .flatten()
+            .map_or(0, |a| a.purge_epoch);
+        self.pending_purges
+            .last()
+            .map_or(anchored, |p| p.target_purge_epoch)
+            .saturating_add(1)
+    }
+
+    /// A purge in progress taken (Step (a)'s, or a load's at its last part): kept, and its targets
+    /// hidden as an applied purge's are: pending (every record read back is erased of them), and
+    /// the content digests of the changes holding them erased (a load's; Step (a)'s take did
+    /// both already, so this is a no-op there but for the list).
+    #[cfg(feature = "unstable-history-archive")]
+    pub(crate) fn take_pending_purge(
+        &mut self,
+        purge: crate::archive::PendingPurge,
+        targets: &purge::Targets,
+    ) {
+        self.hide_purged(targets);
+        self.pending_purges.push(purge);
+    }
+
+    /// Append one part of a purge in progress (record kind `0x09`, `body`) as this store's next
+    /// record, sealed with its chained MAC as a stamped log record is (an archiving store is a
+    /// stamped-log store). Returns its bytes, for the host to write in Step (a)'s transaction.
+    #[cfg(feature = "unstable-history-archive")]
+    pub(crate) fn append_purge_pending(
+        &mut self,
+        body: crate::codec::PurgePendingBody,
+        src: &dyn RecordSource,
+    ) -> Result<Canonical, Refusal> {
+        if self.index.is_empty() || !self.stamped() {
+            return Err(Refusal::Invariant {
+                name: "a purge in progress outside a stamped-log store",
+            });
+        }
+        let i = self.index.len() as u64;
+        let rec = Record::new(self.epoch, RecordBody::PurgePending(body));
+        let enc = encode::record(&rec, &self.limits).map_err(Refusal::Decode)?;
+        let enc = self.seal_stamped(enc, i)?;
+        let len = enc.len() as u64;
+        match self.take(
+            i,
+            rec,
+            len,
+            Taken::Encoded(enc),
+            Mutant::NONE,
+            Mode::Write,
+            src,
+        )? {
+            Some(bytes) => Ok(bytes),
+            None => Err(Refusal::Invariant {
+                name: "a written record has bytes",
+            }),
+        }
     }
 
     /// The graph a checkpoint describes (its compacted prefixes, then every change above them,
@@ -4778,6 +5284,11 @@ impl Store {
         let sealed = self
             .seal(sealed_rec.unwrap_or_else(|| rec.clone()))
             .map_err(typed)?;
+        // a store that keeps an archive: record 1 with the room its purges may need (MPCE-E1010)
+        #[cfg(feature = "unstable-history-archive")]
+        if purge_room::asked(&self.header) {
+            self.ckpt_ceiling = Some(purge_room::has_room(sealed.as_bytes(), &self.limits)?);
+        }
         if let Some((_, mac)) = Record::checkpoint_mac_split(sealed.as_bytes()) {
             rec.mac.copy_from_slice(mac);
         }
@@ -5676,6 +6187,12 @@ pub(crate) fn load_secret_kept<'a>(
     let mut i = 0u64;
     // the Swap's cancel, polled every CANCEL_POLL_STRIDE records (MPCE-E1082; nothing kept)
     let mut ticks = 0u64;
+    // a purge in progress: the first purge record that nothing names yet, and
+    // the parts read of the purge in progress being read
+    #[cfg(feature = "unstable-history-archive")]
+    let mut unnamed_from: Option<u64> = None;
+    #[cfg(feature = "unstable-history-archive")]
+    let mut parts: Option<PartsRead> = None;
     while i < n {
         crate::history::stride_tick(cancel, &mut ticks, crate::history::CancelWalk::LoadRecords)
             .map_err(|refusal| LoadFailure {
@@ -5722,7 +6239,14 @@ pub(crate) fn load_secret_kept<'a>(
                     valid_prefix: 0,
                 });
             }
-            Err(r) => return finish_failed(store, fail(r, i, inside), mutant),
+            Err(r) => {
+                // a version or flag bit this build doesn't know: a newer engine's record
+                // (`MPCE-E560`, the field named) only once its MAC verifies ([`newer_value`]);
+                // before that check, or when it fails, the door's refusal stands
+                #[cfg(feature = "unstable-history-archive")]
+                let r = newer_value(store.as_ref(), &entry, i, &r, limits).unwrap_or(r);
+                return finish_failed(store, fail(r, i, inside), mutant);
+            }
         };
         let bytes = entry.len() as u64;
         match store.as_mut() {
@@ -5742,6 +6266,12 @@ pub(crate) fn load_secret_kept<'a>(
                         i,
                         inside,
                     ));
+                }
+                // the history archive: record 0's own anchor fields, the same answer with the
+                // archive at hand or not
+                #[cfg(feature = "unstable-history-archive")]
+                if let Err(r) = crate::archive::live_anchor(h) {
+                    return Err(fail(r, i, inside));
                 }
                 // the store was written under this key. An absent check value (all zero) is a
                 // malformed header (E563); another key's is an operator's error, not a corrupt
@@ -5797,6 +6327,18 @@ pub(crate) fn load_secret_kept<'a>(
                 store = Some(s);
             }
             Some(s) => {
+                // the history archive: record 1 says where this store starts, and record 0 where
+                // its archive ends. Asked before record 1's MAC, so the answer is the archive's open's
+                #[cfg(feature = "unstable-history-archive")]
+                if let (1, Ok(Some(a))) = (i, crate::archive::live_anchor(&s.header)) {
+                    let base = match &rec.body {
+                        RecordBody::CheckpointHead(c) => c.graph.at,
+                        b => b.checkpoint().map_or(ApplyPos::ZERO, |c| c.at),
+                    };
+                    if let Err(r) = crate::archive::based_at_end(&a, base) {
+                        return Err(fail(r, 0, inside));
+                    }
+                }
                 // E577: a record kind the header's feature bits don't allow: a plain log record in
                 // a stamped-log store (required bit 3), or a stamped log or S record outside one
                 let stamped =
@@ -5806,6 +6348,18 @@ pub(crate) fn load_secret_kept<'a>(
                     RecordBody::StampedLog { .. } | RecordBody::Stable { .. } => stamped,
                     // a marker's form by its length: sealed exactly in a stamped-log store
                     RecordBody::Compaction { macs, .. } => macs.is_some() == stamped,
+                    // an archive's record: never in a live store
+                    #[cfg(feature = "unstable-history-archive")]
+                    RecordBody::Archive(_) => false,
+                    // a purge in progress: only in a stamped-log store that keeps a history
+                    // archive (required bit 6)
+                    #[cfg(feature = "unstable-history-archive")]
+                    RecordBody::PurgePending(_) => {
+                        stamped
+                            && s.header.required
+                                & crate::codec::format::FEATURE_REQUIRED_HISTORY_ARCHIVE
+                                != 0
+                    }
                     _ => true,
                 };
                 if !kind_ok {
@@ -5823,12 +6377,16 @@ pub(crate) fn load_secret_kept<'a>(
                 }
                 // E575: a stamped log or S record's MAC, over the record and its link (bound to
                 // record 0 and its own index), verified before anything in it is taken
-                let mac_bad = matches!(
+                let chained = matches!(
                     rec.body,
                     RecordBody::StampedLog { .. }
                         | RecordBody::Stable { .. }
                         | RecordBody::Compaction { macs: Some(_), .. }
-                ) && !lp!(StMac, s.stamped_mac_ok(i, &entry));
+                );
+                // a purge in progress is chained as they are
+                #[cfg(feature = "unstable-history-archive")]
+                let chained = chained || matches!(rec.body, RecordBody::PurgePending(_));
+                let mac_bad = chained && !lp!(StMac, s.stamped_mac_ok(i, &entry));
                 if mac_bad {
                     return finish_failed(
                         store,
@@ -5841,6 +6399,66 @@ pub(crate) fn load_secret_kept<'a>(
                         ),
                         mutant,
                     );
+                }
+                // a purge in progress (record kind 0x09): its parts are checked
+                // here in order and held, untaken, until its last; at the last they are taken, its
+                // targets hidden, and every purge taken before it must be named by now
+                #[cfg(feature = "unstable-history-archive")]
+                if let RecordBody::PurgePending(b) = &rec.body {
+                    let (fin, ok) = (b.final_part, part_in_order(&mut parts, s, i, b));
+                    if !ok {
+                        return finish_failed(store, fail(check(i), i, inside), mutant);
+                    }
+                    let seal = (crc_of(&entry), TailSeal::bytes(&entry));
+                    if let Some(p) = parts.as_mut() {
+                        p.parts.push((i, rec, bytes, seal));
+                    }
+                    if fin {
+                        if let Some(p) = parts.take() {
+                            for (j, r, len, (crc, tail)) in p.parts {
+                                let taken = s.take(
+                                    j,
+                                    r,
+                                    len,
+                                    Taken::Read(crc, tail),
+                                    mutant,
+                                    Mode::Load,
+                                    src,
+                                );
+                                if let Err(r) = taken {
+                                    return finish_failed(store, fail(r, j, inside), mutant);
+                                }
+                            }
+                            let pending = crate::archive::PendingPurge::of(p.epoch, &p.targets);
+                            s.take_pending_purge(pending, &p.targets);
+                        }
+                        // no `0x09` is written over a purge nothing names (`start_purge`,
+                        // `start_rewrite_after`), so one that leaves a target unnamed isn't
+                        // this store's: S7's refusal at the first such purge's record
+                        if !SKIPS_NEEDED && !s.unnamed_targets().is_empty() {
+                            let first = unnamed_from.unwrap_or(i);
+                            let (r, at) = s7_refusal(s, src, first, n, limits);
+                            return finish_failed(store, fail(r, at, inside), mutant);
+                        }
+                        unnamed_from = None;
+                    }
+                    // E575's tags: a 0x09 is no record a marker may name, so no tag
+                    if let (true, Ok(at)) = (stamped, usize::try_from(i)) {
+                        if pass_tags.capacity() == 0 {
+                            let _ = pass_tags
+                                .try_reserve_exact(usize::try_from(n).unwrap_or(usize::MAX));
+                        }
+                        pass_tags.resize(at, NO_TAG);
+                        pass_tags.push(NO_TAG);
+                    }
+                    i = i.saturating_add(1);
+                    continue;
+                }
+                // nothing but its next part may follow a purge in progress's unfinished parts: no
+                // crash leaves a record after them (E563)
+                #[cfg(feature = "unstable-history-archive")]
+                if parts.is_some() {
+                    return finish_failed(store, fail(check(i), i, inside), mutant);
                 }
                 // a sealed marker's tags: each named record is checked against its LATEST marker
                 // once the pass is done (a later marker naming it again replaces the tag)
@@ -5966,6 +6584,22 @@ pub(crate) fn load_secret_kept<'a>(
                             | RecordBody::CheckpointHead(_)
                             | RecordBody::StructuredCheckpoint(_)
                     );
+                // on a store that keeps an archive, record 1 with the room its purges may need,
+                // measured for the purge that asks (MPCE-E1089); the load itself never refuses it
+                #[cfg(feature = "unstable-history-archive")]
+                if keep_verified && purge_room::asked(&s.header) {
+                    match purge_room::loaded(&entry, limits) {
+                        Ok(c) => s.ckpt_ceiling = Some(c),
+                        Err(r) => return finish_failed(store, fail(r, i, inside), mutant),
+                    }
+                }
+                // and a log record that needs more than this limit for its purges, for the same purge
+                #[cfg(feature = "unstable-history-archive")]
+                if purge_room::asked(&s.header) {
+                    if let Err(r) = s.note_log_ceiling(i, &rec, &entry) {
+                        return finish_failed(store, fail(r, i, inside), mutant);
+                    }
+                }
                 s.load_raise = raise;
                 let tag_kind = Some(kind_of(&rec))
                     .filter(|k| matches!(k, KeptKind::Log { .. } | KeptKind::Checkpoint { .. }));
@@ -6023,6 +6657,16 @@ pub(crate) fn load_secret_kept<'a>(
                     pass_tags.push(mac_tag(tag_kind, &entry).unwrap_or(NO_TAG));
                 }
                 inside = s.ckpt_records;
+                // a store that keeps a history archive: its purges rewrite nothing in place, so
+                // `uncommitted_rewrites` never reads them. One past the anchor's `purge_at` isn't
+                // finished, whether or not a record still holds its content: a `0x09` names it, or
+                // the end of the pass keeps it as applied and not named
+                #[cfg(feature = "unstable-history-archive")]
+                let purge_targets = purge_targets.filter(|_| !s.keeps_archive());
+                #[cfg(feature = "unstable-history-archive")]
+                if is_purge && s.keeps_archive() && s.last_purge > s.finished_through() {
+                    unnamed_from = unnamed_from.or(Some(i));
+                }
                 if let Some(t) = purge_targets {
                     purges.borrow_mut().push((i, t));
                 }
@@ -6037,9 +6681,19 @@ pub(crate) fn load_secret_kept<'a>(
         }
         i = i.saturating_add(1);
     }
+    // a purge in progress whose last part never came: its parts never happened (a crash in its
+    // Step (a)); they weren't taken, so the store's records are the
+    // ones before them, and the host's store, longer, refuses an append (MPCE-E1018)
+    #[cfg(feature = "unstable-history-archive")]
+    let records_n = parts.take().map_or(n, |p| p.first);
+    #[cfg(not(feature = "unstable-history-archive"))]
+    let records_n = n;
     // the pass is over: S7's note goes (nothing after it reads it)
     if let Some(s) = store.as_mut() {
         s.end_text_note();
+        // the archive: a purge it holds that nothing names yet is applied and not finished
+        #[cfg(feature = "unstable-history-archive")]
+        s.hide_unnamed_purges();
     }
     if !false {
         lp_span!(StTags);
@@ -6109,7 +6763,7 @@ pub(crate) fn load_secret_kept<'a>(
     Ok((
         store,
         LoadReport {
-            records: n,
+            records: records_n,
             upgraded: restamped,
             stable_record: None,
         },
@@ -6122,6 +6776,142 @@ type MarkerTags = (u64, Vec<(u64, [u8; crate::codec::RECORD_MAC_BYTES])>);
 
 /// A stamped purge record's index and its targets.
 type PurgeTargets = (u64, purge::Targets);
+
+/// Tests only, never shipped: a load takes a purge in
+/// progress's last part without asking that every purge taken before it is named by now.
+#[cfg(feature = "unstable-history-archive")]
+const SKIPS_NEEDED: bool = false;
+
+/// Tests only, never shipped: a load asks S7 of no purge of a
+/// store that keeps an archive, the finished ones too.
+#[cfg(feature = "unstable-history-archive")]
+const FINISHED_UNCHECKED: bool = false;
+
+/// Tests only, never shipped: [`Store::read`] and
+/// [`Store::read_kept`] hand out the records as stored while a purge isn't finished, its targets'
+/// content unmasked (`encode_records` keeps its own mask).
+const READ_UNMASKED: bool = false;
+
+/// One `0x09` part read: its index, its record, its length, its checksum and its seal.
+#[cfg(feature = "unstable-history-archive")]
+type PartRead = (u64, Record, u64, (u32, Option<TailBytes>));
+
+/// A purge in progress being read: its parts so far, checked and not yet taken (taken at its
+/// last; at the end of the store without its last, never taken).
+#[cfg(feature = "unstable-history-archive")]
+struct PartsRead {
+    /// Its `target_purge_epoch`.
+    epoch: u64,
+    /// Its first part's index.
+    first: u64,
+    /// The next part's `part_index`.
+    next_part: u64,
+    /// Its targets so far.
+    targets: purge::Targets,
+    /// Its last `(root, run)` so far, and its last branch: each part's go on after them.
+    last_run: Option<(String, crate::codec::id::IdRun)>,
+    last_branch: Option<[u8; 16]>,
+    parts: Vec<PartRead>,
+}
+
+/// Whether `b`, record `i`, is the next part of the purge in progress being read (`parts`), or
+/// the first of the next one (`MPCE-E563` otherwise): a first part
+/// has `part_index` 0 and the epoch after the last one this store took (one past record 0's
+/// anchor for the first); a next part the next `part_index` and the same epoch; the roots and
+/// runs, and the branches, strictly ascending across the parts, runs disjoint. Kept in `parts`
+/// when it is.
+#[cfg(feature = "unstable-history-archive")]
+fn part_in_order(
+    parts: &mut Option<PartsRead>,
+    s: &Store,
+    i: u64,
+    b: &crate::codec::PurgePendingBody,
+) -> bool {
+    match parts.as_ref() {
+        Some(p) => {
+            if b.target_purge_epoch != p.epoch || b.part_index != p.next_part {
+                return false;
+            }
+        }
+        None => {
+            if b.part_index != 0 || b.target_purge_epoch != s.next_purge_epoch() {
+                return false;
+            }
+            *parts = Some(PartsRead {
+                epoch: b.target_purge_epoch,
+                first: i,
+                next_part: 0,
+                targets: purge::Targets::new(),
+                last_run: None,
+                last_branch: None,
+                parts: Vec::new(),
+            });
+        }
+    }
+    let Some(p) = parts.as_mut() else {
+        return false;
+    };
+    for t in &b.targets {
+        for r in &t.runs {
+            let after = match &p.last_run {
+                None => true,
+                Some((root, last)) => match t.root.as_str().cmp(root.as_str()) {
+                    std::cmp::Ordering::Greater => true,
+                    std::cmp::Ordering::Less => false,
+                    std::cmp::Ordering::Equal => {
+                        r.start.agent > last.start.agent
+                            || (r.start.agent == last.start.agent
+                                && r.start.seq.get()
+                                    > last.start.seq.get().saturating_add(last.len))
+                    }
+                },
+            };
+            if !after {
+                return false;
+            }
+            p.last_run = Some((t.root.clone(), *r));
+        }
+        purge::add_runs(
+            p.targets.entry(t.root.clone()).or_default(),
+            t.runs.iter().copied(),
+        );
+    }
+    for br in &b.branches {
+        if p.last_branch.is_some_and(|l| l >= *br) {
+            return false;
+        }
+        p.last_branch = Some(*br);
+    }
+    p.next_part = p.next_part.saturating_add(1);
+    true
+}
+
+/// S7's refusal at an unnamed purge's record `at`: `MPCE-E575` at an
+/// earlier record a sealed marker after it names whose MAC isn't the one it lists (an in-place
+/// un-purge, as the load's own S7 refusal finds), else `MPCE-E563` at `at`.
+#[cfg(feature = "unstable-history-archive")]
+fn s7_refusal(
+    s: &Store,
+    src: &dyn RecordSource,
+    at: u64,
+    n: u64,
+    limits: &Limits,
+) -> (Refusal, u64) {
+    let unpurged = if false {
+        None
+    } else {
+        unpurged_after(s, src, at, n, limits)
+    };
+    match unpurged {
+        Some(j) => (
+            Refusal::RecordMac {
+                record: RecordIndex(j),
+            },
+            j,
+        ),
+        None => (check(at), at),
+    }
+}
 
 /// A stamped log record's purge targets, if it is a purge.
 fn purge_targets_of(body: &RecordBody) -> Option<purge::Targets> {
@@ -6191,7 +6981,11 @@ fn uncommitted_rewrites(
         return std::collections::BTreeSet::new();
     };
     let ckpt = s.checkpoint_at().is_some().then_some(1usize);
-    let held = |j: usize| false || s.read(src, j).is_ok_and(|r| purge::holds_insert(&r, &left));
+    let held = |j: usize| {
+        false
+            || s.read_raw(src, j)
+                .is_ok_and(|r| purge::holds_insert(&r, &left))
+    };
     purge::candidates(s, &left)
         .into_iter()
         .filter_map(|j| Some((j, u64::try_from(j).ok()?)))
@@ -6388,6 +7182,40 @@ fn one_record(recs: crate::codec::Records, i: u64, last: bool) -> Result<Option<
     }
 }
 
+/// An entry a load's door refused for a version or flag bit this
+/// build doesn't know ([`DecodeRefusal::UnknownValue`]) is an authentic record from a newer
+/// engine, `MPCE-E560` with the field named ([`Refusal::StoreNewerField`]), ONLY once its MAC has
+/// been checked and verifies: this order is binding.
+/// The door refuses before any MAC is read (the record doesn't decode,
+/// and the load checks a stamped record's MAC after its decode), so the MAC is checked HERE, on the
+/// entry's bytes, under this store's chain at the entry's own index, as the load checks a stamped
+/// log record's. With no MAC to check (record 0: no store yet; a store with no MAC key, or not
+/// stamped) or a MAC that fails, the door's refusal stands (`StoreCorrupt`, `MPCE-E561`). Any other
+/// refusal of the door is left as it is: `None`.
+#[cfg(feature = "unstable-history-archive")]
+fn newer_value(
+    store: Option<&Store>,
+    entry: &[u8],
+    i: u64,
+    door: &Refusal,
+    limits: &Limits,
+) -> Option<Refusal> {
+    if !matches!(door, Refusal::StoreCorrupt { .. }) {
+        return None;
+    }
+    let Err(DecodeRefusal::UnknownValue { field, .. }) =
+        Codec::decode_records(Untrusted(entry), limits)
+    else {
+        return None;
+    };
+    let s = store.filter(|s| s.mac_key.is_some() && s.stamped())?;
+    s.stamped_mac_ok(i, entry)
+        .then_some(Refusal::StoreNewerField {
+            record: RecordIndex(i),
+            field,
+        })
+}
+
 /// Entry `i` through the door: exactly one record. `Ok(None)` only under `SkipBadRecord`.
 fn decode_one(
     entry: &[u8],
@@ -6440,6 +7268,86 @@ impl Mutant {
     ) -> Option<crate::codec::Records> {
         None
     }
+}
+
+/// Test and fuzz builds: the first record `entry` holds, if it decodes.
+#[cfg(fuzzing)]
+fn first_record(entry: &[u8]) -> Option<Record> {
+    let all = Codec::decode_records(Untrusted(entry), &crate::codec::DEFAULT_LIMITS).ok()?;
+    all.into_vec().into_iter().next()
+}
+
+/// Test and fuzz builds: the link chain of the store whose record 0 is `record0`, under `mac_key`;
+/// none when that isn't a stamped-log store's header.
+#[cfg(fuzzing)]
+fn links_over<K: MacKeyed + ?Sized>(mac_key: &K, record0: &[u8]) -> Option<Links> {
+    let stamped = matches!(
+        first_record(record0).map(|r| r.body),
+        Some(RecordBody::Header(h)) if is_stamped(&h)
+    );
+    Links::of(Some(mac_key), stamped, record0)
+}
+
+/// Test and fuzz builds: `entry`, whose record is `rec`, with its MAC made right over `link` and then
+/// its checksum: a checkpoint record's, or the chained MAC of a stamped log, S, sealed marker (the
+/// tags it lists as they are) or `0x09` record. Any other record as it is.
+#[cfg(fuzzing)]
+fn reseal_linked<K: MacKeyed + ?Sized>(
+    mac_key: &K,
+    link: Option<[u8; 32]>,
+    rec: &Record,
+    entry: &[u8],
+) -> Vec<u8> {
+    let checkpoint = matches!(
+        rec.body,
+        RecordBody::Checkpoint(_)
+            | RecordBody::StructuredCheckpoint(_)
+            | RecordBody::CheckpointPart(_)
+    );
+    let stamped = matches!(
+        rec.body,
+        RecordBody::StampedLog { .. }
+            | RecordBody::Stable { .. }
+            | RecordBody::Compaction { macs: Some(_), .. }
+    );
+    #[cfg(feature = "unstable-history-archive")]
+    let stamped = stamped || matches!(rec.body, RecordBody::PurgePending(_));
+    let sealed = if checkpoint {
+        Record::checkpoint_mac_split(entry).map(|(covered, _)| {
+            let mac = checkpoint_mac_linked(mac_key, covered, link.as_ref());
+            [covered, &mac[..]].concat()
+        })
+    } else if stamped {
+        Record::record_mac_split(entry).map(|(covered, _)| {
+            let mac = record_mac(mac_key, covered, chained(link).as_ref());
+            [covered, &mac[..]].concat()
+        })
+    } else {
+        None
+    };
+    let Some(mut v) = sealed else {
+        return entry.to_vec();
+    };
+    let c = crc32c(&v);
+    v.extend_from_slice(&c.to_le_bytes());
+    v
+}
+
+/// CRC-32C, for the `AcceptBadChecksum` mutant, the tests' corruptions and the fuzz rig's reseal.
+#[cfg(fuzzing)]
+pub(crate) fn crc32c(b: &[u8]) -> u32 {
+    let mut c = !0u32;
+    for &x in b {
+        c ^= u32::from(x);
+        for _ in 0..8 {
+            c = if c & 1 != 0 {
+                (c >> 1) ^ 0x82F6_3B78
+            } else {
+                c >> 1
+            };
+        }
+    }
+    !c
 }
 
 /// A host store held in memory: one entry per record. What the tests, the golden suite and

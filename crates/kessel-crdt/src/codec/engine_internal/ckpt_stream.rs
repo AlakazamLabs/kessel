@@ -672,6 +672,12 @@ impl<'a> CheckpointCursor<'a> {
         )))
     }
 
+    /// The record header's epoch.
+    #[cfg(feature = "unstable-history-archive")]
+    pub fn epoch(&self) -> Epoch {
+        self.frame.epoch
+    }
+
     /// The next text root's name and run count (the one before read to its end and checked), or
     /// `None` after the last.
     pub fn next_root(&mut self) -> Result<Option<(&'a str, u64)>, DecodeRefusal> {

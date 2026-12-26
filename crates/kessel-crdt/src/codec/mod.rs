@@ -62,6 +62,13 @@ pub mod encode;
 pub mod format;
 pub mod id;
 
+#[cfg(feature = "unstable-history-archive")]
+mod archive_record;
+#[cfg(feature = "unstable-history-archive")]
+pub use archive_record::{
+    torn_archive, AnchorExt, AnchorExtRefusal, ArchiveBody, ArchiveRecord, PurgeSealBody,
+    SegmentBody, TornArchive, ARCHIVE_ANCHOR_BYTES, MAX_ARCHIVE_SEGMENT_RECORDS,
+};
 mod body;
 mod checkpoint;
 mod cursor;
@@ -70,6 +77,10 @@ mod door;
 pub mod engine_internal;
 mod frame;
 mod limits;
+#[cfg(feature = "unstable-history-archive")]
+mod purge_pending;
+#[cfg(feature = "unstable-history-archive")]
+pub use purge_pending::{PurgePendingBody, PurgeTarget, MAX_PURGE_PENDING_PARTS};
 mod record;
 mod refusal;
 mod stable_record;
@@ -87,6 +98,8 @@ pub use checkpoint::{
 pub use cursor::bound_for as alloc_bound;
 pub use door::{Codec, Door, Records, Update};
 pub use frame::WIRE_VERSION;
+#[cfg(feature = "unstable-history-archive")]
+pub use limits::ARCHIVE_SEGMENT_FRAME_OVERHEAD;
 pub use limits::{Limits, DEFAULT_LIMITS};
 pub use record::{split_records, Record, RecordBody, CHECKPOINT_MAC_BYTES, RECORD_MAC_BYTES};
 pub use structured::{

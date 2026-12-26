@@ -162,6 +162,37 @@ pub struct Meter {
     /// as it nears that. The listed changes' entries counted exactly (each digest counted
     /// present), each compacted prefix at its largest form, and each text run at its largest form
     /// for the document's widest agent and seq, plus the live text and the fixed head.
+    #[cfg_attr(
+        feature = "unstable-history-archive",
+        doc = "",
+        doc = "**On a store that keeps a history archive this is another kind of number: never",
+        doc = "compare the two**, nor one store's before and after its first archiving cut.",
+        doc = "Without an archive it is worked out from the document's counters as they stand, for",
+        doc = "the graph and the text a cut writes; list, map and tree roots are left out. With",
+        doc = "one it is their size too, and the room that later purges may need, as a cut counts",
+        doc = "it, so the same text gives several times the number; and it is the size measured at",
+        doc = "the last cut or load, plus the most that the changes taken since can add. Compare",
+        doc = "each with its own store's `Limits::record_bytes`, and with nothing else.",
+        doc = "",
+        doc = "With an archive: right after a cut it is exactly the size the cut's checkpoint",
+        doc = "needs, and so it is after a load with everything settled in the checkpoint and no",
+        doc = "change after it. A size measured at a load may be over the limit in force, where",
+        doc = "the store was written under a higher one: it is given as it is. From then on it",
+        doc = "only rises, deletes included, until the checkpoint is measured anew: by a cut or a",
+        doc = "Swap, by a load, or when a purge finishes. Only those bring it down. So near",
+        doc = "`Limits::record_bytes` a host cuts, and reads it again. If it is still near, the",
+        doc = "document itself is: raise the limit, for good, or let S move past the recent edits",
+        doc = "and cut once more, before more text is typed. List and map writes are counted by",
+        doc = "the rows they add. Where the last checkpoint took several records, or a tree root",
+        doc = "holds anything, the first record after it counts one whole",
+        doc = "`Limits::checkpoint_part_bytes`, the most those roots can take in record 1.",
+        doc = "",
+        doc = "On a store that starts its archive at its next cut (`Config::with_history_archive`)",
+        doc = "nothing is measured yet: every character is counted with the head and lengths it",
+        doc = "would have in a run of its own, at the document's widest IDs. That is well above",
+        doc = "the cut's own count for a document of several writers (up to four IDs a character",
+        doc = "counted, where settled text holds one)."
+    )]
     pub checkpoint_bytes_bound: u64,
     /// An upper bound on the longest run of text a checkpoint of this document holds (one author's
     /// text typed in order), in UTF-8 bytes, O(roots): the largest text

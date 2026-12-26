@@ -74,6 +74,11 @@ pub(crate) struct PurgedChange {
 pub(crate) type CutParts<'a> =
     dyn Fn(&Body, &crate::graph::pset::PSetKey) -> Result<Vec<Canonical>, Refusal> + 'a;
 
+/// An archiving purge's own check of its targets (Step (a): its purge in progress sized,
+/// `MPCE-E980` bound `"purge_pending_parts"`), asked right after the store's definite
+/// `MPCE-E661` and before anything is taken: its refusal refuses the purge with nothing changed.
+pub(crate) type BeforeTake<'a> = dyn FnMut(&Targets) -> Result<(), Refusal> + 'a;
+
 /// Purge targets, per root name: element runs sorted by `(agent, seq)`, disjoint and merged. Every
 /// `Targets` is made by [`targets_of`], [`add_runs`], [`targets_minus`] or `Store::purge`, which
 /// normalize each root ([`normalize`]): [`covered`] and [`overlapping`] search them.
@@ -295,7 +300,7 @@ pub(crate) fn all_inserted(
             None => !unindexed.is_empty(),
             Some(src) => {
                 for j in unindexed {
-                    let rec = store.read(src, j)?;
+                    let rec = store.read_raw(src, j)?;
                     read.push(super::kept_of(&rec, 0, &mut super::RootNames::default()));
                 }
                 // after the others, as the old map took them (a later equal key replaces one)
@@ -483,6 +488,11 @@ fn erase_body(body: &mut Body, targets: &Targets) -> Vec<RawId> {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TextNote {
     roots: BTreeMap<String, NoteRuns>,
+    /// An archiving purge's catch-up (`Store::purge_swap_take`): the purge record taken next is one
+    /// this document's own store took already, its targets found inserted then, so the take
+    /// doesn't ask it again (no record is at hand to read).
+    #[cfg(feature = "unstable-history-archive")]
+    pub(crate) taken_before: bool,
 }
 
 /// One root's runs in a [`TextNote`].
@@ -580,7 +590,8 @@ fn meets(runs: &[IdRun], t: &IdRun) -> bool {
 /// content of a target (S7 on load). The log records taken before it: from `note`, what the load's
 /// own decode of each found ([`TextNote`]); `also`: its own decode; a checkpoint (record 1): read
 /// back through `src`, as before. Test builds hold every call to the old way, which reads every
-/// candidate record back (`any_unerased_old`).
+/// candidate record back (`any_unerased_old`). With no target nothing is read: an archiving purge's
+/// catch-up asks for none (the later purge in progress names them all), over no record at hand.
 pub(crate) fn any_unerased(
     store: &Store,
     src: &dyn RecordSource,
@@ -589,6 +600,9 @@ pub(crate) fn any_unerased(
     note: &mut TextNote,
 ) -> Result<bool, Refusal> {
     bench_tag!("purge::any_unerased");
+    if targets.is_empty() {
+        return Ok(false);
+    }
     let new = unerased_noted(store, src, also, targets, note)?;
     Ok(new)
 }
@@ -615,7 +629,7 @@ fn unerased_noted(
     // the checkpoint, the one record a load's note doesn't cover: read back as before
     if store.checkpoint_at().is_some() {
         if let b @ (RecordBody::Checkpoint(_) | RecordBody::StructuredCheckpoint(_)) =
-            &store.read(src, 1)?.body
+            &store.read_raw(src, 1)?.body
         {
             return Ok(b.checkpoint().is_some_and(|c| checkpoint_holds(c, targets)));
         }
@@ -662,6 +676,10 @@ pub(crate) fn erase_record(rec: &mut Record, targets: &Targets) -> Vec<RawId> {
         b @ (RecordBody::Checkpoint(_) | RecordBody::StructuredCheckpoint(_)) => b
             .checkpoint_mut()
             .map_or_else(Vec::new, |c| erase_checkpoint(c, targets, false)),
+        // CheckpointHead is never decoded from bytes, and a CheckpointPart holds only
+        // structured roots today (no text runs, no digests), so neither holds content to
+        // erase. Parts join here, for the live purge and the archive rewriter together,
+        // when they carry text and graph parts or structured values become purgeable.
         _ => Vec::new(),
     }
 }
@@ -1030,9 +1048,33 @@ impl Store {
         if self.write_mutant.is(StoreMutant::PartialMultiRoot) {
             return self.purge_root_by_root(by, spans, author, cut, src);
         }
-        self.purge_inner(by, spans, author, cut, src)
+        self.purge_inner(by, spans, author, cut, src, None)
     }
 
+    /// Step (a) of an archiving purge (feature `unstable-history-archive`):
+    /// [`Store::purge_with`]'s records taken, and NO earlier record rewritten. Their targets stay
+    /// in [`Store::pending`], so every record read back is erased before its content is used,
+    /// until the purge's switch writes the next generation without them. `rewrite` comes back
+    /// empty. `check` is the caller's own check of the targets ([`BeforeTake`]: its purge in
+    /// progress sized), asked right after this store's `MPCE-E661` and before anything is taken.
+    #[cfg(feature = "unstable-history-archive")]
+    pub(crate) fn purge_pending_with(
+        &mut self,
+        by: AgentId,
+        spans: &[PurgeSpan],
+        author: &Limits,
+        cut: &CutParts<'_>,
+        src: &dyn RecordSource,
+        check: &mut BeforeTake<'_>,
+    ) -> Result<StorePurged, Refusal> {
+        self.in_step(src)?;
+        self.purge_inner(by, spans, author, cut, src, Some(check))
+    }
+
+    /// `archiving`: `None` for a plain purge; for an archiving purge's Step (a)
+    /// ([`Store::purge_pending_with`]) its own check, asked right after the definite `MPCE-E661`
+    /// below and before anything is taken, and then no rewrite planned or made, the targets left
+    /// pending.
     fn purge_inner(
         &mut self,
         by: AgentId,
@@ -1040,7 +1082,9 @@ impl Store {
         author: &Limits,
         cut: &CutParts<'_>,
         src: &dyn RecordSource,
+        archiving: Option<&mut BeforeTake<'_>>,
     ) -> Result<StorePurged, Refusal> {
+        let rewrite = archiving.is_none();
         if spans.is_empty()
             || spans
                 .iter()
@@ -1051,6 +1095,11 @@ impl Store {
         let targets = targets_of_spans(spans);
         if !all_inserted(self, None, &targets, Some(src))? {
             return Err(Refusal::PurgeUnknown);
+        }
+        // an archiving purge's own check (its purge in progress sized, MPCE-E980): after the
+        // definite MPCE-E661 above, before anything is taken
+        if let Some(check) = archiving {
+            check(&targets)?;
         }
         // every change of it, checked whole, and its wire parts, before anything is taken
         let planned = self
@@ -1069,7 +1118,7 @@ impl Store {
                 Ok((body, update, parts))
             })
             .collect::<Result<Vec<_>, Refusal>>()?;
-        let plan = if self.write_mutant.is(StoreMutant::SkipRewriteAfter) || false {
+        let plan = if !rewrite || self.write_mutant.is(StoreMutant::SkipRewriteAfter) || false {
             None
         } else {
             let mut all = self.pending.clone();
@@ -1092,6 +1141,7 @@ impl Store {
             });
         }
         let rewrite = match plan {
+            _ if !rewrite => Vec::new(),
             Some(plan) => self.finish_rewrite(plan, src)?,
             None => self.rewrite_inner(src)?,
         };
@@ -1367,7 +1417,7 @@ impl Store {
         let mut last = Err(Refusal::PurgeEmpty);
         for root in roots {
             let mine: Vec<PurgeSpan> = spans.iter().filter(|s| s.root == root).cloned().collect();
-            last = self.purge_inner(by, &mine, author, cut, src);
+            last = self.purge_inner(by, &mine, author, cut, src, None);
             if last.is_err() {
                 break;
             }
@@ -1387,7 +1437,7 @@ impl Store {
 /// stays as it was.
 ///
 /// [`rewrite_len_at`]: crate::codec::engine_internal::ckpt::rewrite_len_at
-fn checkpoint_grown(
+pub(super) fn checkpoint_grown(
     e: Refusal,
     rec: &Record,
     found: Option<crate::codec::engine_internal::ckpt::GraphVersion>,

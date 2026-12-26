@@ -5,6 +5,7 @@
 //!   and nothing else ([`Reg`] holds only the set). Apply is set union, so the state is a
 //!   function of the received set whatever the delivery order.
 //!
+//! The read:
 //! - **position** = the position write (insert or move) with the highest `(lamport, agent)`;
 //! - **value** = the value write (insert or set) with the highest `(lamport, agent)`;
 //! - **existence**:
@@ -195,7 +196,8 @@ impl<K, V> View<K, V> {
     }
 }
 
-/// The read rule.
+/// The read rule. `Correct` is the model; the others are mutants (consistent implementations
+/// of a wrong rule), kept so that replays and tests have teeth.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ReadRule {
     Correct,

@@ -160,6 +160,13 @@ pub(crate) fn load_raise_of(raise: Option<core::num::NonZeroU64>) -> Option<u64>
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadReport {
     /// Records read.
+    #[cfg_attr(
+        feature = "unstable-history-archive",
+        doc = "",
+        doc = "On a store that keeps a history archive this is fewer than the host's store holds",
+        doc = "when it ends inside a purge's `0x09` parts: the host then cuts its store back to",
+        doc = "this many records (`Engine::load`)."
+    )]
     pub records: u64,
     /// Whether the records were an older store format, upgraded in memory; the host
     /// rewrites them with `Engine::encode_records` to finish the upgrade.

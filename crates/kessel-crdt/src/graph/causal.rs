@@ -697,6 +697,7 @@ impl<'a> View<'a> {
     /// update (or through [`Graph::covers_compacted`]), and an update whose base lacks part of
     /// the compacted prefix is refused anyway (`E182` / `E264`, step 9 of `check.rs`).
     pub(crate) fn reaches(&self, t: RawId, from: &[RawId]) -> Option<bool> {
+        bench_count!(CausalWalkReaches, 1u64);
         if self.graph.compacted(t) {
             return Some(true);
         }
@@ -751,6 +752,7 @@ impl<'a> View<'a> {
         head: Option<&Head>,
         in_s: &dyn Fn(RawId) -> bool,
     ) -> Option<bool> {
+        bench_count!(CausalWalkReachesOnce, 1u64);
         let r = self.walk_once(run, from, t, head, in_s)?;
         Some(r)
     }

@@ -18,6 +18,12 @@ const KIND_HEADER: u8 = 0x04;
 const KIND_CHECKPOINT_PART: u8 = 0x05;
 const KIND_STAMPED_LOG: u8 = 0x06; // stamped-log stores (required bit 3)
 const KIND_STABLE: u8 = 0x07; // an S record (stamped-log stores)
+#[cfg(feature = "unstable-history-archive")]
+// an archive record
+pub(crate) const KIND_ARCHIVE: u8 = 0x08;
+#[cfg(feature = "unstable-history-archive")]
+// a purge in progress
+const KIND_PURGE_PENDING: u8 = 0x09;
 
 /// The least bytes a header extension takes: tag 1, length 1, one byte.
 pub(crate) const MIN_EXT_BYTES: usize = 3;
@@ -71,6 +77,15 @@ pub enum RecordBody {
     /// stability promise).
     #[doc(hidden)]
     CheckpointHead(crate::codec::engine_internal::ckpt_stream::CheckpointHead),
+    /// A history archive record (kind `0x08`): valid only in an archive, never in a live store
+    /// (`MPCE-E577` there).
+    #[cfg(feature = "unstable-history-archive")]
+    Archive(crate::codec::archive_record::ArchiveRecord),
+    /// A purge in progress (kind `0x09`): valid only in a live store whose history archive has
+    /// started (`MPCE-E577` anywhere else). Its chained MAC is [`Record::mac`]'s first
+    /// [`RECORD_MAC_BYTES`].
+    #[cfg(feature = "unstable-history-archive")]
+    PurgePending(crate::codec::purge_pending::PurgePendingBody),
     /// A `checkpoint_part` record (kind `0x05`): record 1 + `index` of a checkpoint.
     /// Engine-internal (no stability promise).
     #[doc(hidden)]
@@ -235,6 +250,10 @@ impl Record {
             RecordBody::CheckpointPart(_) => RecordKind::CheckpointPart,
             RecordBody::StampedLog { .. } => RecordKind::StampedLog,
             RecordBody::Stable { .. } => RecordKind::Stable,
+            #[cfg(feature = "unstable-history-archive")]
+            RecordBody::Archive(_) => RecordKind::Archive,
+            #[cfg(feature = "unstable-history-archive")]
+            RecordBody::PurgePending(_) => RecordKind::PurgePending,
         }
     }
 }
@@ -523,6 +542,11 @@ pub(crate) fn read_frame<'a>(
         && kind != KIND_STAMPED_LOG
         && kind != KIND_STABLE
     {
+        #[cfg(feature = "unstable-history-archive")]
+        if kind != KIND_ARCHIVE && kind != KIND_PURGE_PENDING {
+            return Err(DecodeRefusal::UnknownField { at: kat });
+        }
+        #[cfg(not(feature = "unstable-history-archive"))]
         return Err(DecodeRefusal::UnknownField { at: kat });
     }
     let lat = r.offset();
@@ -533,8 +557,22 @@ pub(crate) fn read_frame<'a>(
         .saturating_sub(start)
         .saturating_add(len)
         .saturating_add(4);
+    #[cfg(not(feature = "unstable-history-archive"))]
     if total > limits.record_bytes {
         return Err(DecodeRefusal::FrameTooLarge);
+    }
+    #[cfg(feature = "unstable-history-archive")]
+    {
+        // The default build's check above is the one it had before the archive, token for token;
+        // an archive record's own limit is this build's alone.
+        let most = if kind == KIND_ARCHIVE {
+            limits.archive_record_bytes
+        } else {
+            limits.record_bytes
+        };
+        if total > most {
+            return Err(DecodeRefusal::FrameTooLarge);
+        }
     }
     if len.saturating_add(4) > r.remaining() {
         return Err(DecodeRefusal::Truncated { at: start });
@@ -579,6 +617,14 @@ fn read_record<'a>(
 ) -> Result<Record, DecodeRefusal> {
     let mut f = read_frame(input, r, index, limits, false)?;
     let (epoch, kind, len, body_start) = (f.epoch, f.kind, f.len, f.body_start);
+    #[cfg(feature = "unstable-history-archive")]
+    if kind == KIND_ARCHIVE {
+        return archive_record(f, limits, budget);
+    }
+    #[cfg(feature = "unstable-history-archive")]
+    if kind == KIND_PURGE_PENDING {
+        return purge_pending_record(f, limits, budget);
+    }
     let mut mac = [0u8; CHECKPOINT_MAC_BYTES];
     let rb = if kind == KIND_CHECKPOINT || kind == KIND_CHECKPOINT_PART {
         // the MAC is the payload's end: the body is what comes before it (a body reads to its end)
@@ -622,6 +668,53 @@ fn read_record<'a>(
         body: rb,
         mac,
     })
+}
+
+/// An archive record from its checked frame: its body, then its 16-byte MAC.
+#[cfg(feature = "unstable-history-archive")]
+fn archive_record(
+    mut f: Frame<'_>,
+    limits: &Limits,
+    budget: &mut Budget,
+) -> Result<Record, DecodeRefusal> {
+    let inner = f
+        .len
+        .checked_sub(RECORD_MAC_BYTES)
+        .ok_or(DecodeRefusal::Truncated { at: f.body_start })?;
+    let mut sealed = f.body.sub(inner, true)?;
+    let body = crate::codec::archive_record::read(&mut sealed, limits, budget)?;
+    sealed.finish()?;
+    let m = f.body.bytes(RECORD_MAC_BYTES)?;
+    f.body.finish()?;
+    let mut rec = Record::new(f.epoch, RecordBody::Archive(body));
+    for (o, b) in rec.mac.iter_mut().zip(m) {
+        *o = *b;
+    }
+    Ok(rec)
+}
+
+/// A purge in progress from its checked frame: its body, then its chained 16-byte MAC, as a
+/// stamped log record's.
+#[cfg(feature = "unstable-history-archive")]
+fn purge_pending_record(
+    mut f: Frame<'_>,
+    limits: &Limits,
+    budget: &mut Budget,
+) -> Result<Record, DecodeRefusal> {
+    let inner = f
+        .len
+        .checked_sub(RECORD_MAC_BYTES)
+        .ok_or(DecodeRefusal::Truncated { at: f.body_start })?;
+    let mut sealed = f.body.sub(inner, true)?;
+    let body = crate::codec::purge_pending::read(&mut sealed, limits, budget)?;
+    sealed.finish()?;
+    let m = f.body.bytes(RECORD_MAC_BYTES)?;
+    f.body.finish()?;
+    let mut rec = Record::new(f.epoch, RecordBody::PurgePending(body));
+    for (o, b) in rec.mac.iter_mut().zip(m) {
+        *o = *b;
+    }
+    Ok(rec)
 }
 
 /// The most records the record list's first growth makes room for ([`grow_records`]).
@@ -829,6 +922,25 @@ pub(crate) fn write_record_at(rec: &Record, v: crate::codec::checkpoint::GraphVe
                     .unwrap_or(&[0; RECORD_MAC_BYTES]),
             );
             KIND_STABLE
+        }
+        #[cfg(feature = "unstable-history-archive")]
+        RecordBody::Archive(a) => {
+            let mut mac = [0; RECORD_MAC_BYTES];
+            for (o, b) in mac.iter_mut().zip(&rec.mac) {
+                *o = *b;
+            }
+            crate::codec::archive_record::write(&mut b, a, &mac);
+            KIND_ARCHIVE
+        }
+        #[cfg(feature = "unstable-history-archive")]
+        RecordBody::PurgePending(p) => {
+            crate::codec::purge_pending::write(&mut b, p);
+            b.bytes(
+                rec.mac
+                    .get(..RECORD_MAC_BYTES)
+                    .unwrap_or(&[0; RECORD_MAC_BYTES]),
+            );
+            KIND_PURGE_PENDING
         }
     };
     let mut w = Writer::default();

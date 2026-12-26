@@ -173,6 +173,14 @@ mod parts {
         "a rewritten record's number": size_of::<RecordIndex>(), NUM;
         "a rewritten record's MAC": size_of::<[u8; RECORD_MAC_BYTES]>(), RECORD_MAC_BYTES;
         "a record in an archive": size_of::<Vec<u8>>() + MIN_RECORD_BYTES, NUM + MIN_RECORD_BYTES;
+        "a purge seal's rewritten record": size_of::<u64>(), NUM;
+
+        // A purge in progress (`purge_pending.rs`; its types are the archive feature's, so their
+        // shapes here): a target before its runs (its root's name, one character and its length,
+        // and its run count), each run, each branch.
+        "a purge in progress's target": size_of::<(String, Vec<IdRun>)>() + 1, (NUM + 1) + NUM;
+        "a purge in progress's run": size_of::<IdRun>(), ID + NUM;
+        "a purge in progress's branch": size_of::<[u8; 16]>(), 16;
             }
         };
     }
@@ -277,7 +285,22 @@ pub struct Limits {
     /// refused (`MPCE-E1083`, naming the size needed), with nothing in the store changed. So is the load
     /// of any document with a record longer than this limit. The same holds for
     /// [`Self::string_bytes_per_op`].
+    #[cfg_attr(
+        feature = "unstable-history-archive",
+        doc = "",
+        doc = "On a store that keeps a history archive the size `MPCE-E1010` names holds room for",
+        doc = "later purges too, so the checkpoint written is smaller than it, and the document",
+        doc = "opens under any limit that holds its records as they are. Keep the limit raised",
+        doc = "there too: a purge that needs more than the limit in force is refused, or waits",
+        doc = "with its text hidden and still stored (`MPCE-E1089`, naming the size it needs),",
+        doc = "until the document is opened with the limit raised to that size."
+    )]
     pub record_bytes: usize,
+    /// The most bytes one history archive record may take, header to checksum: 64 MiB and 4 KiB.
+    /// At least [`Self::record_bytes`] and [`ARCHIVE_SEGMENT_FRAME_OVERHEAD`], so any record a store
+    /// holds fits in a segment of its own ([`Self::archive_record_bytes_ok`]).
+    #[cfg(feature = "unstable-history-archive")]
+    pub archive_record_bytes: usize,
     /// The part size a checkpoint is cut at when it takes several records: each
     /// record, header to checksum, at most this, and at most [`Self::record_bytes`]: 16 MiB.
     /// The engine stores it in the cut, and a load re-splits with the stored value, never this
@@ -291,6 +314,11 @@ pub struct Limits {
     /// The entries in a frame are bounded by its bytes only (2 B each at least).
     pub vv_part_bytes: usize,
 }
+
+/// What [`Limits::archive_record_bytes`] holds past [`Limits::record_bytes`], at least: a history
+/// archive record's own frame and fields around one store record.
+#[cfg(feature = "unstable-history-archive")]
+pub const ARCHIVE_SEGMENT_FRAME_OVERHEAD: usize = 4096;
 
 /// The initial bounds. `frame_bytes` and `live_doc_bytes` are placeholders the
 /// host must set; the host's own limits are the ones in force.
@@ -311,6 +339,8 @@ pub const DEFAULT_LIMITS: Limits = Limits {
     base_age_runs: 10_000,
     base_age_secs: 86_400,
     record_bytes: 67_108_864,
+    #[cfg(feature = "unstable-history-archive")]
+    archive_record_bytes: 67_112_960,
     checkpoint_part_bytes: 16_777_216,
     vv_part_bytes: 65_536,
 };
@@ -489,7 +519,33 @@ impl Limits {
     /// This bound with [`Self::record_bytes`] set to `v`.
     pub const fn with_record_bytes(mut self, v: usize) -> Self {
         self.record_bytes = v;
+        // the archive reader takes any record this store can hold
+        #[cfg(feature = "unstable-history-archive")]
+        if !self.archive_record_bytes_ok() {
+            self.archive_record_bytes = v.saturating_add(ARCHIVE_SEGMENT_FRAME_OVERHEAD);
+        }
         self
+    }
+
+    /// This bound with [`Self::archive_record_bytes`] set to `v`; `None` below
+    /// [`Self::record_bytes`] and [`ARCHIVE_SEGMENT_FRAME_OVERHEAD`].
+    #[cfg(feature = "unstable-history-archive")]
+    pub const fn with_archive_record_bytes(mut self, v: usize) -> Option<Self> {
+        self.archive_record_bytes = v;
+        if self.archive_record_bytes_ok() {
+            Some(self)
+        } else {
+            None
+        }
+    }
+
+    /// Whether a record at [`Self::record_bytes`] fits in an archive record of its own.
+    #[cfg(feature = "unstable-history-archive")]
+    pub const fn archive_record_bytes_ok(&self) -> bool {
+        self.archive_record_bytes
+            >= self
+                .record_bytes
+                .saturating_add(ARCHIVE_SEGMENT_FRAME_OVERHEAD)
     }
 
     /// This bound with [`Self::checkpoint_part_bytes`] set to `v`.

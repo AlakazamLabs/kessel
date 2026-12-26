@@ -3,10 +3,10 @@
 //! input into entries and calls [`load`] under
 //! the counting allocator, then [`check`] for the load's properties.
 
-use crate::codec::DEFAULT_LIMITS;
+use crate::codec::{Record, RecordBody, DEFAULT_LIMITS};
 
 use super::{load as load_store, MemSource};
-use crate::admit::DigestKey;
+use crate::admit::{DigestKey, StoreSecret};
 use crate::refusal::Refusal;
 
 const KEY: DigestKey = DigestKey::from_bytes([0x5A; 32]);
@@ -26,6 +26,8 @@ pub struct Refused {
 fn code(r: &Refusal) -> &'static str {
     match r {
         Refusal::StoreNewer { .. } | Refusal::StoreNewerFeatures { .. } => "MPCE-E560",
+        // StoreNewerField (archive feature: E560 with the field) goes to the "other" arm: it
+        // is chosen only once a record's MAC checks out, and these loads are keyless.
         Refusal::StoreCorrupt { .. } => "MPCE-E561",
         // a whole record over the default limits: no input a fuzzer makes is that long
         Refusal::StoreRecordOverLimit { .. } => "MPCE-E1083",
@@ -157,4 +159,70 @@ pub fn check(entries: &[Vec<u8>]) {
             );
         }
     }
+}
+
+/// `entries` as the holder of `key` and `secret` would have sealed them: every MAC made right under
+/// record 0's own chain, then the checksum. Record 0 (no MAC) gets its checksum first, as every
+/// link starts from it. Each record keeps its bytes but its MAC, and a sealed compaction marker
+/// also lists the new tag of each earlier record it names (a name with no tag keeps the one
+/// listed). A record that doesn't decode stays as it is, its checksum right. So a store whose MACs
+/// are right already comes back byte for byte, and a mutated one is MAC-valid and odd.
+pub fn reseal(key: &DigestKey, secret: &StoreSecret, entries: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::with_capacity(entries.len());
+    let Some(mac_key) = super::mac_key_of(key, Some(secret)) else {
+        return entries.to_vec();
+    };
+    let mut links = None;
+    // each record's tag as sealed here, for the markers after it
+    let mut tags = Vec::with_capacity(entries.len());
+    for (j, e) in (0u64..).zip(entries) {
+        let mut e = summed(e);
+        if j == 0 {
+            links = super::links_over(&mac_key, &e);
+        }
+        let mut tag = None;
+        if let Some(mut rec) = super::first_record(&e).filter(|_| j > 0) {
+            let link = links.as_mut().map(|l: &mut super::Links| {
+                l.advance(&mac_key, j - 1);
+                l.at(&mac_key, j - 1)
+            });
+            if retagged(&mut rec, &tags) {
+                if let Ok(c) = crate::codec::encode::record(&rec, &DEFAULT_LIMITS) {
+                    e = c.into_vec();
+                }
+            }
+            e = super::reseal_linked(&mac_key, link, &rec, &e);
+            tag = super::mac_tag(Some(super::kind_of(&rec)), &e);
+        }
+        tags.push(tag);
+        out.push(e);
+    }
+    out
+}
+
+/// Whether `rec` is a sealed marker, each tag it lists now the one in `tags` for the record named.
+fn retagged(rec: &mut Record, tags: &[Option<[u8; crate::codec::RECORD_MAC_BYTES]>]) -> bool {
+    let RecordBody::Compaction {
+        rewritten,
+        macs: Some(macs),
+    } = &mut rec.body
+    else {
+        return false;
+    };
+    for (ix, listed) in rewritten.iter().zip(macs) {
+        let now = usize::try_from(ix.0).ok().and_then(|k| *tags.get(k)?);
+        *listed = now.unwrap_or(*listed);
+    }
+    true
+}
+
+/// `entry` with its checksum right for the bytes before it.
+fn summed(entry: &[u8]) -> Vec<u8> {
+    let mut v = entry.to_vec();
+    if let Some(n) = v.len().checked_sub(4) {
+        v.truncate(n);
+        let c = super::crc32c(&v);
+        v.extend_from_slice(&c.to_le_bytes());
+    }
+    v
 }

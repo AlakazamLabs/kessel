@@ -377,7 +377,9 @@ pub mod codes {
     pub const CUT_CANCELLED: Code = Code("MPCE-E1082");
     /// The Swap: the staged new generation, loaded back from the staged bytes, did not load, loaded
     /// with S behind its head, or did not match the pre-encode state (cut-state digest, version,
-    /// applied position). Nothing was switched; a fault to report, never a retry loop. Class: host.
+    /// applied position). Nothing was switched. Staged records that did not load may be the host's
+    /// own store read failing: the host checks its store first, and once it reads cleanly retries
+    /// the step or resumes the purge; otherwise a fault to report, never a retry loop. Class: host.
     /// See [`super::Refusal::next_step`].
     pub const CUT_READBACK_FAILED: Code = Code("MPCE-E1084");
     /// The Swap: too many records arrived since the last catch-up for the switch; nothing was
@@ -425,6 +427,84 @@ pub mod codes {
     /// `unstable-multi-writer`). Nothing was changed. Short: "a single-replica store can't take
     /// multiple writers". Class: store, not retryable. See [`super::Refusal::next_step`].
     pub const SINGLE_REPLICA_STORE: Code = Code("MPCE-E1040");
+    /// `MPCE-E1041` (feature `unstable-history-archive` only): this store keeps a history
+    /// archive and none was given, or the archive holds no segment
+    /// for a position below the live store's base ([`super::Refusal::ArchiveMissing`],
+    /// `archive::ArchiveRefusal::Missing`). Nothing was read. Short: "this store keeps a history
+    /// archive, and none was given; nothing was read".
+    #[cfg(feature = "unstable-history-archive")]
+    pub const ARCHIVE_MISSING: Code = Code("MPCE-E1041");
+    /// `MPCE-E1042` (feature only): the history archive's
+    /// bytes end inside a segment, not in the one shape an archiving crash leaves
+    /// (`archive::ArchiveRefusal::Torn`). Nothing was truncated or read.
+    #[cfg(feature = "unstable-history-archive")]
+    pub const ARCHIVE_TORN: Code = Code("MPCE-E1042");
+    /// `MPCE-E1043` (feature only): the history archive, or a segment's
+    /// record 0, names another store (`archive::ArchiveRefusal::OtherStore`). Nothing was read.
+    #[cfg(feature = "unstable-history-archive")]
+    pub const ARCHIVE_OTHER_STORE: Code = Code("MPCE-E1043");
+    /// `MPCE-E1044` (feature only): the history archive
+    /// holds less than the store names (`archive::ArchiveRefusal::Behind`). Nothing was read.
+    #[cfg(feature = "unstable-history-archive")]
+    pub const ARCHIVE_BEHIND: Code = Code("MPCE-E1044");
+    /// `MPCE-E1045` (feature only): the history archive holds more than the store names
+    /// (`archive::ArchiveRefusal::Ahead`). Nothing was truncated or read.
+    #[cfg(feature = "unstable-history-archive")]
+    pub const ARCHIVE_AHEAD: Code = Code("MPCE-E1045");
+    /// `MPCE-E1046` (feature only): a history archive segment's link doesn't
+    /// verify, a security signal (`archive::ArchiveRefusal::SegmentMac`; the store's analogue is
+    /// [`RECORD_MAC`]). Nothing was read past it.
+    #[cfg(feature = "unstable-history-archive")]
+    pub const ARCHIVE_SEGMENT_MAC: Code = Code("MPCE-E1046");
+    /// `MPCE-E1049` (feature only): `checkpoint_cut` on a store that
+    /// keeps a history archive (required bit 6), or with `Config::with_history_archive(true)`:
+    /// it drops every change below its new base and hands the host no segment, so this store's
+    /// history is cut only by the archiving cut (`cut`, then `adopt_cut`)
+    /// ([`super::Refusal::ArchivingCutRequired`]). Nothing was written. Short: "this store keeps
+    /// a history archive; cut its history with the archiving cut, which hands the host the
+    /// segment to keep".
+    /// Raised also by `checkpoint_header` there (the record 0 of an uncut
+    /// new generation; a twin's too), asked first; a fork at an earlier version starts unarchived.
+    #[cfg(feature = "unstable-history-archive")]
+    pub const ARCHIVING_CUT_REQUIRED: Code = Code("MPCE-E1049");
+    /// `MPCE-E1070` (feature only): a purge finished rewriting the history archive and the live
+    /// store didn't switch (`archive::ArchiveRefusal::PurgeIncomplete`). Nothing was opened.
+    #[cfg(feature = "unstable-history-archive")]
+    pub const ARCHIVE_PURGE_INCOMPLETE: Code = Code("MPCE-E1070");
+    /// `MPCE-E1079` (feature only): the history archive moved to a sound,
+    /// strictly newer state after the `archive::ArchiveRead` was opened (a cut, a merge, a branch
+    /// or a purge), judged against the live store's current anchor (`archive::ArchiveRefusal::Moved`).
+    /// Nothing is damaged and nothing was changed: open the history again.
+    #[cfg(feature = "unstable-history-archive")]
+    pub const ARCHIVE_READ_MOVED: Code = Code("MPCE-E1079");
+    /// `MPCE-E1080` (feature only; it replaces the retired `MPCE-E1047`): a plain `purge` or
+    /// `rewrite_after` on a store that keeps a history archive (required bit 6), which would
+    /// leave the content in the archive ([`super::Refusal::ArchivingPurgeRequired`]). Nothing was
+    /// erased: the archive purge (`HistoryArchive::start_purge`) reaches both.
+    #[cfg(feature = "unstable-history-archive")]
+    pub const ARCHIVING_PURGE_REQUIRED: Code = Code("MPCE-E1080");
+    /// `MPCE-E1081` (feature only): a cut (`cut`, `adopt_cut`, `prepare_cut`, `stage_cut`) or an
+    /// archive append (`SealedCut::place`, `SealedCut::append_to`, `PlacedCut::append_piece`)
+    /// asked for while a purge of the history archive is in progress (a `0x09` `PurgePending` in
+    /// the live store), or with a cut sealed or placed before a purge started
+    /// ([`super::Refusal::ArchivePurgeInProgress`]). A reader (`HistoryArchive::read`) opens beside
+    /// one and hides what it erases. Retryable;
+    /// nothing was cut, archived or changed. Live edits and `set_stable` go on.
+    #[cfg(feature = "unstable-history-archive")]
+    pub const ARCHIVE_PURGE_IN_PROGRESS: Code = Code("MPCE-E1081");
+    /// `MPCE-E1088` (feature only): an archive purge (`HistoryArchive::start_purge`,
+    /// `start_rewrite_after`, `prepare_pending_purge`) on a store whose record 0 has required
+    /// bit 6 clear ([`super::Refusal::ArchiveNotStarted`]). Nothing was erased: a store without a
+    /// history archive is purged by the plain purge.
+    #[cfg(feature = "unstable-history-archive")]
+    pub const ARCHIVE_NOT_STARTED: Code = Code("MPCE-E1088");
+    /// `MPCE-E1089` (feature only): a purge on a store that keeps a history archive needs more than
+    /// a limit in force allows, a limit lower than the one its records were written under
+    /// ([`super::Refusal::PurgeNeedsLimit`]). Nothing was erased and nothing was switched. The
+    /// variant says whether the purge had started, the size enough for all of it, and what a host
+    /// shows. Never seen under limits that were not lowered.
+    #[cfg(feature = "unstable-history-archive")]
+    pub const PURGE_NEEDS_LIMIT: Code = Code("MPCE-E1089");
     /// `MPCE-E1052`: the easy path's
     /// `TextDoc::set_pacing` asked for a pause longer than `easy::MAX_PAUSE_MS`. Nothing was
     /// changed: the pacing is as it was. Class: call, not retryable as is. See
@@ -761,6 +841,33 @@ pub mod codes {
         CUT_DELTA_TOO_LARGE,
         CUT_SWAP_DEFERRED,
         CUT_MULTI_WRITER_UNSUPPORTED,
+        // the history archive's codes, with its feature only
+        #[cfg(feature = "unstable-history-archive")]
+        ARCHIVE_MISSING,
+        #[cfg(feature = "unstable-history-archive")]
+        ARCHIVE_TORN,
+        #[cfg(feature = "unstable-history-archive")]
+        ARCHIVE_OTHER_STORE,
+        #[cfg(feature = "unstable-history-archive")]
+        ARCHIVE_BEHIND,
+        #[cfg(feature = "unstable-history-archive")]
+        ARCHIVE_AHEAD,
+        #[cfg(feature = "unstable-history-archive")]
+        ARCHIVE_SEGMENT_MAC,
+        #[cfg(feature = "unstable-history-archive")]
+        ARCHIVING_CUT_REQUIRED,
+        #[cfg(feature = "unstable-history-archive")]
+        ARCHIVE_PURGE_INCOMPLETE,
+        #[cfg(feature = "unstable-history-archive")]
+        ARCHIVING_PURGE_REQUIRED,
+        #[cfg(feature = "unstable-history-archive")]
+        ARCHIVE_PURGE_IN_PROGRESS,
+        #[cfg(feature = "unstable-history-archive")]
+        ARCHIVE_NOT_STARTED,
+        #[cfg(feature = "unstable-history-archive")]
+        PURGE_NEEDS_LIMIT,
+        #[cfg(feature = "unstable-history-archive")]
+        ARCHIVE_READ_MOVED,
         PAUSE_OVER_BOUND,
         EASY_PENDING_FULL,
         PENDING_BOUND_OVER_CAP,
@@ -902,6 +1009,32 @@ pub mod codes {
                 STORE_MOVED,
                 WEAK_STORE_KEY,
                 OS_RANDOM_UNAVAILABLE,
+                #[cfg(feature = "unstable-history-archive")]
+                ARCHIVE_MISSING,
+                #[cfg(feature = "unstable-history-archive")]
+                ARCHIVE_TORN,
+                #[cfg(feature = "unstable-history-archive")]
+                ARCHIVE_OTHER_STORE,
+                #[cfg(feature = "unstable-history-archive")]
+                ARCHIVE_BEHIND,
+                #[cfg(feature = "unstable-history-archive")]
+                ARCHIVE_AHEAD,
+                #[cfg(feature = "unstable-history-archive")]
+                ARCHIVE_SEGMENT_MAC,
+                #[cfg(feature = "unstable-history-archive")]
+                ARCHIVING_CUT_REQUIRED,
+                #[cfg(feature = "unstable-history-archive")]
+                ARCHIVE_READ_MOVED,
+                #[cfg(feature = "unstable-history-archive")]
+                ARCHIVE_PURGE_INCOMPLETE,
+                #[cfg(feature = "unstable-history-archive")]
+                ARCHIVING_PURGE_REQUIRED,
+                #[cfg(feature = "unstable-history-archive")]
+                ARCHIVE_PURGE_IN_PROGRESS,
+                #[cfg(feature = "unstable-history-archive")]
+                ARCHIVE_NOT_STARTED,
+                #[cfg(feature = "unstable-history-archive")]
+                PURGE_NEEDS_LIMIT,
                 WRONG_REPLICA,
                 OUTBOUND_FRAME_TOO_LARGE,
                 VV_TOO_LARGE,
@@ -1088,7 +1221,10 @@ impl WorkSpent {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CutReadbackReason {
-    /// The staged records did not load: the load's own refusal.
+    /// The staged records did not load: the load's own refusal. A record the host's store gave no
+    /// bytes for (a [`crate::history::RecordSource`] read of `None`, as a failed read of its disk
+    /// gives) is one: its next step sends the host to check its store first, then retry the step or
+    /// resume the purge once it reads cleanly.
     Load(Box<crate::erase::LoadFailure>),
     /// They loaded with S behind their head.
     StableBehindHead,
@@ -1270,10 +1406,31 @@ pub enum Refusal {
         /// The unknown required feature bits, as a mask.
         unknown_required: u64,
     },
+    /// `MPCE-E560` too (feature `unstable-history-archive` only): a live store's record whose MAC
+    /// verifies holds a version or flag bit this build doesn't know, so an authentic record from
+    /// a newer engine; the field is named (a host's debugging aid, never input bytes). The same
+    /// bytes with a MAC that fails are damage, [`Refusal::StoreCorrupt`]. Nothing was opened.
+    #[cfg(feature = "unstable-history-archive")]
+    StoreNewerField {
+        /// The record.
+        record: RecordIndex,
+        /// The field, by its name in the format register.
+        field: &'static str,
+    },
     /// `MPCE-E561`: damage only. An entry that fails the door (its checksum, its structure),
     /// holds no record or more than one, or can't be read. A whole, undamaged record over a limit
     /// in force is never this: it names the limit, [`Refusal::StoreRecordOverLimit`], wherever it
     /// is met (a load, or a read back of a record the store took).
+    ///
+    /// A record the host's store gives no bytes for (a [`crate::history::RecordSource`] read of
+    /// `None`, as a failed read of its disk gives) is this too: the host checks its own store first.
+    #[cfg_attr(
+        feature = "unstable-history-archive",
+        doc = "",
+        doc = "At a step of an archive purge (`ArchivePurgeJob::finish_build`,",
+        doc = "`BuiltArchivePurge::catch_up`, `HistoryArchive::stage_purge`) the purge stays hidden,",
+        doc = "is never erased, and finishes when it is resumed after the read works again."
+    )]
     StoreCorrupt {
         /// The record.
         record: RecordIndex,
@@ -1298,7 +1455,11 @@ pub enum Refusal {
     CutCancelled,
     /// `MPCE-E1084`: the Swap's staged new generation, loaded back from the staged bytes, failed
     /// ([`codes::CUT_READBACK_FAILED`]): the reason says how. Nothing was switched; the document is
-    /// unchanged. A fault to report, never retried in a loop.
+    /// unchanged, and a purge in progress stays hidden and is not erased. When the staged records
+    /// did not load ([`CutReadbackReason::Load`]), the host checks its own store first, since a
+    /// failed store read shows up here, and once it reads cleanly retries the step or resumes the
+    /// purge; if the store is sound it is a fault to report. Otherwise a fault to report, never
+    /// retried in a loop.
     CutReadbackFailed {
         /// How the read-back failed.
         reason: CutReadbackReason,
@@ -1330,7 +1491,9 @@ pub enum Refusal {
         /// The torn record.
         record: RecordIndex,
     },
-    /// `MPCE-E563`.
+    /// `MPCE-E563`: a stored record breaks a load-time rule. One of them: a checkpoint whose graph
+    /// section is version 2 or later stands under a header without required bit 4
+    /// (`CHECKPOINT_FLOOR`), which that version needs.
     LoadCheck {
         /// The record whose events broke it.
         record: RecordIndex,
@@ -1355,6 +1518,67 @@ pub enum Refusal {
     /// `single_replica` false, or `leave_single_replica` ([`codes::SINGLE_REPLICA_STORE`]); nothing
     /// was changed.
     SingleReplicaStore,
+    /// `MPCE-E1041` (feature
+    /// `unstable-history-archive` only): a history read below the base of a store that keeps a
+    /// history archive, which the live document can't serve ([`codes::ARCHIVE_MISSING`]); nothing
+    /// was read. Its history is read through the archive.
+    #[cfg(feature = "unstable-history-archive")]
+    ArchiveMissing,
+    /// `MPCE-E1080` (feature `unstable-history-archive` only): a plain `purge` or `rewrite_after`
+    /// on a store that keeps a history archive (required bit 6), which would leave the content in
+    /// the archive ([`codes::ARCHIVING_PURGE_REQUIRED`]); nothing was erased. Purge it through
+    /// `HistoryArchive::start_purge`.
+    #[cfg(feature = "unstable-history-archive")]
+    ArchivingPurgeRequired,
+    /// `MPCE-E1081` (feature `unstable-history-archive` only): a cut, a Swap or an archive
+    /// append while a purge of the history archive is in progress, or of a cut sealed or placed
+    /// before a purge started
+    /// ([`codes::ARCHIVE_PURGE_IN_PROGRESS`]); retryable, nothing was cut, archived or changed.
+    #[cfg(feature = "unstable-history-archive")]
+    ArchivePurgeInProgress,
+    /// `MPCE-E1088` (feature `unstable-history-archive` only): an archive purge on a store
+    /// whose record 0 has required bit 6 clear ([`codes::ARCHIVE_NOT_STARTED`]); nothing was
+    /// erased. Purge it with the plain purge.
+    #[cfg(feature = "unstable-history-archive")]
+    ArchiveNotStarted,
+    /// `MPCE-E1089` (feature `unstable-history-archive` only): a purge on a store that keeps a
+    /// history archive needs a record longer than a limit in force allows, a limit lower than the
+    /// one the store was written under ([`codes::PURGE_NEEDS_LIMIT`]). Nothing was erased and
+    /// nothing was switched. The document opens, reads and takes edits as ever.
+    ///
+    /// Open the document with [`crate::codec::Limits::with_record_bytes`] at `needed` or more, which
+    /// raises `archive_record_bytes` with it: one raise is enough for the whole purge.
+    #[cfg(feature = "unstable-history-archive")]
+    PurgeNeedsLimit {
+        /// The `Limits` field to raise: always `"record_bytes"`.
+        limit: &'static str,
+        /// That limit's value in force.
+        value: u64,
+        /// The size that is enough: from the job for the whole purge, from
+        /// `HistoryArchive::start_purge` for the live checkpoint, the one record it judges.
+        ///
+        /// Never smaller than what is needed, and it can be larger: the live store keeps one size
+        /// for all its log records that need more, and once a cut dropped some of them it may be
+        /// the size of one that is gone. Raising to it is enough either way.
+        needed: u64,
+        /// Whether the purge had started.
+        ///
+        /// - `true`, from `ArchivePurgeJob`: the purge is in progress and waits. Its text is hidden
+        ///   on every read and still stored. A host shows it as removed from view and **not yet
+        ///   erased**, and goes on with the purge once the limit is raised.
+        /// - `false`, from `HistoryArchive::start_purge`: nothing happened. The text is still shown.
+        ///   A host shows that the purge wasn't done.
+        started: bool,
+    },
+    /// `MPCE-E1049` (feature `unstable-history-archive` only):
+    /// `checkpoint_cut` on a store that keeps a history archive, or with
+    /// `Config::with_history_archive(true)`, which would drop history below its new base with no
+    /// segment for the host to keep ([`codes::ARCHIVING_CUT_REQUIRED`]); nothing was written. Cut
+    /// with the archiving cut instead.
+    /// Also `checkpoint_header` there: the record 0 of an uncut new
+    /// generation; nothing was made.
+    #[cfg(feature = "unstable-history-archive")]
+    ArchivingCutRequired,
     /// `MPCE-E1013`: a cut or adopt on a single-replica document whose S
     /// isn't at its head ([`codes::STABLE_NOT_AT_HEAD`]); nothing was cut or adopted.
     StableNotAtHead,
@@ -1436,8 +1660,9 @@ pub enum Refusal {
         /// The checkpoint's record (1).
         record: RecordIndex,
     },
-    /// `MPCE-E568`: `adopt_cut` with a purge since the cut's position, or one whose rewrite isn't
-    /// finished; nothing changed. Finish the rewrite, then cut again from a new fork.
+    /// `MPCE-E568`: a step prepared earlier (`adopt_cut`) with a purge since its position, or a purge
+    /// whose rewrite isn't started or finished; nothing switched. Start or finish that rewrite, then
+    /// start again from a fresh prepare (a cut: from a new fork).
     CutPurgePending,
     /// `MPCE-E569` (with `unstable-multi-writer`): `apply`'s recheck met a resend of a change whose digest is owed; nothing
     /// changed. Call `check_update` again.
@@ -1499,7 +1724,14 @@ pub enum Refusal {
     SwitchTokenMismatch,
     /// `MPCE-E660`: no spans, a span with no runs, or a run of length zero; nothing purged.
     PurgeEmpty,
-    /// `MPCE-E661`.
+    /// `MPCE-E661`: a purge's span names elements this replica doesn't hold; nothing purged.
+    #[cfg_attr(
+        feature = "unstable-history-archive",
+        doc = "",
+        doc = "From `HistoryArchive::start_purge` it has already raised the purge-start counter, with",
+        doc = "one effect: a cut placed before is refused `MPCE-E1081` at its next piece and is taken",
+        doc = "again. The text, the records and both stores are unchanged."
+    )]
     PurgeUnknown,
     /// An op on a structured root refused (`MPCE-E860`–`E868`): the change applied nothing.
     Op {
@@ -1552,10 +1784,18 @@ pub enum Refusal {
         /// The work done before refusing ([`Refusal::work_spent`]).
         spent: WorkSpent,
     },
-    /// `MPCE-E964`: purge refused while read snapshots are live.
+    /// `MPCE-E964`: purge refused while read snapshots or forks are live. Nothing was purged: a
+    /// local purge took nothing, and a relayed purge (an update carrying one) was not applied, so
+    /// the relay keeps it and applies it again once the holders are released. Match it with
+    /// `{ live, .. }`: it may gain fields.
+    #[non_exhaustive]
     SnapshotsLive {
-        /// How many are live.
+        /// How many read snapshots of this document are live.
         live: u32,
+        /// How many holders through forks are live: each attached fork of this document (not
+        /// detached with `Engine::into_independent`), and each snapshot or fork taken from one
+        /// before it was detached, at any depth.
+        forks: u32,
     },
     /// `MPCE-E980`: a change over a limit of this side: a local change past a decoder bound, or any
     /// change, made here or arrived, whose stored record would be over `record_bytes` or too near it
@@ -1571,9 +1811,23 @@ pub enum Refusal {
     /// ([`Remedy::CutFirst`] when record 1 as a cut would write it now, with this purge's erasure,
     /// is within `record_bytes`; [`Remedy::NeedsNewerFormat`] when it isn't;
     /// [`Remedy::NotKnownHere`] where that isn't computed, as at `rewrite_after`).
+    #[cfg_attr(
+        feature = "unstable-history-archive",
+        doc = "",
+        doc = "Bound `purge_pending_parts`: a purge on a store that keeps a history archive would need",
+        doc = "more than 256 records to name what it erases. From `HistoryArchive::start_purge`, at",
+        doc = "this bound and every other, and from `HistoryArchive::start_rewrite_after`, it has",
+        doc = "already raised the purge-start counter, with one effect: a cut placed before is refused",
+        doc = "`MPCE-E1081` at its next piece and is taken again. The text, the records and both stores",
+        doc = "are unchanged."
+    )]
     #[non_exhaustive]
     ChangeTooLarge {
         /// Which bound (a `Limits` field name, or `checkpoint`).
+        #[cfg_attr(
+            feature = "unstable-history-archive",
+            doc = "Or `purge_pending_parts`."
+        )]
         bound: &'static str,
         /// How many bytes the change's record (at bound `checkpoint`, the rewritten checkpoint)
         /// is over `Limits::record_bytes`; `None` at every other bound.
@@ -1870,6 +2124,13 @@ impl Refusal {
                 refusal: D::UnknownField { .. },
                 ..
             } => Some("Nothing was applied: this comes from a newer engine than this one. Update the older side; until then the edit stays pending and nothing is lost."),
+            // E165 with the field named (a purge in progress's version or flag): E165's one text
+            #[cfg(feature = "unstable-history-archive")]
+            Refusal::Decode(D::UnknownValue { .. })
+            | Refusal::PartDecode {
+                refusal: D::UnknownValue { .. },
+                ..
+            } => Refusal::Decode(D::UnknownField { at: 0 }).next_step(),
             // E166, E168
             Refusal::Decode(D::CountOverBound { .. } | D::Amplification)
             | Refusal::PartDecode {
@@ -1890,21 +2151,39 @@ impl Refusal {
             Refusal::HistoryCompacted => Some("Nothing was read or sent: the history before that point was compacted away, so neither a diff nor a state transfer can be made from it. To read, ask from the cut or later. To bring another replica of your own up, give it this store's records or its checkpoint, opened under the same store secret, and a writer of its own. Two copies must never write as the same writer."),
             Refusal::HistoryNotResident => Some("Nothing was read or made: the history isn't resident in memory. An encode has a _from form: call it with the host's store. A fork at an earlier version has none: fork at the current version, or from a document whose history is still resident. A snapshot keeps no history: read it from the document, with the host's store."),
             Refusal::StableRegress => Some("Nothing changed: the stable point was asked to move backwards. Pass a version at or above the current stable point."),
-            Refusal::WrongReplica => Some("Nothing was applied: the checked update belongs to another replica. Apply a check's token only on the replica that made it."),
+            Refusal::WrongReplica => Some("Nothing changed: this check, cut or build was made from another replica, or from an earlier state of this one. Drop it and make a new one from this document."),
             Refusal::BadOffset { .. } => Some("Nothing changed: an offset is off a scalar boundary or past the end. Fix the call: pass offsets on scalar boundaries within the text."),
             Refusal::BadHunks => Some("Nothing changed: the hunks are unsorted, overlapping or reversed. Fix the call: pass sorted, disjoint hunks."),
             Refusal::NoRoot { .. } => Some("Nothing changed: the schema has no such root. Fix the call: name a root the schema declares."),
             Refusal::WrongKind { .. } => Some("Nothing changed: this root is of another kind than the call is for. Use the read or the edit for its kind."),
             Refusal::SchemaReject { .. } => Some("Nothing changed: the host's own schema hook refused an op of the batch (its index is named). Fix the edit, or the hook's rule, and retry."),
             Refusal::BadSchema => Some("Nothing was made: the schema has a bad, duplicate or reserved root name. Fix the schema."),
-            Refusal::CheckpointOverLimit { .. } => Some("Nothing was written: keep the document as it is. It loads and takes edits from its log, more slowly as the log grows. To cut it now, open it with the limit named (record_bytes or string_bytes_per_op) raised to at least the size named, if the host can afford records that large, and keep it raised: after that cut the document opens only under a limit that large. Otherwise cut it once the engine writes a store format that splits the checkpoint."),
+            Refusal::CheckpointOverLimit { .. } => Some("Nothing was written: keep the document as it is. It loads and takes edits from its log, more slowly as the log grows. If other replicas haven't caught up yet, cut again once they have: that can be enough. Otherwise open it with the limit named (record_bytes or string_bytes_per_op) raised to at least the size named, if the host can afford records that large, and keep it raised: after that cut the document opens only under a limit that large. Or cut it once the engine writes a store format that splits the checkpoint."),
             Refusal::RootKindNotNative { .. } => Some("Nothing was made or opened: this code is reserved and no longer raised, since list and map roots open from 0.0.2. A host can drop any case that matches on it."),
             Refusal::SingleReplicaMode => Some("Nothing changed: the document is open in single-replica mode. Edit it with edit_as. To sync it with other replicas, call leave_single_replica first, then hand it to the sync layer."),
             Refusal::SingleReplicaStore => Some("Nothing was changed: open it, and keep it, in single-replica mode. This store was saved in single-replica form, which keeps no per-writer history, so it can't accept changes from other replicas."),
+            // E1041 (one text for the archive and the live document, word for word)
+            #[cfg(feature = "unstable-history-archive")]
+            Refusal::ArchiveMissing => Some("Nothing was read: this store keeps its older history in a history archive, and none was given. Read older history through the history archive; if its files are missing, restore them from where the store's files are kept. The live document opens and edits without it."),
+            #[cfg(feature = "unstable-history-archive")]
+            Refusal::ArchivingPurgeRequired => Some("Nothing was erased: this store keeps a history archive, and a purge has to reach it too. Call HistoryArchive::start_purge and finish its archive purge through HistoryArchive::prepare_pending_purge and HistoryArchive::stage_purge."),
+            #[cfg(feature = "unstable-history-archive")]
+            Refusal::ArchivePurgeInProgress => Some("Nothing was cut or archived: an archive purge is in progress on this document, or on a copy of it. Let the purge finish its switch, then retry (discard any cut taken before the purge and take a fresh one)."),
+            #[cfg(feature = "unstable-history-archive")]
+            Refusal::ArchiveNotStarted => Some("Nothing was erased: this store has no history archive yet. Call Engine::purge instead."),
+            // E1089, one text a state (word for word)
+            #[cfg(feature = "unstable-history-archive")]
+            Refusal::PurgeNeedsLimit { started: true, .. } => Some("Nothing was erased yet, and nothing was switched: the limit named (record_bytes or archive_record_bytes) is lower than this purge needs. The text stays hidden, but it is still stored, so don't report it as erased. Open the document again with that limit raised to at least the size named, then prepare the purge again: it goes on from where it stopped."),
+            #[cfg(feature = "unstable-history-archive")]
+            Refusal::PurgeNeedsLimit { started: false, .. } => Some("Nothing was changed, and nothing was erased: the limit named (record_bytes or archive_record_bytes) is lower than this purge needs. Open the document again with that limit raised to at least the size named, then start the purge again."),
+            // E1049
+            #[cfg(feature = "unstable-history-archive")]
+            Refusal::ArchivingCutRequired => Some("Nothing was written: this store keeps a history archive, so its history can only be cut by the archiving cut, which gives you the segment to keep. Use that cut instead."),
             // E1013
             Refusal::StableNotAtHead => Some("Nothing was cut: the stable point isn't at the head yet. Load the document in single-replica mode, or make one change, then cut again."),
             // E1082, E1084, E1085, E1086: the Swap's four, each with its next step
             Refusal::CutCancelled => Some("Nothing was switched: the cut was cancelled. Sweep any staged records of the new generation and keep the old generation."),
+            Refusal::CutReadbackFailed { reason: CutReadbackReason::Load(_) } => Some("Nothing switched and nothing was erased: the document is unchanged, and a purge stays hidden. Check the host's store first, since a failed store read shows up here; once it reads cleanly, retry the step or resume the purge. If the store is sound, report this as a fault and don't retry again."),
             Refusal::CutReadbackFailed { .. } => Some("Nothing switched. The document is unchanged and the staged generation was discarded. This is a fault to report; do not retry."),
             Refusal::CutDeltaTooLarge { .. } => Some("Nothing switched. Retry when the document is quieter."),
             Refusal::CutSwapDeferred { .. } => Some("Nothing switched. Retry once the stable point moves."),
@@ -1920,13 +2199,16 @@ impl Refusal {
             Refusal::PendingBoundOverCap => Some("Nothing was changed: the limit asked for on edits waiting to be saved is higher than this version allows. The limit is as it was; ask for a lower limit."),
             Refusal::CheckpointPairedWithNewStoreHeader { .. } => Some("Nothing was opened: a checkpoint was paired with a new store's header. Write checkpoint_header() as record 0 before the checkpoint's records, then load again."),
             Refusal::BadPosition => Some("Nothing changed: the relative position is malformed or of another root. Fix the call: pass a position made for this root."),
-            Refusal::CutPurgePending => Some("Nothing changed: a purge happened since the cut's position, or its rewrite isn't finished. Finish the rewrite, then cut again from a new fork."),
+            Refusal::CutPurgePending => Some("Nothing switched: a purge landed since this was prepared, or its rewrite isn't started or finished. Start or finish that rewrite first (a purge from another device needs it too), then start again from a fresh prepare."),
             Refusal::RecheckNeedsCheck => Some("Nothing changed: apply's recheck met a resend of a change whose digest is owed. Call check_update again, then apply."),
             Refusal::ResendNeedsSettle => Some("Nothing changed: a resend's owed digests are past the update's recompute bound. Call settle_digests, then check_update again."),
             Refusal::PurgeEmpty => Some("Nothing was purged: the purge names no spans. Pass at least one span."),
             Refusal::PurgeUnknown => Some("Nothing was purged: a span names elements this replica doesn't hold. Purge only held elements (sync first)."),
             Refusal::StoreNewer { .. } => Some("Nothing was opened: this store was written by a newer engine version. Open it with that version or newer; don't rebuild it."),
             Refusal::StoreNewerFeatures { .. } => Some("Nothing was opened: this store was written by a newer engine version (it needs feature bits this build lacks, named). Open it with that version or newer; don't rebuild it."),
+            // E560 with the field named: the one text of a newer engine's store
+            #[cfg(feature = "unstable-history-archive")]
+            Refusal::StoreNewerField { .. } => Self::StoreNewer { found: 0 }.next_step(),
             Refusal::StoreTorn { .. } => Some("Nothing past the last record was opened: it is incomplete; the records before it are valid. If the host crashed part-way through writing a purge, open the copy of the store from before the purge and run the purge again; truncating here could drop a record written before the purge. If the host crashed while appending this record, truncate the store at that record; a replica then syncs from its host to get back what it held (a local edit that never reached the host is lost). Otherwise (damage, a rewrite in place, or you can't tell), restore it from another copy of the document: the host's state, for a replica; for the host's own store, a peer replica, a backup, or another copy the host keeps, in any format."),
             Refusal::LoadCheck { .. } => Some("Nothing was opened: the records decode but break a load-time invariant. If the host crashed part-way through writing a purge, open the copy of the store from before the purge and run the purge again. Otherwise quarantine the store, report it, and restore it from another copy of the document: the host's state, for a replica; for the host's own store, a peer replica, a backup, or another copy the host keeps, in any format."),
             Refusal::WrongEngine => Some("Nothing was opened: another engine wrote this store. Open it with the engine that wrote it, or restore it from another copy of the document: the host's state, for a replica; for the host's own store, a peer replica, a backup, or another copy the host keeps, in any format."),
@@ -1936,7 +2218,7 @@ impl Refusal {
             Refusal::Budget { .. } => Some("Nothing was applied yet: checking this costs more than is allowed right now. Keep it in its place and send it again unchanged once the stable point has moved."),
             Refusal::SnapshotCap => Some("Nothing was made: too many snapshots of this document are live. Release one, then retry."),
             Refusal::ResidentCap { .. } => Some("Nothing was applied yet: too many changes wait above the stable point. Keep this one in its place and send it again unchanged once it has moved."),
-            Refusal::SnapshotsLive { .. } => Some("Nothing was purged: read snapshots are live. Release them, then purge again."),
+            Refusal::SnapshotsLive { .. } => Some("Nothing was purged: read snapshots or attached forks are live. Close the snapshots, and drop the forks or detach them (`into_independent`), then purge again. A relayed purge was not applied: keep it in its place and apply it again unchanged once they are released."),
             // E980 from `Engine::checkpoint` (its one record), a record's size, then a change. At
             // `record_bytes` with the bytes over known, `Display` says the number (a next step is
             // a fixed text)
@@ -2003,6 +2285,18 @@ impl Refusal {
             Refusal::RootKindNotNative { .. } => ROOT_KIND_NOT_NATIVE,
             Refusal::SingleReplicaMode => SINGLE_REPLICA_MODE,
             Refusal::SingleReplicaStore => SINGLE_REPLICA_STORE,
+            #[cfg(feature = "unstable-history-archive")]
+            Refusal::ArchiveMissing => ARCHIVE_MISSING,
+            #[cfg(feature = "unstable-history-archive")]
+            Refusal::ArchivingPurgeRequired => ARCHIVING_PURGE_REQUIRED,
+            #[cfg(feature = "unstable-history-archive")]
+            Refusal::ArchivePurgeInProgress => ARCHIVE_PURGE_IN_PROGRESS,
+            #[cfg(feature = "unstable-history-archive")]
+            Refusal::ArchiveNotStarted => ARCHIVE_NOT_STARTED,
+            #[cfg(feature = "unstable-history-archive")]
+            Refusal::PurgeNeedsLimit { .. } => PURGE_NEEDS_LIMIT,
+            #[cfg(feature = "unstable-history-archive")]
+            Refusal::ArchivingCutRequired => ARCHIVING_CUT_REQUIRED,
             Refusal::StableNotAtHead => STABLE_NOT_AT_HEAD,
             Refusal::StoreMoved { .. } => STORE_MOVED,
             Refusal::CheckpointPairedWithNewStoreHeader { .. } => {
@@ -2027,6 +2321,8 @@ impl Refusal {
             Refusal::BadPosition => BAD_POSITION,
             Refusal::StoreNewer { .. } => STORE_NEWER,
             Refusal::StoreNewerFeatures { .. } => STORE_NEWER,
+            #[cfg(feature = "unstable-history-archive")]
+            Refusal::StoreNewerField { .. } => STORE_NEWER,
             Refusal::BelowStable { .. } => BELOW_STABLE,
             Refusal::StoreCorrupt { .. } => STORE_CORRUPT,
             Refusal::StoreRecordOverLimit { .. } => STORE_RECORD_OVER_LIMIT,
@@ -2112,6 +2408,11 @@ impl core::fmt::Display for Refusal {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Refusal::Decode(d) | Refusal::PartDecode { refusal: d, .. } => write!(f, "{d}")?,
+            // the field a newer engine's record holds, named after the code
+            #[cfg(feature = "unstable-history-archive")]
+            Refusal::StoreNewerField { record, field } => {
+                write!(f, "{} {field} at record {}", self.code().0, record.0)?;
+            }
             _ => f.write_str(self.code().0)?,
         }
         // (a next step is a fixed text: the number is said here, in `record_bytes`'s one text)

@@ -64,6 +64,13 @@ pub enum RecordKind {
     StampedLog,
     /// An S record (kind `0x07`, stores with [`FEATURE_REQUIRED_STAMPED_LOG`]).
     Stable,
+    /// A history archive record (kind `0x08`), valid only in an archive.
+    #[cfg(feature = "unstable-history-archive")]
+    Archive,
+    /// A purge in progress (kind `0x09`), valid only in a live store whose history archive has
+    /// started.
+    #[cfg(feature = "unstable-history-archive")]
+    PurgePending,
 }
 
 /// A record's sections.
@@ -89,10 +96,23 @@ pub struct RecordIndex(pub u64);
 /// [`CHECKPOINT_FLOOR`] and bit 5 (structured roots, an engine-internal bit); bit 1 is reserved,
 /// not known. The set only ever grows: bit 0 stays in it in every later
 /// version.
+#[cfg(not(feature = "unstable-history-archive"))]
 pub const FEATURES_REQUIRED_KNOWN: u64 = crate::codec::engine_internal::ckpt::CHECKPOINT_LIST_MAP
     | FEATURE_REQUIRED_STAMPED_LOG
     | CHECKPOINT_FLOOR
     | crate::codec::engine_internal::STRUCTURED_ROOTS;
+#[cfg(feature = "unstable-history-archive")]
+const ARCHIVE_TREE_ROOTS: u64 = 0;
+/// As above, with bit 6 ([`FEATURE_REQUIRED_HISTORY_ARCHIVE`]): the history archive's build, with
+/// bit 1 too when the tree's feature is on. A build without it refuses a store holding bit 6 at
+/// record 0 (`MPCE-E560`).
+#[cfg(feature = "unstable-history-archive")]
+pub const FEATURES_REQUIRED_KNOWN: u64 = crate::codec::engine_internal::ckpt::CHECKPOINT_LIST_MAP
+    | FEATURE_REQUIRED_STAMPED_LOG
+    | CHECKPOINT_FLOOR
+    | crate::codec::engine_internal::STRUCTURED_ROOTS
+    | ARCHIVE_TREE_ROOTS
+    | FEATURE_REQUIRED_HISTORY_ARCHIVE;
 
 /// Required feature bit 2, **reserved** for the origin mark of a store created from a state
 /// transfer. Reserved means
@@ -112,6 +132,19 @@ pub const FEATURE_REQUIRED_STAMPED_LOG: u64 = 1 << 3;
 /// record 0 (`MPCE-E560`) rather than at record 1. Every store this build creates carries it
 /// from creation, and every cut's header sets it; this build reads both versions.
 pub const CHECKPOINT_FLOOR: u64 = 1 << 4;
+
+/// Header extension tag 2: the archive anchor ([`crate::codec::AnchorExt`]), there when bit 6 is set.
+#[cfg(feature = "unstable-history-archive")]
+pub const HEADER_EXT_ARCHIVE_ANCHOR: u64 = 2;
+
+/// Required feature bit 6 (feature `unstable-history-archive` only): the store keeps its older
+/// history in a history archive. A cut's new record 0 sets it when the host turns archiving on
+/// (`kessel-crdt`'s `Config::with_history_archive`), and every later cut of the store keeps it; a
+/// fork at an earlier version (a new lineage) drops it. A build without the feature doesn't know
+/// it, so it refuses such a store at record 0 (`MPCE-E560`). The anchor that goes with it (header
+/// extension 2: the segment count, end and MAC) is the archive's next piece.
+#[cfg(feature = "unstable-history-archive")]
+pub const FEATURE_REQUIRED_HISTORY_ARCHIVE: u64 = 1 << 6;
 
 /// Feature bits a reader may ignore: a set bit this build doesn't know is kept as it is and
 /// written back unchanged (the store preserves what it doesn't understand). Format 1 defines

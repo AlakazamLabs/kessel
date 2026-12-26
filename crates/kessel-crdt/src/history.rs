@@ -35,6 +35,17 @@ pub trait RecordSource {
     fn is_empty(&self) -> bool;
 
     /// Record `at`'s bytes, or `None` past the end.
+    ///
+    /// The read has no error: a host whose store read fails gives `None` for a record it holds.
+    /// The engine then refuses as for a record that is missing: `MPCE-E561` from a load or a
+    /// catch-up, `MPCE-E1084` (`CutReadbackReason::Load`) from a staged read-back. The host checks
+    /// its own store first, and once it reads cleanly retries the step.
+    #[cfg_attr(
+        feature = "unstable-history-archive",
+        doc = "",
+        doc = "An archive purge stays hidden meanwhile, is never erased, and finishes when it is",
+        doc = "resumed."
+    )]
     fn read(&self, at: RecordIndex) -> Option<Vec<u8>>;
 
     /// Record `at`'s bytes, LENT when the source holds
@@ -141,6 +152,18 @@ pub struct Cut {
     /// The live document's state an idle adopt replaced, held here so the host drops it with
     /// the `Cut`, off the edit path. In memory only.
     pub(crate) retired: Option<Box<crate::engine::Retained>>,
+    /// The records this cut drops, sealed for the history archive, on a store that keeps one
+    /// (`None` on any other).
+    #[cfg(feature = "unstable-history-archive")]
+    pub(crate) archive_segment: Option<crate::archive::SealedCut>,
+    /// On a store that keeps a history archive: the new record 1's ceiling, its size with the room
+    /// its purges may need (`store::purge_room`), which the adoption holds against its limit.
+    #[cfg(feature = "unstable-history-archive")]
+    pub(crate) ckpt_ceiling: Option<u64>,
+    /// What that store had taken when the cut was made (`store::purge_room::Grown`): the adoption
+    /// keeps what it took since.
+    #[cfg(feature = "unstable-history-archive")]
+    pub(crate) ckpt_grown: crate::store::purge_room::Grown,
 }
 
 impl Cut {
@@ -170,6 +193,17 @@ impl Cut {
     /// (not built yet), whose records are the ones the sink took; until then no cut is records-less.
     pub fn records(&self) -> Option<&[crate::Canonical]> {
         Some(&self.records)
+    }
+
+    /// On a store that keeps a history archive: the records this cut drops, sealed in pieces for
+    /// their places in it (`None` on any other store). [`Cut::records`]' record 0 already names
+    /// them, so the host makes every piece durable BEFORE it switches to the new generation
+    /// ([`crate::archive::SealedCut::append_to`], or piece by piece): until the switch they don't
+    /// count, and an open takes them back. Nothing else may be written to the archive between this
+    /// cut and the switch, and a cut that isn't adopted has its pieces taken back first.
+    #[cfg(feature = "unstable-history-archive")]
+    pub fn archive_segment(&self) -> Option<&crate::archive::SealedCut> {
+        self.archive_segment.as_ref()
     }
 
     /// The position the cut stands for: the new store's history base.
@@ -470,6 +504,13 @@ impl EncodedCut {
     /// The work units the build's compaction spent ([`Cut::compaction_units`]).
     pub fn compaction_units(&self) -> u64 {
         self.cut.compaction_units
+    }
+
+    /// On a store that keeps a history archive: the records this cut drops, sealed in pieces
+    /// for their places in it ([`Cut::archive_segment`]); `None` on any other store.
+    #[cfg(feature = "unstable-history-archive")]
+    pub fn archive_segment(&self) -> Option<&crate::archive::SealedCut> {
+        self.cut.archive_segment.as_ref()
     }
 
     /// Stage B', the staged read-back, off the edit path with no lock

@@ -124,6 +124,10 @@ pub struct Config {
     /// `load_check_meter().writeback_samples` stays at 0, so a zero read in a debug build does not
     /// mean sampling is off. Not state: a document loads the same either way.
     pub writeback_sample: u32,
+    /// Whether this document's store starts keeping a history archive at its next cut (feature
+    /// `unstable-history-archive` only; see `Config::with_history_archive`). Off by default.
+    #[cfg(feature = "unstable-history-archive")]
+    pub(crate) history_archive: bool,
 }
 
 /// Every setting, with the key material redacted: the digest key, the store secret and the store
@@ -168,6 +172,8 @@ impl Config {
             compaction: true,
             single_replica: true,
             writeback_sample: 0,
+            #[cfg(feature = "unstable-history-archive")]
+            history_archive: false,
         }
     }
 
@@ -183,6 +189,61 @@ impl Config {
     #[cfg(feature = "unstable-multi-writer")]
     pub fn with_single_replica(mut self, on: bool) -> Self {
         self.single_replica = on;
+        self
+    }
+
+    /// With the history archive on or off (feature `unstable-history-archive` only). Unstable and
+    /// not covered by any compatibility promise.
+    ///
+    /// - `true`: a store without required bit 6
+    ///   (`crate::codec::format::FEATURE_REQUIRED_HISTORY_ARCHIVE`) STARTS archiving at its next cut:
+    ///   that cut's new record 0 sets the bit. A checkpoint that isn't a cut doesn't.
+    /// - The option never STOPS archiving: a store that has the bit keeps it at every cut,
+    ///   whatever the option says, and a plain `purge` or `rewrite_after` on it is refused
+    ///   (`MPCE-E1080`): its purge goes through `HistoryArchive::start_purge`.
+    /// - `checkpoint_cut`, which keeps no segment, is refused (`MPCE-E1049`) on a store that has
+    ///   the bit and with the option on, before the first cut too: cut with `cut` and `adopt_cut`.
+    ///   So is `checkpoint_header`, the record 0 of an uncut new generation (a twin's too: it
+    ///   shares the store and the option). `checkpoint` and `checkpoint_parts` answer, but for one
+    ///   state: right after such a cut, with nothing written past record 1 (no change, no S
+    ///   record). What they give there is the store's own record 1, which opens with its record 0
+    ///   as a store that keeps the archive, so it is held to the room below as a cut is
+    ///   (`MPCE-E1010`).
+    /// - `false` (the default): a cut of a store without the bit writes none.
+    ///
+    /// A fork at an earlier version starts a store of its own, so its record 0 drops the bit and
+    /// its config has this option off; a fork that wants an archive turns it on itself and starts
+    /// archiving at its own next cut.
+    ///
+    /// **How large a document may be.** A purge can split a run of text at every character, so on
+    /// a store that keeps an archive (and at the cut that starts one) the checkpoint must fit
+    /// `Limits::record_bytes` with the room for that: `MPCE-E1010` names the size with it, and
+    /// `Meter::checkpoint_bytes_bound` counts it. A character of settled text takes about 8 bytes
+    /// of the limit with one-byte agent IDs, and 15 to 16 with random IDs of 8 bytes (one-byte
+    /// text; a wider character adds its own bytes). At the default 64 MiB, worked out from the
+    /// format and not measured:
+    /// - one writer: about 8 million characters with short IDs, 4.3 million with random ones;
+    /// - many writers: about 8 million with short IDs, 4.4 million with random ones, and a little
+    ///   less where every character changes writer;
+    /// - recent edits by many writers, until every replica has them, cost more: about 26 bytes a
+    ///   character in turns of 64 with random IDs, so about 2.5 million. Measured, not worked out:
+    ///   ten writers with random IDs in turns of 8 take about 34 bytes a character, so about 1.9
+    ///   million characters; shorter turns and wider IDs need more. A cut refused for that can go
+    ///   once they have settled.
+    ///
+    /// A higher `Limits::record_bytes` raises this. **Keep the limit raised.** The document opens
+    /// under any limit that holds its records as they are (`MPCE-E1083` under a lower one), so
+    /// under one lower than they were written under too. But a purge that needs more than that
+    /// limit waits: `HistoryArchive::start_purge` refuses it before anything changes, or, where
+    /// only the purge's job finds it, the purge is in progress, its text hidden and still stored.
+    /// Both are `MPCE-E1089`, naming the size that finishes it. With `record_bytes` move
+    /// `Limits::archive_record_bytes`, how much one request may bring back, and how large a purge's
+    /// change, its records in progress and a compaction marker get before they are split. One run
+    /// of text over `Limits::string_bytes_per_op` (4 MiB) stays `MPCE-E1010` whatever
+    /// `record_bytes` is. The limit goes away once a checkpoint's text is stored in parts.
+    #[cfg(feature = "unstable-history-archive")]
+    pub fn with_history_archive(mut self, on: bool) -> Self {
+        self.history_archive = on;
         self
     }
 
@@ -525,6 +586,18 @@ pub trait Engine: ReadText + Sized + Send {
     /// A store saved in single-replica form (its record 1 a checkpoint a single-replica cut wrote,
     /// graph section version 4) opens only in single-replica mode: with `single_replica` false it is
     /// refused at record 1 (`MPCE-E1040` `single_replica_store`, nothing opened).
+    #[cfg_attr(
+        feature = "unstable-history-archive",
+        doc = "",
+        doc = "A store that keeps a history archive may end inside the purge records of a purge",
+        doc = "whose last append didn't finish (record kind `0x09` with no last part). It loads as",
+        doc = "if those parts were never written: [`LoadReport::records`] stops before them, and",
+        doc = "the purge they were to name, if its change record is there, is applied and not",
+        doc = "named. The host then, in this order: cuts its store back to `LoadReport::records`;",
+        doc = "then names the purge (`HistoryArchive::start_rewrite_after`) and appends what that",
+        doc = "returns. Before the cut, naming it, as every call that writes, is `MPCE-E1018`: the",
+        doc = "host's store is longer than the document's."
+    )]
     fn load(
         schema: Schema,
         config: Config,
@@ -563,13 +636,56 @@ pub trait Engine: ReadText + Sized + Send {
     /// `header_record()` pairs with `checkpoint()` only for a fork that has written nothing past
     /// its checkpoint (there the two headers are the same bytes); otherwise it is refused at
     /// record 1 (`MPCE-E1039`).
-    ///
-    /// A twin has S at its head. A fork at an earlier version in single-replica mode has
-    /// S unset until its first commit or a load in the mode (it starts with no compacted prefix, so
+    #[cfg_attr(
+        feature = "unstable-history-archive",
+        doc = "",
+        doc = "On a store that keeps a history archive a wrong pairing is `MPCE-E563` after a",
+        doc = "change, not `MPCE-E1039`: the code a damaged store gives. Nothing is damaged there,",
+        doc = "so don't quarantine the store: throw away the pair you made, and take a new",
+        doc = "generation from the archiving cut ([`Engine::cut`])."
+    )]
+    /// **Single-replica mode** (`Config::single_replica`): a fork inherits the mode.
+    /// A twin has S at its head. A fork at an earlier version in single-replica mode
+    /// has S unset until its first commit or a load in the mode (it starts with no compacted prefix, so
     /// no S; its `checkpoint()` is still written in the mode's compacted form, with S at its head).
     /// A fork at an earlier version of a document holding compacted events is `MPCE-E262`
     /// (`HistoryCompacted`).
+    #[cfg_attr(
+        feature = "unstable-history-archive",
+        doc = "",
+        doc = "**History archive** (an unstable build option, off by default): a fork at an",
+        doc = "earlier version starts unarchived: its record 0 has no required bit 6 and its",
+        doc = "config has `Config::with_history_archive` off, so its `checkpoint_header()` is",
+        doc = "right as above. A twin shares the store and the option: on a store that keeps a",
+        doc = "history archive, or with the option on, its `checkpoint_header()` is",
+        doc = "`MPCE-E1049`, as this document's."
+    )]
     fn fork(&self, at: Option<&Version>, nonce: StoreNonce) -> Result<Self, Refusal>;
+
+    /// This fork, detached from the purge rule of the document it was forked from: a purge of
+    /// the first document no longer reaches this one: relay it.
+    ///
+    /// Every live fork ([`Engine::fork`], at the current version or an earlier one) holds the
+    /// document it was forked from, and each document that one still holds, as an open snapshot
+    /// does: a purge there is `MPCE-E964` (`Refusal::SnapshotsLive`, its `forks` count) until the
+    /// fork is dropped or passed through this call. So a forgotten fork is a refusal, never erased
+    /// content left in memory.
+    ///
+    /// - A fork or a snapshot taken from this fork **before** this call still holds every
+    ///   document this fork held, until it is dropped or detached itself.
+    /// - Forks and snapshots taken from this fork **after** this call hold this fork only.
+    /// - This fork's own snapshots and forks keep holding it: a purge of this fork is refused
+    ///   while they live, as before.
+    /// - The engine's own copies hold nothing: a cut in flight (`Engine::prepare_cut`'s job) never
+    ///   holds a purge back.
+    /// - Forks never count toward [`Config::max_snapshots`] or `Meter::snapshots`.
+    #[cfg_attr(
+        feature = "unstable-history-archive",
+        doc = "- On a store that keeps a history archive (an unstable build option), a purge on",
+        doc = "  either document refuses the other's cuts placed before it (`MPCE-E1081`): take a",
+        doc = "  fresh cut."
+    )]
+    fn into_independent(self) -> Self;
 
     /// Apply `edits` as `agent`, as **one change** across all its roots:
     /// validated first (offsets, hunks, ops in order, the schema hook),
@@ -917,6 +1033,14 @@ pub trait Engine: ReadText + Sized + Send {
     /// (`MPCE-E1039`). A host that builds a store from a checkpoint writes
     /// [`Engine::checkpoint_header`] as its record 0 (or takes the whole store from
     /// [`Engine::checkpoint_cut`] or [`Engine::cut`]).
+    #[cfg_attr(
+        feature = "unstable-history-archive",
+        doc = "",
+        doc = "On a store that keeps a history archive a wrong pairing is `MPCE-E563` after a",
+        doc = "change, not `MPCE-E1039`: the code a damaged store gives. Nothing is damaged there,",
+        doc = "so don't quarantine the store: throw away the pair you made, and take a new",
+        doc = "generation from the archiving cut ([`Engine::cut`])."
+    )]
     fn header_record(&self) -> Result<Canonical, Refusal>;
 
     /// Record 0 of a store built from this document's checkpoint,
@@ -929,6 +1053,25 @@ pub trait Engine: ReadText + Sized + Send {
     /// record 1 (`MPCE-E1039`). A record this store sealed never verifies in that store (its chain
     /// starts from another record 0), so no old record can be replayed into it. `MPCE-E566` with no
     /// store secret. Required, with no default: the tag is keyed by the store's MAC key.
+    #[cfg_attr(
+        feature = "unstable-history-archive",
+        doc = "",
+        doc = "On a store that keeps a history archive a wrong pairing is `MPCE-E563` after a",
+        doc = "change, not `MPCE-E1039`: the code a damaged store gives. Nothing is damaged there,",
+        doc = "so don't quarantine the store: throw away the pair you made, and take a new",
+        doc = "generation from the archiving cut ([`Engine::cut`])."
+    )]
+    #[cfg_attr(
+        feature = "unstable-history-archive",
+        doc = "",
+        doc = "The header makes a store generation, so (with the unstable history archive",
+        doc = "option) on a store that keeps a history archive, or a document with",
+        doc = "`Config::with_history_archive(true)` (a twin's too: it shares both), it is",
+        doc = "refused before anything is made (`MPCE-E1049`): on a store that keeps a history",
+        doc = "archive, a new generation comes only from the archiving cut ([`Engine::cut`],",
+        doc = "[`Engine::adopt_cut`], then the archive's writer). A fork at an earlier version",
+        doc = "starts with the option off and no bit 6, so its own record 0 is made as above."
+    )]
     fn checkpoint_header(&self) -> Result<Canonical, Refusal>;
 
     /// The document's whole record sequence, re-encoded: for a format upgrade, a restamp
@@ -938,17 +1081,47 @@ pub trait Engine: ReadText + Sized + Send {
     /// `records` is the host's store. The engine keeps an index of its
     /// records, never their content, so it reads each back through `records` (the record it
     /// took, or `MPCE-E561`/`E563`) and re-encodes it; record 0 is its own header.
+    #[cfg_attr(
+        feature = "unstable-history-archive",
+        doc = "",
+        doc = "On a store that keeps a history archive this can also refuse with `MPCE-E1010`: a",
+        doc = "checkpoint it seals again (after a restamp, or with a purge in progress) has no",
+        doc = "room for its later purges under `Limits::record_bytes`. Nothing changed. Open the",
+        doc = "document again with the limit raised to at least the size named, keep it raised,",
+        doc = "and call this again."
+    )]
     fn encode_records(&self, records: &dyn RecordSource) -> Result<Vec<Canonical>, Refusal>;
 
     /// Not a store generation: the record this returns is record 1 alone, without the store's S record, so a store built from `[checkpoint_header(), checkpoint]` reloads with S at the checkpoint's own tops, not the host's S. To persist or ship a store, use `Engine::cut` or `Engine::checkpoint_cut`.
     ///
+    #[cfg_attr(
+        feature = "unstable-history-archive",
+        doc = "With the unstable history archive option: answered, since it makes no",
+        doc = "generation; on a store that keeps a history archive, a new generation comes only",
+        doc = "from the archiving cut (its `checkpoint_header()` is `MPCE-E1049`). One state is",
+        doc = "held to a cut's limit: right after that cut, with nothing written past record 1",
+        doc = "(no change, no S record), what this returns is the store's own record 1, and with",
+        doc = "[`Engine::header_record`] it opens as a store that keeps the archive. So there it",
+        doc = "needs the room its later purges may take, as a cut does: `MPCE-E1010` names the",
+        doc = "size with it. That cut had the room, so only a lower `Limits::record_bytes`, or a",
+        doc = "later epoch whose number takes a byte more, brings the refusal.",
+        doc = ""
+    )]
     /// Sealed over [`Engine::checkpoint_header`]: pair it with that record 0, which is right in
     /// every state. [`Engine::header_record`] pairs with `checkpoint()` only for a fork that has
     /// written nothing past its checkpoint (there the two headers are the same bytes); otherwise
     /// it is refused at record 1 (`MPCE-E1039`).
-    ///
-    /// `MPCE-E566` with no store secret
-    /// configured (`Config::with_store_secret`).
+    #[cfg_attr(
+        feature = "unstable-history-archive",
+        doc = "",
+        doc = "On a store that keeps a history archive a wrong pairing is `MPCE-E563` after a",
+        doc = "change, not `MPCE-E1039`: the code a damaged store gives. Nothing is damaged there,",
+        doc = "so don't quarantine the store: throw away the pair you made, and take a new",
+        doc = "generation from the archiving cut ([`Engine::cut`])."
+    )]
+    /// A checkpoint record, neutral content plus the reference part, sealed
+    /// with its store's MAC. `MPCE-E566` with no store secret configured
+    /// (`Config::with_store_secret`).
     ///
     /// Every change listed carries its keyed content digest (or none once
     /// purged), so the owed ones are computed here from `records`, checked, refused and metered as
@@ -1004,6 +1177,15 @@ pub trait Engine: ReadText + Sized + Send {
     /// Every record of the checkpoint, record 1 then its parts, cut canonically at
     /// `Limits::checkpoint_part_bytes` (the size is stored in record 1). One record when it fits
     /// one (then exactly [`Engine::checkpoint`]).
+    #[cfg_attr(
+        feature = "unstable-history-archive",
+        doc = "",
+        doc = "With the unstable history archive option: refused only where [`Engine::checkpoint`]",
+        doc = "is, for a store's own record 1 without the room for its purges (`MPCE-E1010`:",
+        doc = "right after an archiving cut, with nothing written past record 1);",
+        doc = "on a store that keeps a history archive, a new generation comes only from the",
+        doc = "archiving cut (its `checkpoint_header()` is `MPCE-E1049`)."
+    )]
     fn checkpoint_parts(&self, records: &dyn RecordSource) -> Result<Vec<Canonical>, Refusal> {
         self.checkpoint(records).map(|c| vec![c])
     }
@@ -1021,6 +1203,15 @@ pub trait Engine: ReadText + Sized + Send {
     /// new store is discarded: a prefix that ends inside a checkpoint loads as `MPCE-E565`.
     /// [`Engine::header_record`] stays this store's, independent of content. The default body is
     /// [`Engine::checkpoint_header`] then [`Engine::checkpoint_parts`].
+    #[cfg_attr(
+        feature = "unstable-history-archive",
+        doc = "",
+        doc = "The new store holds no change below its base and no segment is handed back, so",
+        doc = "(with the unstable history archive option) a store that keeps a history archive,",
+        doc = "or a document with `Config::with_history_archive(true)`, refuses it before",
+        doc = "anything is made (`MPCE-E1049`): its history is cut by the archiving cut",
+        doc = "([`Engine::cut`], [`Engine::adopt_cut`], then the archive's writer)."
+    )]
     fn checkpoint_cut(&self, records: &dyn RecordSource) -> Result<Vec<Canonical>, Refusal> {
         let mut out = vec![self.checkpoint_header()?];
         out.extend(self.checkpoint_parts(records)?);
@@ -1234,10 +1425,16 @@ pub trait Engine: ReadText + Sized + Send {
     ///   (`MPCE-E575`, `MPCE-E561`, `MPCE-E562` at a rewrite written by truncating and rewriting,
     ///   then cut off, or `MPCE-E563` at the purge's record), with no recovery through this API:
     ///   open the copy of the store from before the purge and run the purge again.
-    /// - **Refused while read snapshots of this instance are live** (`MPCE-E964`): a
-    ///   snapshot would still hold the erased content in memory. The host drops them
-    ///   and retries; snapshots are never revoked mid-read. Forks and other instances don't
-    ///   block: they receive the purge as a relayed change.
+    /// - **Refused while read snapshots of this instance, or forks of it, are live**
+    ///   (`MPCE-E964`, `Refusal::SnapshotsLive { live, forks, .. }`): a snapshot or a fork would
+    ///   still hold the erased content in memory. `live` counts this instance's snapshots;
+    ///   `forks` its attached forks, with the snapshots and forks taken from them before they
+    ///   were detached.
+    ///   The host drops the snapshots, drops or detaches the forks ([`Engine::into_independent`])
+    ///   and retries; snapshots are never revoked mid-read. A detached fork and other instances
+    ///   don't block: they receive the purge as a relayed change. A relayed purge applied on an
+    ///   instance with live snapshots or attached forks is refused the same way, with nothing
+    ///   applied: the relay keeps the update and applies it again once they are released.
     /// - Also `MPCE-E660`, `E661`, `E191`, `E192`, `E179`, `E990`.
     ///
     /// The store module implements all of this (`kessel-crdt::store`, `Store::purge`); the
